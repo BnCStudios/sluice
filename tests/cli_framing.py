@@ -1,4 +1,7 @@
-"""Exercise the two HTTP/1 CLI readers against independent TLS records."""
+"""Exercise the two HTTP/1 CLI readers against independent TLS records.
+
+With --h2 the load generator's HTTP/2 client runs too, if it is built with it.
+"""
 from itertools import chain, repeat
 from pathlib import Path
 import socket
@@ -96,7 +99,63 @@ def exercise(context, ca, binary, load, reuse, truncated, replace=False, first=F
             assert "HTTP/1.1 200 OK | hello (pool_hits=1 pool_misses=2)" in output, (args, output)
 
 
-def main(client, load):
+def h2_frame(kind, flags, stream, payload=b""):
+    return len(payload).to_bytes(3, "big") + bytes([kind, flags]) + stream.to_bytes(4, "big") + payload
+
+
+def serve_h2(context, listener, *endings):
+    """Answers each request with status 200 and the frames of its ending."""
+    raw, _ = listener.accept()
+    with raw:
+        raw.settimeout(5)
+        with context.wrap_socket(raw, server_side=True) as conn, conn.makefile("rb") as reader:
+            assert conn.selected_alpn_protocol() == "h2"
+            assert reader.read(24) == b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
+            conn.sendall(h2_frame(4, 0, 0))
+            for index, ending in enumerate(endings):
+                stream = 2 * index + 1
+                while True:
+                    head = reader.read(9)
+                    assert len(head) == 9, "the client closed before request %d" % stream
+                    reader.read(int.from_bytes(head[:3], "big"))
+                    if head[3] == 1:
+                        break
+                assert int.from_bytes(head[5:], "big") == stream, head
+                conn.sendall(h2_frame(1, 4, stream, b"\x88") + ending(stream))
+
+
+def exercise_h2(context, ca, load):
+    """A response counts once it is complete, and a connection that is over is
+    replaced without losing a request."""
+    def end(stream):
+        return h2_frame(0, 1, stream)
+
+    def end_and_goaway(stream):
+        return end(stream) + h2_frame(7, 0, 0, stream.to_bytes(4, "big") + bytes(4))
+
+    def reset(stream):
+        return h2_frame(3, 0, stream, b"\0\0\0\2")
+
+    def cut(stream):
+        return b""
+
+    context.set_alpn_protocols(["h2"])
+    connections = (end, end_and_goaway), (reset,), (cut,), (end,)
+    with socket.create_server(("127.0.0.1", 0)) as listener:
+        listener.settimeout(5)
+        args = [load, "--port", str(listener.getsockname()[1]), "--cacert", ca, "--proto", "h2", "-n", "5", "-c", "1", "-k"]
+        with subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as proc:
+            try:
+                for endings in connections:
+                    serve_h2(context, listener, *endings)
+                output = proc.communicate(timeout=5)[0].decode()
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+    assert proc.returncode == 0 and "2xx=3 " in output and "errors=2\n" in output, output
+
+
+def main(client, load, h2=None):
     with TemporaryDirectory() as temp:
         directory = Path(temp)
         ca_key, ca = make_ca(directory, "cli")
@@ -113,6 +172,9 @@ def main(client, load):
         exercise(context, ca, client, load=False, reuse=True, truncated=False, replace=True)
         exercise(context, ca, load, load=True, reuse=True, truncated=False, first=fragmented_response())
         print("Both TLS CLIs passed all eleven HTTP/1 framing cases.")
+        if h2 == "--h2":
+            exercise_h2(context, ca, load)
+            print("The load generator passed the HTTP/2 cases.")
 
 
 if __name__ == "__main__":

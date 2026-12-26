@@ -2666,6 +2666,25 @@ test "an HTTP/2 connection error is answered with GOAWAY and closes the connecti
     try std.testing.expect(rig.pump.pollEvent().? == .closed);
 }
 
+test "PING does not extend the wait of a finished HTTP/2 connection" {
+    if (comptime !build_options.enable_h2) return;
+    const linger = H2Rig.Pump.h2_linger_ns;
+    var rig: H2Rig = try .init(.{ .enable_h2 = true }, .{}, false);
+    defer rig.deinit();
+    try rig.exchange(30);
+    try rig.pump.slots[0].h2_sess.?.goAway(0, .no_error);
+    H2Rig.Pump.h2_ops.flushH2Tx(rig.pump, &rig.pump.slots[0]);
+    try rig.exchange(30);
+    for (0..10) |step| {
+        const now = 30 + @as(i64, @intCast(step)) * @divExact(linger, 10);
+        try std.testing.expectEqual(0, rig.pump.tick(now));
+        _ = try rig.pump.feedRaw(rig.conn_id, "\x00\x00\x08\x06\x00\x00\x00\x00\x0012345678", now);
+        var out: [64]u8 = undefined;
+        try std.testing.expectEqualStrings("\x00\x00\x08\x06\x01\x00\x00\x00\x0012345678", out[0..rig.pump.drainRaw(rig.conn_id, &out)]);
+    }
+    try std.testing.expectEqual(1, rig.pump.tick(30 + linger));
+}
+
 test "a finished HTTP/2 connection keeps output that its peer has not read" {
     if (comptime !build_options.enable_h2) return;
     const linger = H2Rig.Pump.h2_linger_ns;

@@ -73,55 +73,67 @@ fn createH2Session() !*h2.Session {
     });
 }
 
+/// Returns the status of a response that arrived completely, or else 0.
 fn runOneH2OnSession(io: std.Io, session: *h2.Session, ssl: *c.SSL, sni: []const u8, path: []const u8) u16 {
     const NoBody = struct {
         pub fn read(_: @This(), _: h2.StreamId, _: []u8) h2.Read {
             return .failed;
         }
     };
-    const id = session.request(&.{
+    var response: H2Response = .{ .stream = session.request(&.{
         .{ .name = ":method", .value = "GET" },
         .{ .name = ":scheme", .value = "https" },
         .{ .name = ":authority", .value = sni },
         .{ .name = ":path", .value = path },
-    }, .{}) catch return 0;
+    }, .{}) catch return 0 };
 
-    var status: u16 = 0;
     var rx_buf: [8192]u8 = undefined;
-    while (true) {
+    while (!response.over) {
         while (true) {
-            const bytes = session.output(NoBody{}) catch return status;
+            const bytes = session.output(NoBody{}) catch return 0;
             if (bytes.len == 0) break;
             const n = c.SSL_write(ssl, bytes.ptr, @intCast(bytes.len));
-            if (n <= 0) return status;
+            if (n <= 0) return 0;
             session.sent(@intCast(n));
-            while (session.takeEvent()) |event| if (event == .closed and event.closed.stream == id) return status;
+            while (session.takeEvent()) |event| response.note(event);
         }
+        if (response.over or session.hasFailed()) break;
         const n = c.SSL_read(ssl, &rx_buf, rx_buf.len);
-        if (n <= 0) break;
+        if (n <= 0) return 0;
         const now_ns: i64 = @intCast(std.Io.Clock.awake.now(io).nanoseconds);
-        if (receiveH2(session, id, rx_buf[0..@intCast(n)], now_ns, &status) catch break) break;
+        response.receive(session, rx_buf[0..@intCast(n)], now_ns) catch return 0;
     }
-    return status;
+    return if (response.complete) response.status else 0;
 }
 
-/// Hands all of `bytes` to the session, which can include the start of a frame
-/// after the response. Returns whether stream `id` is over.
-fn receiveH2(session: *h2.Session, id: h2.StreamId, bytes: []const u8, now_ns: i64, status: *u16) !bool {
-    session.now_ns = now_ns;
-    var input = bytes;
-    var is_over = false;
-    while (try session.receive(&input)) |event| switch (event) {
-        .field => |field| if (field.stream == id and std.mem.eql(u8, field.name, ":status")) {
-            status.* = std.fmt.parseInt(u16, field.value, 10) catch 0;
-        },
-        .closed => |closed| if (closed.stream == id) {
-            is_over = true;
-        },
-        else => {},
-    };
-    return is_over or session.hasFailed();
-}
+const H2Response = struct {
+    stream: h2.StreamId,
+    status: u16 = 0,
+    over: bool = false,
+    /// It ended normally, so its status counts.
+    complete: bool = false,
+
+    /// Hands all of `bytes` to the session, which can include the start of a
+    /// frame after the response.
+    fn receive(response: *H2Response, session: *h2.Session, bytes: []const u8, now_ns: i64) !void {
+        session.now_ns = now_ns;
+        var input = bytes;
+        while (try session.receive(&input)) |event| response.note(event);
+    }
+
+    fn note(response: *H2Response, event: h2.Event) void {
+        switch (event) {
+            .field => |field| if (field.stream == response.stream and std.mem.eql(u8, field.name, ":status")) {
+                response.status = std.fmt.parseInt(u16, field.value, 10) catch 0;
+            },
+            .closed => |closed| if (closed.stream == response.stream) {
+                response.over = true;
+                response.complete = closed.code == .no_error and !closed.by_peer;
+            },
+            else => {},
+        }
+    }
+};
 
 fn runOneH2(io: std.Io, ssl: *c.SSL, sni: []const u8, path: []const u8) u16 {
     const session = createH2Session() catch return 0;
@@ -246,16 +258,19 @@ fn workerKeepAlive(ctx: WorkerCtx) bool {
         const session = createH2Session() catch return false;
         defer session.release();
 
-        while (true) {
+        // A new session accepts at least one request.
+        while (session.acceptsRequests()) {
             const idx = g_next_req.fetchAdd(1, .acq_rel);
-            if (idx >= ctx.total_requests) break;
+            if (idx >= ctx.total_requests) return false;
 
             const t0 = std.Io.Clock.awake.now(ctx.io);
             const status = runOneH2OnSession(ctx.io, session, ssl, ctx.verify_name, ctx.path);
             const t1 = std.Io.Clock.awake.now(ctx.io);
             const dur_ns: u64 = @intCast(@max(1, t0.durationTo(t1).nanoseconds));
             recordSample(status, dur_ns);
+            if (status == 0) break;
         }
+        return true;
     } else {
         while (true) {
             const idx = g_next_req.fetchAdd(1, .acq_rel);
@@ -526,29 +541,28 @@ test "an HTTP/2 connection outlives reads that end inside a frame and many cheap
     const settings = "\x00\x00\x00\x04\x00\x00\x00\x00\x00";
     const ping = "\x00\x00\x08\x06\x00\x00\x00\x00\x0012345678";
     // 300 cheap frames a second are within the limit for any length of time.
-    var status: u16 = 0;
     for (0..200) |round| {
-        const id = try session.request(&request, .{});
+        var response: H2Response = .{ .stream = try session.request(&request, .{}) };
         while (true) {
             const bytes = try session.output(Source{});
             if (bytes.len == 0) break;
             session.sent(bytes.len);
-            while (session.takeEvent()) |_| {}
+            while (session.takeEvent()) |event| response.note(event);
         }
         const now_ns: i64 = @intCast((round + 1) * second);
-        if (round == 0) try std.testing.expect(!try receiveH2(session, id, settings, now_ns, &status));
-        // The rest of the frame that came with the last response.
-        if (round > 0) try std.testing.expect(!try receiveH2(session, id, ping[5..], now_ns, &status));
-        for (0..300) |_| try std.testing.expect(!try receiveH2(session, id, ping, now_ns, &status));
+        // After the first response its frame continues.
+        try response.receive(session, if (round == 0) settings else ping[5..], now_ns);
+        for (0..300) |_| try response.receive(session, ping, now_ns);
         while (true) {
             const bytes = try session.output(Source{});
             if (bytes.len == 0) break;
             session.sent(bytes.len);
         }
+        try std.testing.expect(!response.over);
         var head = "\x00\x00\x01\x01\x05\x00\x00\x00\x00\x89".*;
-        std.mem.writeInt(u32, head[5..9], id, .big);
-        try std.testing.expect(try receiveH2(session, id, &(head ++ ping[0..5].*), now_ns, &status));
-        try std.testing.expectEqual(204, status);
+        std.mem.writeInt(u32, head[5..9], response.stream, .big);
+        try response.receive(session, &(head ++ ping[0..5].*), now_ns);
+        try std.testing.expectEqual(H2Response{ .stream = response.stream, .status = 204, .over = true, .complete = true }, response);
         try std.testing.expect(!session.hasFailed());
     }
 }

@@ -966,8 +966,9 @@ pub fn Ops(comptime Self: type) type {
 
         /// Why a finished connection can be closed now, if it can. It lingers
         /// for `h2_linger_ns` once the transport has taken all of its output,
-        /// so that the peer can close first. Until then only the idle timeout
-        /// applies.
+        /// so that the peer can close first. Later output, such as an answer to
+        /// a PING, does not start the wait again, or a peer could keep the
+        /// connection that way. Until the first time only the timeouts apply.
         pub fn finishedReason(slot: *ConnSlot, now_ns: i64) ?CloseReason {
             const session = slot.h2_sess orelse return null;
             if (!isLingering(slot)) return null;
