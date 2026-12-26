@@ -73,7 +73,7 @@ fn createH2Session() !*h2.Session {
     });
 }
 
-fn runOneH2OnSession(session: *h2.Session, ssl: *c.SSL, sni: []const u8, path: []const u8) u16 {
+fn runOneH2OnSession(io: std.Io, session: *h2.Session, ssl: *c.SSL, sni: []const u8, path: []const u8) u16 {
     const NoBody = struct {
         pub fn read(_: @This(), _: h2.StreamId, _: []u8) h2.Read {
             return .failed;
@@ -88,7 +88,7 @@ fn runOneH2OnSession(session: *h2.Session, ssl: *c.SSL, sni: []const u8, path: [
 
     var status: u16 = 0;
     var rx_buf: [8192]u8 = undefined;
-    for (0..32) |_| {
+    while (true) {
         while (true) {
             const bytes = session.output(NoBody{}) catch return status;
             if (bytes.len == 0) break;
@@ -99,22 +99,34 @@ fn runOneH2OnSession(session: *h2.Session, ssl: *c.SSL, sni: []const u8, path: [
         }
         const n = c.SSL_read(ssl, &rx_buf, rx_buf.len);
         if (n <= 0) break;
-        var input: []const u8 = rx_buf[0..@intCast(n)];
-        while (session.receive(&input) catch return status) |event| switch (event) {
-            .field => |field| if (field.stream == id and std.mem.eql(u8, field.name, ":status")) {
-                status = std.fmt.parseInt(u16, field.value, 10) catch 0;
-            },
-            .closed => |closed| if (closed.stream == id) return status,
-            else => {},
-        };
+        const now_ns: i64 = @intCast(std.Io.Clock.awake.now(io).nanoseconds);
+        if (receiveH2(session, id, rx_buf[0..@intCast(n)], now_ns, &status) catch break) break;
     }
     return status;
 }
 
-fn runOneH2(ssl: *c.SSL, sni: []const u8, path: []const u8) u16 {
+/// Hands all of `bytes` to the session, which can include the start of a frame
+/// after the response. Returns whether stream `id` is over.
+fn receiveH2(session: *h2.Session, id: h2.StreamId, bytes: []const u8, now_ns: i64, status: *u16) !bool {
+    session.now_ns = now_ns;
+    var input = bytes;
+    var is_over = false;
+    while (try session.receive(&input)) |event| switch (event) {
+        .field => |field| if (field.stream == id and std.mem.eql(u8, field.name, ":status")) {
+            status.* = std.fmt.parseInt(u16, field.value, 10) catch 0;
+        },
+        .closed => |closed| if (closed.stream == id) {
+            is_over = true;
+        },
+        else => {},
+    };
+    return is_over or session.hasFailed();
+}
+
+fn runOneH2(io: std.Io, ssl: *c.SSL, sni: []const u8, path: []const u8) u16 {
     const session = createH2Session() catch return 0;
     defer session.release();
-    return runOneH2OnSession(session, ssl, sni, path);
+    return runOneH2OnSession(io, session, ssl, sni, path);
 }
 
 fn resolveVerifyName(host: []const u8, sni: []const u8, sni_explicit: bool) []const u8 {
@@ -239,7 +251,7 @@ fn workerKeepAlive(ctx: WorkerCtx) bool {
             if (idx >= ctx.total_requests) break;
 
             const t0 = std.Io.Clock.awake.now(ctx.io);
-            const status = runOneH2OnSession(session, ssl, ctx.verify_name, ctx.path);
+            const status = runOneH2OnSession(ctx.io, session, ssl, ctx.verify_name, ctx.path);
             const t1 = std.Io.Clock.awake.now(ctx.io);
             const dur_ns: u64 = @intCast(@max(1, t0.durationTo(t1).nanoseconds));
             recordSample(status, dur_ns);
@@ -320,7 +332,7 @@ fn workerMain(ctx: WorkerCtx) void {
 
         var status: u16 = 0;
         if (build_options.enable_h2 and ctx.proto == .h2) {
-            status = runOneH2(ssl, ctx.verify_name, ctx.path);
+            status = runOneH2(ctx.io, ssl, ctx.verify_name, ctx.path);
         } else if (stream.setNonBlocking()) {
             if (cli_http1.get(ctx.io, &stream, ssl, ctx.verify_name, ctx.path, false, null, &resp_buf, .discard)) |result| {
                 status = result.status;
@@ -496,6 +508,49 @@ test "sluice-load suppresses completion when replacement session setup leaves wo
     try std.testing.expectError(error.IncompleteLoadRun, checkCompletion(3, 0));
     try checkCompletion(3, 3);
     try checkCompletion(3, 4);
+}
+
+test "an HTTP/2 connection outlives reads that end inside a frame and many cheap frames" {
+    const session = try createH2Session();
+    defer session.release();
+    const Source = struct {
+        pub fn read(_: @This(), _: h2.StreamId, _: []u8) h2.Read {
+            return .failed;
+        }
+    };
+    const request = [_]h2.Field{
+        .{ .name = ":method", .value = "GET" },     .{ .name = ":scheme", .value = "https" },
+        .{ .name = ":authority", .value = "test" }, .{ .name = ":path", .value = "/" },
+    };
+    const second = std.time.ns_per_s;
+    const settings = "\x00\x00\x00\x04\x00\x00\x00\x00\x00";
+    const ping = "\x00\x00\x08\x06\x00\x00\x00\x00\x0012345678";
+    // 300 cheap frames a second are within the limit for any length of time.
+    var status: u16 = 0;
+    for (0..200) |round| {
+        const id = try session.request(&request, .{});
+        while (true) {
+            const bytes = try session.output(Source{});
+            if (bytes.len == 0) break;
+            session.sent(bytes.len);
+            while (session.takeEvent()) |_| {}
+        }
+        const now_ns: i64 = @intCast((round + 1) * second);
+        if (round == 0) try std.testing.expect(!try receiveH2(session, id, settings, now_ns, &status));
+        // The rest of the frame that came with the last response.
+        if (round > 0) try std.testing.expect(!try receiveH2(session, id, ping[5..], now_ns, &status));
+        for (0..300) |_| try std.testing.expect(!try receiveH2(session, id, ping, now_ns, &status));
+        while (true) {
+            const bytes = try session.output(Source{});
+            if (bytes.len == 0) break;
+            session.sent(bytes.len);
+        }
+        var head = "\x00\x00\x01\x01\x05\x00\x00\x00\x00\x89".*;
+        std.mem.writeInt(u32, head[5..9], id, .big);
+        try std.testing.expect(try receiveH2(session, id, &(head ++ ping[0..5].*), now_ns, &status));
+        try std.testing.expectEqual(204, status);
+        try std.testing.expect(!session.hasFailed());
+    }
 }
 
 test "sluice-load resolveVerifyName uses requested host unless --sni is explicitly supplied" {

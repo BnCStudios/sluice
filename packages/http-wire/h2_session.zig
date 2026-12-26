@@ -796,11 +796,17 @@ pub const Session = struct {
             const field = decoded.field;
             // What is left of a truncated value may end in a space.
             const value = if (decoded.truncated) std.mem.trimEnd(u8, field.value, " \t") else field.value;
+            // The scratch buffer can be larger than the limit, and static
+            // names are not in it.
+            const bytes_max = session.options.field_bytes_max;
+            const reported_name = field.name[0..@min(field.name.len, bytes_max)];
+            const reported_value = field.value[0..@min(field.value.len, bytes_max - reported_name.len)];
+            const truncated = decoded.truncated or field.name.len + field.value.len > bytes_max;
             const reported = !block.too_large;
-            if (decoded.truncated or block.list_size > session.options.header_list_max or
+            if (truncated or block.list_size > session.options.header_list_max or
                 block.fields > session.options.fields_max) block.too_large = true;
             // The field that breaks the limit is reported if it was cut.
-            if (block.too_large and !(reported and decoded.truncated)) {
+            if (block.too_large and !(reported and truncated)) {
                 stream.message.skip(field.name, value) catch try session.resetProvoked(stream, .protocol_error);
                 continue;
             }
@@ -812,9 +818,9 @@ pub const Session = struct {
             if (block.kind == .request and std.mem.eql(u8, field.name, "priority")) setPriority(stream, field.value);
             return .{ .field = .{
                 .stream = stream.id,
-                .name = field.name,
-                .value = field.value,
-                .truncated = decoded.truncated,
+                .name = reported_name,
+                .value = reported_value,
+                .truncated = truncated,
             } };
         }
         return null;
@@ -1324,7 +1330,10 @@ pub const Session = struct {
     }
 
     fn readBody(session: *Session, source: anytype) !void {
-        while (session.nextToSend()) |stream| {
+        // What a source queued without giving any data, such as the head of a
+        // new request, goes out before the next source is asked.
+        while (!session.hasQueued()) {
+            const stream = session.nextToSend() orelse return;
             const id = stream.id;
             const room: usize = @intCast(@min(session.send_window, stream.send_window, session.peer.payload_max, data_bytes_max));
             session.in_source = true;
@@ -1388,14 +1397,14 @@ pub const Session = struct {
     }
 
     fn reserve(session: *Session, len: usize) error{ OutputFull, OutOfMemory }!void {
-        if (session.queue.len - session.queue_end >= len) return;
         const pending = session.queue[session.queue_start..session.queue_end];
         const needed = pending.len + len;
         if (needed > session.options.output_bytes_max) return error.OutputFull;
+        if (session.queue.len - session.queue_end >= len) return;
         if (needed <= session.queue.len) {
             std.mem.copyForwards(u8, session.queue, pending);
         } else {
-            const size = @min(@max(needed, session.queue.len * 2), session.options.output_bytes_max);
+            const size = @max(needed, @min(session.queue.len * 2, session.options.output_bytes_max));
             const larger = try session.gpa.alloc(u8, size);
             @memcpy(larger[0..pending.len], pending);
             std.crypto.secureZero(u8, session.queue);

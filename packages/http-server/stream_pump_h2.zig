@@ -970,11 +970,18 @@ pub fn Ops(comptime Self: type) type {
         /// applies.
         pub fn finishedReason(slot: *ConnSlot, now_ns: i64) ?CloseReason {
             const session = slot.h2_sess orelse return null;
-            if (!session.isFinished() or slot.tx_off < slot.tx_len or slot.filter.pendingRawBytes() > 0) return null;
+            if (!isLingering(slot)) return null;
             const since = slot.h2_state.finished_ns orelse now_ns;
             slot.h2_state.finished_ns = since;
             if (now_ns -| since < Self.h2_linger_ns) return null;
             return if (session.hasFailed()) .bad_request else .app_closed;
+        }
+
+        /// Whether the connection is finished and all of its output is gone, so
+        /// that only the peer is waited for.
+        pub fn isLingering(slot: *const ConnSlot) bool {
+            const session = slot.h2_sess orelse return false;
+            return session.isFinished() and slot.tx_off >= slot.tx_len and slot.filter.pendingRawBytes() == 0;
         }
 
         pub fn initSlotH2(self: *Self, idx: usize, now_ns: i64) bool {

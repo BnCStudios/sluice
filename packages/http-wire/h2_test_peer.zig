@@ -65,6 +65,7 @@ pub const TestClient = struct {
 
     /// Returns the stream as the server's API numbers it.
     pub fn request(client: *TestClient, method: []const u8, path: []const u8, options: RequestOptions) !i32 {
+        if (client.session.last_stream + 1 >= 2 * streams_max) return error.TooManyRequests;
         var fields: [16]h2.Field = undefined;
         fields[0..4].* = .{
             .{ .name = ":method", .value = method },
@@ -132,8 +133,8 @@ pub const TestClient = struct {
 
 /// Answers with an application that provides
 /// `onRequest(*App, *h2.Session, StreamId)`, called once a request is complete,
-/// `read` for response bodies, and optionally `onHead` (called instead at the
-/// end of its head), `onField`, `onData` and `onClosed`.
+/// `read` for response bodies, and optionally `onHead` (called at the end of
+/// its head), `onField`, `onData` and `onClosed`.
 pub fn TestServer(comptime App: type) type {
     return struct {
         session: *h2.Session,
@@ -168,7 +169,7 @@ pub fn TestServer(comptime App: type) type {
                 .field => |field| if (@hasDecl(App, "onField")) try server.app.onField(field.name, field.value),
                 .data => |data| if (@hasDecl(App, "onData")) try server.app.onData(data.bytes),
                 .head_end => |head| {
-                    if (@hasDecl(App, "onHead")) try server.app.onHead(server.session, head.stream);
+                    if (@hasDecl(App, "onHead") and head.kind == .request) try server.app.onHead(server.session, head.stream);
                     if (head.end_stream) try server.app.onRequest(server.session, head.stream);
                 },
                 .data_end => |end| try server.app.onRequest(server.session, end.stream),
@@ -226,4 +227,51 @@ test "a test client gets a response from a test server" {
     try std.testing.expectEqualStrings("text/plain", item.field("content-type").?);
     try std.testing.expectEqualStrings("ok-h2", item.body.items);
     try std.testing.expectEqual(.no_error, item.closed.?);
+}
+
+test "the client refuses requests beyond its records, and trailers are no second head" {
+    const gpa = std.testing.allocator;
+    const App = struct {
+        heads: u32 = 0,
+        requests: u32 = 0,
+
+        pub fn onHead(app: *@This(), session: *h2.Session, id: h2.StreamId) !void {
+            app.heads += 1;
+            try session.respond(id, &.{.{ .name = ":status", .value = "204" }}, .none);
+        }
+
+        pub fn onRequest(app: *@This(), _: *h2.Session, _: h2.StreamId) !void {
+            app.requests += 1;
+        }
+
+        pub fn read(_: *@This(), _: h2.StreamId, _: []u8) h2.Read {
+            return .failed;
+        }
+    };
+    var app: App = .{};
+    var server: TestServer(App) = try .init(gpa, &app, .{});
+    defer server.deinit();
+    const client: *TestClient = try .create(gpa, .{});
+    defer client.destroy();
+    for (0..TestClient.streams_max) |_| {
+        _ = try client.request("GET", "/", .{});
+        for (0..4) |_| {
+            const request = try client.output();
+            try server.receive(request);
+            try client.sent(request.len);
+            const response = try server.output();
+            try client.receive(response);
+            try server.sent(response.len);
+        }
+    }
+    try std.testing.expectEqual(TestClient.streams_max, client.closed);
+    try std.testing.expectError(error.TooManyRequests, client.request("GET", "/", .{}));
+
+    // HEADERS for a POST and trailers `x: y`, by hand.
+    try server.receive("\x00\x00\x06\x01\x04\x00\x00\x01\x01\x83\x87\x84\x41\x01a");
+    try std.testing.expectEqual(TestClient.streams_max + 1, app.heads);
+    try std.testing.expectEqual(TestClient.streams_max, app.requests);
+    try server.receive("\x00\x00\x05\x01\x05\x00\x00\x01\x01\x00\x01x\x01y");
+    try std.testing.expectEqual(TestClient.streams_max + 1, app.heads);
+    try std.testing.expectEqual(TestClient.streams_max + 1, app.requests);
 }

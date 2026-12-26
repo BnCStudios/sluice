@@ -663,6 +663,25 @@ test "a list over the limit is reported as such and leaves the tables in step" {
         try testing.expect(pair.wire.bytes.items.len < 20);
         try pair.expect("head3 :method:3 :scheme:5 :authority:11 :path:1 x:5 request3/end");
     }
+    // Limits below the size of the decoder's buffer, for a new field, for one
+    // from the table and for a static name.
+    const small: Field = .{ .name = "x", .value = long[0..100] };
+    var tight: Pair = try .server(.{ .field_bytes_max = 64 });
+    defer tight.deinit();
+    tight.subject.log_fields = true;
+    for ([_]u31{ 1, 3 }) |stream| {
+        var expected: [200]u8 = undefined;
+        try tight.wire.head(stream, &(get ++ .{small} ++ .{entry}), true);
+        try tight.expect(try std.fmt.bufPrint(&expected, "head{0d} :method:3 :scheme:5 :authority:11 :path:1 x:63+ request{0d}/end/large", .{stream}));
+    }
+    try tight.wire.head(5, &(get ++ .{Field{ .name = "x", .value = long[0..63] }}), true);
+    try tight.expect("head5 :method:3 :scheme:5 :authority:11 :path:1 x:63 request5/end");
+    var tighter: Pair = try .server(.{ .field_bytes_max = 24 });
+    defer tighter.deinit();
+    tighter.subject.log_fields = true;
+    try tighter.wire.head(1, &(get ++ .{Field{ .name = "access-control-allow-origin", .value = "*" }}), true);
+    try tighter.expect("head1 :method:3 :scheme:5 :authority:11 :path:1 access-control-allow-ori:0+ request1/end/large");
+
     // A path that is too long is itself reported, so it can be answered as such.
     var pair: Pair = try .server(.{ .field_bytes_max = 4096 });
     defer pair.deinit();
@@ -671,7 +690,7 @@ test "a list over the limit is reported as such and leaves the tables in step" {
     var fields = get;
     fields[3].value = "/" ++ long[0..9000];
     try pair.wire.head(1, &fields, true);
-    try pair.expect("head1 :method:3 :scheme:5 :authority:11 :path:4096+ request1/end/large");
+    try pair.expect("head1 :method:3 :scheme:5 :authority:11 :path:4091+ request1/end/large");
 }
 
 test "a small encoding costs no more than the limit on its list" {
@@ -1284,6 +1303,74 @@ test "output is bounded and unusable fields are refused before anything is queue
     try testing.expectError(error.InvalidStream, session.respond(1, &ok, .none));
     try testing.expectError(error.InvalidStream, session.respondInterim(1, &ok));
     try pair.expect("HEADERS1 :status=3 HEADERS1/end :status=3 x=1 sent1 closed1=no_error");
+}
+
+test "output is bounded below the size of its buffer too" {
+    var pair: Pair = try .server(.{ .output_bytes_max = 128 });
+    defer pair.deinit();
+    const session = pair.subject.session;
+    try pair.wire.head(1, &get, true);
+    try pair.expect("head1 request1/end");
+    const long: [1024]u8 = @splat('v');
+    try testing.expectError(error.OutputFull, session.respond(1, &.{ ok[0], .{ .name = "x", .value = &long } }, .none));
+    // A PING answer has 17 octets, so 7 fit and the eighth breaks the limit.
+    for (0..7) |_| try pair.wire.add(.ping, 0, 0, "12345678");
+    try pair.subject.feed(pair.wire.bytes.items);
+    try testing.expectError(error.OutputFull, session.respond(1, &ok, .none));
+    try testing.expectError(error.OutputFlood, pair.subject.feed(pair.wire.bytes.items));
+}
+
+test "a source may open a request, whose head goes out before any body" {
+    const Source = struct {
+        session: *Session,
+        opened: u31 = 0,
+        way: enum { blocked, data, failed },
+
+        pub fn read(source: *@This(), id: h2.StreamId, out: []u8) h2.Read {
+            if (id == 1 and source.opened == 0) {
+                source.opened = source.session.request(&post, .{ .body = .source }) catch return .failed;
+                switch (source.way) {
+                    .blocked => return .blocked,
+                    .failed => return .failed,
+                    .data => {},
+                }
+            }
+            out[0] = 'x';
+            return .{ .data = .{ .len = 1, .end = .stream } };
+        }
+    };
+    for ([_]struct { @FieldType(Source, "way"), []const u8 }{
+        .{ .blocked, "HEADERS3 DATA3:1/end" },
+        .{ .data, "DATA1:1/end HEADERS3 DATA3:1/end" },
+        .{ .failed, "HEADERS3 RST1=internal_error DATA3:1/end" },
+    }) |case| {
+        var subject: Subject = try .init(.client, .{ .settings = &.{.{ .id = .enable_push, .value = 0 }} });
+        defer subject.deinit();
+        const session = subject.session;
+        var source: Source = .{ .session = session, .way = case[0] };
+        try testing.expectEqual(1, try session.request(&post, .{ .body = .source }));
+        const start = (try session.output(&source)).len;
+        session.sent(start);
+        while (true) {
+            const bytes = try session.output(&source);
+            if (bytes.len == 0) break;
+            var rest: []const u8 = bytes;
+            while (rest.len > 0) {
+                const header: frame.Header = .parse(rest[0..frame.header_len]);
+                const payload = rest[frame.header_len..][0..header.len];
+                switch (header.type) {
+                    .headers => try subject.print("HEADERS{d}", .{header.stream}),
+                    .data => try subject.print("DATA{d}:{d}{s}", .{ header.stream, header.len, if (header.has(frame.flag.end_stream)) "/end" else "" }),
+                    .rst_stream => try subject.print("RST{d}={s}", .{ header.stream, codeName(frame.readErrorCode(payload[0..4])) }),
+                    else => return error.UnexpectedFrame,
+                }
+                rest = rest[frame.header_len + payload.len ..];
+            }
+            session.sent(bytes.len);
+            while (session.takeEvent()) |_| {}
+        }
+        try subject.expect(case[1]);
+    }
 }
 
 test "a graceful shutdown finishes open streams and ignores later ones" {

@@ -7,6 +7,7 @@ stays bounded. With --h2spec PATH the conformance suite runs too.
 Run with a server built with HTTP/2. Standard library only.
 """
 import argparse
+from collections import Counter
 from contextlib import closing
 from pathlib import Path
 import re
@@ -30,7 +31,12 @@ RSS_GROWTH_MAX = 64 * 1024 * 1024
 # h2spec wants a connection error for a request on a lower stream than an
 # earlier one. The server ignores it: after its own RST_STREAM such a frame can
 # be a race.
-H2SPEC_EXPECTED = ["Sends stream identifier that is numerically smaller than previous"]
+H2SPEC_FAILED = ["Sends stream identifier that is numerically smaller than previous"]
+
+
+# It is skipped when the server's initial window is not the one it wants.
+H2SPEC_SKIPPED = ["Sends a SETTINGS frame for window size to be negative"]
+H2SPEC_TESTS = 147
 
 
 def frame(kind, flags=0, stream=0, payload=b""):
@@ -187,8 +193,18 @@ def cheap_frames(port):
 def unread_replies(port):
     """A client that asks for replies and never reads them."""
     with closing(Connection(port)) as connection:
-        connection.sock.settimeout(5)
-        connection.attack(frame(PING, 0, 0, b"12345678") * 200_000)
+        ping = frame(PING, 0, 0, b"12345678")
+        connection.attack(ping * 200_000)
+        # The end cannot arrive behind octets that are never read, but sending
+        # to a closed connection fails.
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            try:
+                connection.sock.sendall(ping)
+            except (ConnectionError, ssl.SSLError):
+                return
+            time.sleep(0.1)
+        raise AssertionError("the server kept a client that never reads")
 
 
 def closed_window(port):
@@ -218,11 +234,19 @@ def h2spec(path, port):
     run = subprocess.run([path, "-h", IP, "-p", str(port), "-t", "-k", "-S", "-P", "/healthz", "-o", "2"],
                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=400)
     text = run.stdout.replace("\r", "\n")
-    failed = sorted(set(re.findall(r"\u00d7 \d+: (.*)", text)))
-    summary = re.search(r"(\d+) tests, (\d+) passed.*", text)
-    assert summary and int(summary[2]) > 100, text[-2000:]
+    # Each case is printed when it starts and again with a mark for its result.
+    # A skipped one has no mark. Failures are repeated at the end.
+    results, _, _ = text.partition("\nFailures:")
+    cases = Counter(re.findall(r"^ +(?:[\u2714\u00d7] )?\d+: (.*)$", results, re.M))
+    marked = Counter(re.findall(r"^ +[\u2714\u00d7] \d+: (.*)$", results, re.M))
+    failed = re.findall(r"^ +\u00d7 \d+: (.*)$", results, re.M)
+    skipped = [name for name in cases if marked[name] * 2 < cases[name]]
+    summary = re.search(r"(\d+) tests, (\d+) passed, (\d+) skipped, (\d+) failed", text)
+    assert summary, text[-2000:]
     print("h2spec:", summary[0])
-    assert failed == H2SPEC_EXPECTED, failed
+    assert (failed, skipped) == (H2SPEC_FAILED, H2SPEC_SKIPPED), (failed, skipped)
+    counts = [H2SPEC_TESTS, H2SPEC_TESTS - len(skipped) - len(failed), len(skipped), len(failed)]
+    assert [int(count) for count in summary.groups()] == counts, summary[0]
 
 
 def main():

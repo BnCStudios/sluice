@@ -2726,6 +2726,31 @@ test "a finished HTTP/2 connection keeps output that its peer has not read" {
     };
 }
 
+test "a request timeout does not cut the wait of a finished HTTP/2 connection short" {
+    if (comptime !build_options.enable_h2) return;
+    const linger = H2Rig.Pump.h2_linger_ns;
+    const timeout = linger / 10;
+    for ([_]bool{ true, false }) |reads| {
+        var rig: H2Rig = try .init(.{ .enable_h2 = true, .idle_timeout_ns = 60 * linger, .request_timeout_ns = timeout }, .{}, false);
+        defer rig.deinit();
+        const slot = &rig.pump.slots[0];
+        // The first frame after the preface is invalid, so no request opens.
+        try rig.exchange(30);
+        _ = try rig.pump.feedRaw(rig.conn_id, "\x00\x00\x08\x06\x00\x00\x00\x00\x0112345678", 30);
+        const since = slot.request_started_ns.?;
+        if (reads) {
+            var out: [512]u8 = undefined;
+            while (rig.pump.drainRaw(rig.conn_id, &out) > 0) {}
+            for ([_]i64{ 31, since + timeout, 30 + linger }) |now| try std.testing.expectEqual(0, rig.pump.tick(now));
+            try std.testing.expectEqual(1, rig.pump.tick(31 + linger));
+        } else {
+            // Output that nobody reads keeps the connection no longer than the timeout.
+            try std.testing.expectEqual(0, rig.pump.tick(since + timeout - 1));
+            try std.testing.expectEqual(1, rig.pump.tick(since + timeout));
+        }
+    }
+}
+
 test "input after an HTTP/2 connection error does not keep a peer that never reads" {
     if (comptime !build_options.enable_h2) return;
     var rig: H2Rig = try .init(.{ .enable_h2 = true, .idle_timeout_ns = 1000 }, .{}, false);
