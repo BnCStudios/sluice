@@ -1022,7 +1022,7 @@ test "GOAWAY from a server" {
     // First announce the end, then name the last request.
     try pair.server.sendGoaway(frame.varint_max - 3);
     try pair.server.sendGoaway(pair.server.next_request);
-    try testing.expect(!pair.server.drained());
+    try testing.expect(!pair.server.drained(false));
     log.text.clearRetainingCapacity();
     try pair.move(pair.server, pair.client, &log);
     try log.expect("goaway 4611686018427387900\ngoaway 4\n");
@@ -1035,9 +1035,9 @@ test "GOAWAY from a server" {
     try pair.server.sendResponse(0, &ok_fields, true);
     try pair.move(pair.server, pair.client, &log);
     try log.expect("0 head :status: 200\n0 head end\n0 end\n");
-    try testing.expect(!pair.server.drained());
+    try testing.expect(pair.server.requestOpen() and !pair.server.drained(false));
     try pair.server.streamClosed(0);
-    try testing.expect(pair.server.drained());
+    try testing.expect(!pair.server.requestOpen() and pair.server.drained(false));
 }
 
 test "a failed connection sends nothing more" {

@@ -101,7 +101,10 @@ pub const h3_server_max_peers_cap: usize = 8;
 
 /// The client has this long to close a connection whose exchange is over. A
 /// close from the server can make it drop a response that it has acknowledged
-/// but not read yet. A new peer that needs the slot does not have to wait.
+/// but not read yet. The time is not promised: an Initial from the same address
+/// and port ends it, and so does one from any new peer when all slots are taken,
+/// in both cases before the new address is validated. A response that is not
+/// acknowledged yet cannot be cut off that way.
 const delivered_linger_ns: u64 = 1 * std.time.ns_per_s;
 /// The same while the server drains, and the time that a new connection then has
 /// to begin a request.
@@ -334,6 +337,16 @@ pub const H3PeerSlot = struct {
     }
 };
 
+test "a response counts once, when it is delivered or when its slot ends first" {
+    if (!build_options.enable_quic) return error.SkipZigTest;
+    var slot: H3PeerSlot = .{ .active = true };
+    try std.testing.expect(!slot.endsUncounted());
+    slot.peer.response_submitted = true;
+    try std.testing.expect(slot.endsUncounted());
+    slot.delivered_ns = 1;
+    try std.testing.expect(!slot.endsUncounted());
+}
+
 fn generateUniqueServerScid(io: std.Io, slots: []const H3PeerSlot) c.ngtcp2_cid {
     var scid = c.ngtcp2_cid{ .datalen = h3_server_scid_len, .data = @splat(0) };
     for (0..16) |_| {
@@ -530,14 +543,19 @@ fn flushSlotOrClose(
 }
 
 /// Tells the peer that its connection ends and frees the slot. Without a
-/// `reason` the HTTP/3 failure is sent, or that there was none, or during the
-/// handshake that the server refuses the connection. Delivery is best effort;
-/// only cancelation is reported.
+/// `reason` it sends the HTTP/3 failure, or whether the client got the outcome
+/// of its request, or during the handshake that the server refuses the
+/// connection. Delivery is best effort; only cancelation is reported.
 ///
-/// A slot goes without a word when the peer closed first, when the idle timeout
-/// has passed (RFC 9000 Section 10.1), when a new peer takes the place of an
-/// unfinished handshake, whose client starts again by repeating its Initial,
-/// and when the caller cancels the listener.
+/// A slot goes without a word when
+/// - the peer closed first,
+/// - the idle timeout has passed (RFC 9000 Section 10.1),
+/// - a new peer takes the place of an unfinished handshake, whose client starts
+///   again by repeating its Initial,
+/// - the first datagram is not a valid Initial, or its slot cannot be set up,
+/// - the limit for addresses that are not validated is used up (RFC 9000
+///   Section 8.1), so that ngtcp2 writes no packet,
+/// - the caller cancels the listener, or its socket fails.
 fn closeSlot(
     io: std.Io,
     slot: *H3PeerSlot,
@@ -546,11 +564,10 @@ fn closeSlot(
     ts: u64,
 ) error{Canceled}!void {
     const ccerr: c.ngtcp2_ccerr = if (reason) |given| given.* else wire.h3CloseReason(&slot.peer) orelse none: {
+        if (slot.handshakeCompleted()) break :none wire.unfinishedCloseReason(&slot.peer);
         var ccerr: c.ngtcp2_ccerr = undefined;
         c.ngtcp2_ccerr_default(&ccerr);
-        if (slot.handshakeCompleted()) {
-            c.ngtcp2_ccerr_set_application_error(&ccerr, @backingInt(wire.h3_session.ErrorCode.no_error), null, 0);
-        } else c.ngtcp2_ccerr_set_transport_error(&ccerr, c.NGTCP2_CONNECTION_REFUSED, null, 0);
+        c.ngtcp2_ccerr_set_transport_error(&ccerr, c.NGTCP2_CONNECTION_REFUSED, null, 0);
         break :none ccerr;
     };
     var close_packet: [1452]u8 = undefined;
@@ -562,6 +579,19 @@ fn closeSlot(
         error.Canceled => return error.Canceled,
         else => {},
     };
+}
+
+/// Ends a connection whose handshake TLS refused, with the TLS alert.
+fn closeRefusedHandshake(
+    io: std.Io,
+    slot: *H3PeerSlot,
+    srv_sock: *const @import("core_io").os_driver.UdpSocket,
+    ts: u64,
+) error{Canceled}!void {
+    var reason: c.ngtcp2_ccerr = undefined;
+    c.ngtcp2_ccerr_default(&reason);
+    c.ngtcp2_ccerr_set_tls_alert(&reason, c.ngtcp2_conn_get_tls_alert(slot.peer.conn), null, 0);
+    try closeSlot(io, slot, srv_sock, &reason, ts);
 }
 
 /// Serves one completed HTTP/3 exchange while keeping per-peer receive and
@@ -741,10 +771,7 @@ pub fn serveH3WithSource(
             const ts = quicTimestamp(io);
             const rrc = c.ngtcp2_conn_read_pkt(slot.peer.conn, &slot.srv_path, &pi, &rx_buf, pkt.len, ts);
             if (rrc == c.NGTCP2_ERR_CRYPTO) {
-                var reason: c.ngtcp2_ccerr = undefined;
-                c.ngtcp2_ccerr_default(&reason);
-                c.ngtcp2_ccerr_set_tls_alert(&reason, c.ngtcp2_conn_get_tls_alert(slot.peer.conn), null, 0);
-                try closeSlot(io, slot, srv_sock, &reason, ts);
+                try closeRefusedHandshake(io, slot, srv_sock, ts);
                 continue;
             }
             if (wire.h3CloseReason(&slot.peer) != null) {
@@ -853,8 +880,9 @@ pub fn serveH3WithSource(
 
         // Decrypt and validate the Initial in the staging slot before evicting an
         // occupied handshake slot, so a corrupted packet leaves existing handshakes intact.
-        if (c.ngtcp2_conn_read_pkt(slot.peer.conn, &slot.srv_path, &pi, &rx_buf, pkt.len, ts) != 0) {
-            slot.deinit();
+        const admitted = c.ngtcp2_conn_read_pkt(slot.peer.conn, &slot.srv_path, &pi, &rx_buf, pkt.len, ts);
+        if (admitted != 0) {
+            if (admitted == c.NGTCP2_ERR_CRYPTO) try closeRefusedHandshake(io, slot, srv_sock, ts) else slot.deinit();
             continue;
         }
         if (evict_idx) |eidx| {

@@ -102,6 +102,42 @@ test "an exchange ends only when its response and GOAWAY are acknowledged" {
     try std.testing.expect(!wire.exchangeDelivered(&peer));
 }
 
+test "an exchange does not wait for a GOAWAY that has no credit" {
+    if (!build_options.enable_quic) return error.SkipZigTest;
+    for ([_]enum { stream, connection }{ .stream, .connection }) |limit| {
+        var peer = PeerCtx{ .is_server = true, .request_stream = 0, .response_submitted = true, .response_stream_closed = true };
+        try peer.initH3();
+        defer peer.deinitH3();
+        const h3 = peer.h3.?;
+        h3.bind(3, 7, 11);
+        try h3.sendGoaway(4);
+        // The client took part of the control stream and gives no more credit.
+        h3.wrote(3, 1);
+        _ = h3.acknowledged(3, 1);
+        try std.testing.expect(!wire.exchangeDelivered(&peer));
+        switch (limit) {
+            .stream => h3.blocked(3),
+            .connection => peer.connection_blocked = true,
+        }
+        try std.testing.expect(wire.exchangeDelivered(&peer));
+        peer.response_stream_closed = false;
+        try std.testing.expect(!wire.exchangeDelivered(&peer));
+        peer.response_stream_closed = true;
+        // With credit the rest is sent, and then only its acknowledgment counts.
+        h3.unblocked(3);
+        peer.connection_blocked = false;
+        var vectors: [4][]const u8 = undefined;
+        const write = h3.nextWrite(&vectors).?;
+        var len: usize = 0;
+        for (vectors[0..write.count]) |vector| len += vector.len;
+        h3.wrote(3, len);
+        peer.connection_blocked = true;
+        try std.testing.expect(!wire.exchangeDelivered(&peer));
+        _ = h3.acknowledged(3, len);
+        try std.testing.expect(wire.exchangeDelivered(&peer));
+    }
+}
+
 test "HTTP/3 GOAWAY fails only a request that the server refuses" {
     if (!build_options.enable_quic) return error.SkipZigTest;
     var peer = PeerCtx{ .is_server = false, .request_stream = 0 };

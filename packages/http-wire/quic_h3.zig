@@ -584,16 +584,28 @@ pub fn flushPeerToUdp(
 }
 
 /// Whether the client has acknowledged the whole response or reset and the
-/// GOAWAY after it, so that closing the connection takes nothing from it.
+/// GOAWAY after it, so that closing the connection takes nothing from it. It
+/// is for right after a flush, which finds out whether GOAWAY has credit.
 pub fn exchangeDelivered(peer: *const PeerCtx) bool {
     if (!peer.response_stream_closed or !(peer.response_submitted or peer.request_failed)) return false;
-    return peer.h3.?.drained();
+    return peer.h3.?.drained(peer.connection_blocked);
 }
 
 /// The reason to close with, once the HTTP/3 session has failed.
 pub fn h3CloseReason(peer: *const PeerCtx) ?c.ngtcp2_ccerr {
     const h3 = peer.h3 orelse return null;
-    const code = h3.failure orelse return null;
+    return applicationReason(h3.failure orelse return null);
+}
+
+/// The reason to close with when the HTTP/3 session has not failed. It is an
+/// error if the client did not get the whole outcome of its request.
+pub fn unfinishedCloseReason(peer: *const PeerCtx) c.ngtcp2_ccerr {
+    const open = if (peer.h3) |h3| h3.requestOpen() else false;
+    if (!open) return applicationReason(.no_error);
+    return applicationReason(if (peer.response_submitted or peer.request_failed) .internal_error else .request_incomplete);
+}
+
+fn applicationReason(code: h3_session.ErrorCode) c.ngtcp2_ccerr {
     var reason: c.ngtcp2_ccerr = undefined;
     c.ngtcp2_ccerr_default(&reason);
     c.ngtcp2_ccerr_set_application_error(&reason, @backingInt(code), null, 0);

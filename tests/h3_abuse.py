@@ -1,5 +1,6 @@
 """Check HTTP/3 requests, protocol errors and limits against a running server."""
 import asyncio
+from dataclasses import replace
 from pathlib import Path
 import socket
 import ssl
@@ -20,12 +21,14 @@ import pylsqpack
 NO_ERROR, STREAM_CREATION_ERROR, CLOSED_CRITICAL_STREAM = 0x100, 0x103, 0x104
 FRAME_UNEXPECTED, FRAME_ERROR, EXCESSIVE_LOAD, ID_ERROR = 0x105, 0x106, 0x107, 0x108
 SETTINGS_ERROR, MISSING_SETTINGS, REQUEST_CANCELLED = 0x109, 0x10A, 0x10C
+INTERNAL_ERROR = 0x102
 REQUEST_INCOMPLETE, MESSAGE_ERROR = 0x10D, 0x10E
 QPACK_DECOMPRESSION_FAILED, QPACK_ENCODER_STREAM_ERROR, QPACK_DECODER_STREAM_ERROR = 0x200, 0x201, 0x202
 
 # The server gives each connection this long (H3ServerOptions.exchange_timeout_ns).
 EXCHANGE_TIMEOUT = 5
 CONNECTION_REFUSED = 0x02
+NO_APPLICATION_PROTOCOL = 0x178
 SETTINGS = b"\x00\x04\x00"
 
 
@@ -303,8 +306,32 @@ async def stalls(target):
     # The server says that the connections are over, and answers none of the requests.
     for client in opened:
         await client.until(lambda: client.closed is not None, 1, "deadline")
-        assert client.closed == NO_ERROR and 0 not in client.streams, (client.closed, client.streams)
+        assert client.closed == REQUEST_INCOMPLETE and 0 not in client.streams, (client.closed, client.streams)
         client._transport.close()
+
+    # Nor does a client that takes only part of its response get told that all is well.
+    client = await open_idle(target, ShortResponse)
+    client.write(client._quic.get_next_available_stream_id(), GET, True)
+    await client.until(lambda: client.closed is not None, EXCHANGE_TIMEOUT + 1, "response cut off")
+    assert client.closed == INTERNAL_ERROR and len(client.streams[0]) == 9, (client.closed, client.streams)
+    client._transport.close()
+
+
+class ShortResponse(Raw):
+    """Gives a response credit for 9 octets."""
+
+    def __init__(self, quic, *args, **kwargs):
+        super().__init__(quic, *args, **kwargs)
+        quic._local_max_stream_data_bidi_local = 9
+        quic._write_stream_limits = lambda *args, **kwargs: None
+
+
+class NoControlCredit(Raw):
+    """Gives the server's unidirectional streams no credit."""
+
+    def __init__(self, quic, *args, **kwargs):
+        super().__init__(quic, *args, **kwargs)
+        quic._local_max_stream_data_uni = 0
 
 
 class LossyPath(asyncio.DatagramProtocol):
@@ -389,19 +416,40 @@ async def reuse(target):
         client._transport.close()
     path.close()
 
+    # Nor do clients to which the server cannot send its GOAWAY.
+    opened = []
+    for _ in range(8):
+        client = await open_idle(target, NoControlCredit)
+        client.write(client._quic.get_next_available_stream_id(), GET, True)
+        await client.until(lambda: 0 in client.streams, 1, "no credit for GOAWAY")
+        opened.append(client)
+    started = time.monotonic()
+    assert (await exchange(target))[0] == b"200"
+    assert time.monotonic() - started < 0.6, time.monotonic() - started
+    for client in opened:
+        while client.closed is None and time.monotonic() - started < 2.5:
+            client._quic.send_ping(0)
+            client.transmit()
+            await asyncio.sleep(0.05)
+        assert client.closed == NO_ERROR and 3 not in client.streams, (client.closed, client.streams)
+        client._transport.close()
+
 
 class Handshake:
     """A client that sends its first flight and then only listens."""
 
-    def __init__(self, target):
+    def __init__(self, target, **options):
         config, port = target
+        config = replace(config, **options)
         self.port, self.quic = port, QuicConnection(configuration=config)
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.sock.bind(("127.0.0.1", 0))
         self.sock.settimeout(0.2)
         self.quic.connect(("127.0.0.1", port), now=time.monotonic())
+        self.datagrams = 0
         for data, address in self.quic.datagrams_to_send(now=time.monotonic()):
             self.sock.sendto(data, address)
+            self.datagrams += 1
 
     def close_code(self, timeout):
         deadline = time.monotonic() + timeout
@@ -416,9 +464,9 @@ class Handshake:
         raise AssertionError("no close")
 
 
-async def open_idle(target):
+async def open_idle(target, protocol=Raw):
     config, port = target
-    context = connect("127.0.0.1", port, configuration=config, create_protocol=Raw)
+    context = connect("127.0.0.1", port, configuration=config, create_protocol=protocol)
     client = await context.__aenter__()
     client.context = context  # Collecting it would close the connection.
     return client
@@ -426,6 +474,9 @@ async def open_idle(target):
 
 async def farewells(target):
     """Connections without a request also hear when the server gives them up."""
+    # TLS refuses this one in the datagram that would open the connection.
+    refused = Handshake(target, alpn_protocols=["foo"], max_datagram_size=1900)
+    assert refused.datagrams == 1 and refused.close_code(1) == NO_APPLICATION_PROTOCOL
     handshake = Handshake(target)
     idle = await open_idle(target)
     await idle.until(lambda: idle.closed is not None, EXCHANGE_TIMEOUT + 1.5, "idle until the deadline")

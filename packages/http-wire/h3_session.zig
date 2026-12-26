@@ -346,12 +346,19 @@ pub const Connection = struct {
         conn.own_goaway = first_refused;
     }
 
-    /// Whether the peer has our GOAWAY and no request is left, so that the
-    /// connection may close.
-    pub fn drained(conn: *const Connection) bool {
-        if (conn.own_goaway == null or conn.critical.?[0].out.count > 0) return false;
-        for (conn.requests) |request| if (request.id != null) return false;
-        return true;
+    /// Whether no request is left and the peer has our GOAWAY, so that the
+    /// connection may close. A peer that gives no credit for the GOAWAY, on the
+    /// control stream or with `no_credit` on the whole connection, goes without.
+    pub fn drained(conn: *const Connection, no_credit: bool) bool {
+        if (conn.own_goaway == null or conn.requestOpen()) return false;
+        const control = &conn.critical.?[0].out;
+        return control.count == 0 or (control.sent < control.queued and (no_credit or control.blocked));
+    }
+
+    /// Whether a request has begun and its stream has not closed.
+    pub fn requestOpen(conn: *const Connection) bool {
+        for (conn.requests) |request| if (request.id != null) return true;
+        return false;
     }
 
     fn writable(conn: *Connection, stream: StreamId) error{StreamClosed}!*Outgoing {
