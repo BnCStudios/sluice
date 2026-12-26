@@ -79,6 +79,29 @@ test "HTTP/3 response callbacks enforce the cumulative body limit" {
     }
 }
 
+test "an exchange ends only when its response and GOAWAY are acknowledged" {
+    if (!build_options.enable_quic) return error.SkipZigTest;
+    var peer = PeerCtx{ .is_server = true, .request_stream = 0, .response_submitted = true };
+    try peer.initH3();
+    defer peer.deinitH3();
+    const h3 = peer.h3.?;
+    h3.bind(3, 7, 11);
+    try h3.sendGoaway(4);
+    peer.response_stream_closed = true;
+    try std.testing.expect(!wire.exchangeDelivered(&peer));
+    var vectors: [4][]const u8 = undefined;
+    const write = h3.nextWrite(&vectors).?;
+    var len: usize = 0;
+    for (vectors[0..write.count]) |vector| len += vector.len;
+    try std.testing.expectEqual(3, write.stream);
+    h3.wrote(3, len);
+    try std.testing.expect(!wire.exchangeDelivered(&peer));
+    _ = h3.acknowledged(3, len);
+    try std.testing.expect(wire.exchangeDelivered(&peer));
+    peer.response_stream_closed = false;
+    try std.testing.expect(!wire.exchangeDelivered(&peer));
+}
+
 test "HTTP/3 GOAWAY fails only a request that the server refuses" {
     if (!build_options.enable_quic) return error.SkipZigTest;
     var peer = PeerCtx{ .is_server = false, .request_stream = 0 };

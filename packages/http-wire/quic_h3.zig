@@ -8,7 +8,7 @@ const build_options = @import("build_options");
 const tls = @import("tls");
 const c_cores = @import("c_cores.zig");
 const c = c_cores.c;
-const h3_session = @import("http_framing").h3_session;
+pub const h3_session = @import("http_framing").h3_session;
 
 pub const Field = h3_session.Field;
 
@@ -322,6 +322,7 @@ fn failStream(peer: *PeerCtx, stream_id: i64, code: h3_session.ErrorCode) EventE
         if (peer.is_server) peer.request_failed = true else peer.resp_failed = true;
     }
     if (c.ngtcp2_conn_shutdown_stream(peer.conn, 0, stream_id, @backingInt(code)) != 0) return error.CallbackFailure;
+    announceLastRequest(peer);
 }
 
 fn serverEvent(peer: *PeerCtx, event: h3_session.Event) EventError!void {
@@ -339,6 +340,7 @@ fn serverEvent(peer: *PeerCtx, event: h3_session.Event) EventError!void {
             // The response does not depend on the rest of the request.
             if (c.ngtcp2_conn_shutdown_stream_read(peer.conn, 0, @intCast(refused.stream), @backingInt(h3_session.ErrorCode.no_error)) != 0)
                 return error.CallbackFailure;
+            announceLastRequest(peer);
         },
         .stream_error => |failed| try failStream(peer, @intCast(failed.stream), failed.code),
         .stop_sending => |unwanted| try stopSending(peer, unwanted.stream, unwanted.code),
@@ -427,11 +429,13 @@ fn respond(peer: *PeerCtx, stream: h3_session.StreamId) EventError!void {
     announceLastRequest(peer);
 }
 
-/// The transport admits one request per connection. This tells the client to
-/// open a new connection for the next one instead of waiting for stream credit.
+/// The transport admits one request per connection. Once that one is answered or
+/// reset, this tells the client to open a new connection for the next one
+/// instead of waiting for stream credit.
 fn announceLastRequest(peer: *PeerCtx) void {
     const h3 = peer.h3.?;
-    if (!peer.is_server or !peer.h3_bound or !peer.response_submitted or h3.own_goaway != null) return;
+    if (!peer.is_server or !peer.h3_bound or h3.own_goaway != null) return;
+    if (!peer.response_submitted and !peer.request_failed) return;
     // Only a full control stream stops it, and then the client learns nothing.
     h3.sendGoaway(h3.next_request) catch {};
 }
@@ -577,6 +581,13 @@ pub fn flushPeerToUdp(
         const dg = [_]core_io.Datagram{.{ .peer = dest_addr, .data = pkt_buf[0..len] }};
         _ = try sock.sendBatch(io, &dg);
     }
+}
+
+/// Whether the client has acknowledged the whole response or reset and the
+/// GOAWAY after it, so that closing the connection takes nothing from it.
+pub fn exchangeDelivered(peer: *const PeerCtx) bool {
+    if (!peer.response_stream_closed or !(peer.response_submitted or peer.request_failed)) return false;
+    return peer.h3.?.drained();
 }
 
 /// The reason to close with, once the HTTP/3 session has failed.

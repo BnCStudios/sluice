@@ -346,9 +346,10 @@ pub const Connection = struct {
         conn.own_goaway = first_refused;
     }
 
-    /// Whether a GOAWAY went out and no request is left.
+    /// Whether the peer has our GOAWAY and no request is left, so that the
+    /// connection may close.
     pub fn drained(conn: *const Connection) bool {
-        if (conn.own_goaway == null or conn.critical.?[0].out.pending()) return false;
+        if (conn.own_goaway == null or conn.critical.?[0].out.count > 0) return false;
         for (conn.requests) |request| if (request.id != null) return false;
         return true;
     }

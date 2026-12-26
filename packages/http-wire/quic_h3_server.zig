@@ -98,6 +98,14 @@ pub fn quicTimestamp(io: std.Io) u64 {
 }
 
 pub const h3_server_max_peers_cap: usize = 8;
+
+/// The client has this long to close a connection whose exchange is over. A
+/// close from the server can make it drop a response that it has acknowledged
+/// but not read yet. A new peer that needs the slot does not have to wait.
+const delivered_linger_ns: u64 = 1 * std.time.ns_per_s;
+/// The same while the server drains, and the time that a new connection then has
+/// to begin a request.
+const drain_idle_ns: u64 = 200 * std.time.ns_per_ms;
 pub const max_udp_payload_size = 2048;
 
 pub const H3ServerOptions = struct {
@@ -158,6 +166,8 @@ pub const H3PeerSlot = struct {
     orig_dcid: c.ngtcp2_cid = .{ .datalen = 0, .data = @splat(0) },
     deadline_ns: u64 = 0,
     handshake_completed_ns: u64 = 0,
+    /// When the client had acknowledged the outcome of its request, or zero.
+    delivered_ns: u64 = 0,
     peer: PeerCtx = .{},
 
     pub fn deinit(self: *H3PeerSlot) void {
@@ -171,6 +181,11 @@ pub const H3PeerSlot = struct {
 
     fn handshakeCompleted(self: *const H3PeerSlot) bool {
         return self.active and self.peer.conn != null and c.ngtcp2_conn_get_handshake_completed(self.peer.conn) != 0;
+    }
+
+    /// Whether the slot ends with a response that has not been counted yet.
+    fn endsUncounted(self: *const H3PeerSlot) bool {
+        return self.peer.response_submitted and self.delivered_ns == 0;
     }
 
     fn isIdlePostHandshake(self: *const H3PeerSlot, now_ns: u64, idle_timeout_ns: u64) bool {
@@ -354,15 +369,23 @@ fn findMatchingSlot(
     return null;
 }
 
-fn hasActiveSlotForAddr(
-    slots: []const H3PeerSlot,
-    peer_addr: @import("core_io").Address,
-) bool {
-    for (slots) |*slot| {
-        if (!slot.active) continue;
-        if (slot.peer_addr.eql(peer_addr)) return true;
+fn findSlotForAddr(slots: []const H3PeerSlot, peer_addr: @import("core_io").Address) ?usize {
+    for (slots, 0..) |*slot, idx| {
+        if (slot.active and slot.peer_addr.eql(peer_addr)) return idx;
     }
-    return false;
+    return null;
+}
+
+/// The slot whose exchange has been over for the longest time.
+fn findOldestDeliveredSlot(slots: []const H3PeerSlot) ?usize {
+    var oldest_idx: ?usize = null;
+    var oldest_ns: u64 = std.math.maxInt(u64);
+    for (slots, 0..) |*slot, idx| {
+        if (!slot.active or slot.delivered_ns == 0 or slot.delivered_ns >= oldest_ns) continue;
+        oldest_ns = slot.delivered_ns;
+        oldest_idx = idx;
+    }
+    return oldest_idx;
 }
 
 fn hasUnvalidatedSlotForIp(
@@ -499,24 +522,39 @@ fn flushSlotOrClose(
     flushPeerToUdp(io, &slot.peer, srv_sock, slot.peer_addr, ts) catch |err| switch (err) {
         error.Canceled => return error.Canceled,
         else => {
-            slot.deinit();
+            try closeSlot(io, slot, srv_sock, null, ts);
             return false;
         },
     };
     return true;
 }
 
-/// Tells the peer why its connection ends and frees the slot. Delivery is best
-/// effort; only cancelation is reported.
+/// Tells the peer that its connection ends and frees the slot. Without a
+/// `reason` the HTTP/3 failure is sent, or that there was none, or during the
+/// handshake that the server refuses the connection. Delivery is best effort;
+/// only cancelation is reported.
+///
+/// A slot goes without a word when the peer closed first, when the idle timeout
+/// has passed (RFC 9000 Section 10.1), when a new peer takes the place of an
+/// unfinished handshake, whose client starts again by repeating its Initial,
+/// and when the caller cancels the listener.
 fn closeSlot(
     io: std.Io,
     slot: *H3PeerSlot,
     srv_sock: *const @import("core_io").os_driver.UdpSocket,
-    reason: *const c.ngtcp2_ccerr,
+    reason: ?*const c.ngtcp2_ccerr,
     ts: u64,
 ) error{Canceled}!void {
+    const ccerr: c.ngtcp2_ccerr = if (reason) |given| given.* else wire.h3CloseReason(&slot.peer) orelse none: {
+        var ccerr: c.ngtcp2_ccerr = undefined;
+        c.ngtcp2_ccerr_default(&ccerr);
+        if (slot.handshakeCompleted()) {
+            c.ngtcp2_ccerr_set_application_error(&ccerr, @backingInt(wire.h3_session.ErrorCode.no_error), null, 0);
+        } else c.ngtcp2_ccerr_set_transport_error(&ccerr, c.NGTCP2_CONNECTION_REFUSED, null, 0);
+        break :none ccerr;
+    };
     var close_packet: [1452]u8 = undefined;
-    const len = c.ngtcp2_conn_write_connection_close(slot.peer.conn, null, null, &close_packet, close_packet.len, reason, ts);
+    const len = c.ngtcp2_conn_write_connection_close(slot.peer.conn, null, null, &close_packet, close_packet.len, &ccerr, ts);
     const dest = slot.peer_addr;
     slot.deinit();
     if (len <= 0) return;
@@ -609,17 +647,18 @@ pub fn serveH3WithSource(
                 if (!slot.active) continue;
 
                 if (now_ns >= slot.deadline_ns) {
-                    const submitted = slot.peer.response_submitted;
-                    slot.deinit();
+                    const submitted = slot.endsUncounted();
+                    try closeSlot(io, slot, srv_sock, null, now_ns);
                     if (submitted) served +|= 1;
                     continue;
                 }
 
                 const expiry = c.ngtcp2_conn_get_expiry2(slot.peer.conn);
                 if (now_ns >= expiry) {
-                    if (c.ngtcp2_conn_handle_expiry(slot.peer.conn, now_ns) != 0) {
-                        const submitted = slot.peer.response_submitted;
-                        slot.deinit();
+                    const expired = c.ngtcp2_conn_handle_expiry(slot.peer.conn, now_ns);
+                    if (expired != 0) {
+                        const submitted = slot.endsUncounted();
+                        if (expired == c.NGTCP2_ERR_IDLE_CLOSE) slot.deinit() else try closeSlot(io, slot, srv_sock, null, now_ns);
                         if (submitted) served +|= 1;
                         continue;
                     }
@@ -638,16 +677,23 @@ pub fn serveH3WithSource(
         // Stop admitting new peers once max_exchanges is reached or draining starts.
         // Drop incomplete handshakes immediately so a stalled Initial cannot hold
         // the loop open, while still draining handshake-completed healthy peers.
+        // A shutdown also ends connections that ask for nothing, because the
+        // cancelation after it leaves no time to tell them.
         const quota_reached = options.max_exchanges > 0 and served >= options.max_exchanges;
         options.latchDrain(dispatch_ctx, &draining);
         const stop_admitting = quota_reached or draining;
         if (stop_admitting) {
+            const now_ns = quicTimestamp(io);
             var validated_active: usize = 0;
             for (slots) |*slot| {
                 if (!slot.active) continue;
-                if (!slot.handshakeCompleted()) {
-                    slot.deinit();
+                if (!slot.handshakeCompleted() or (draining and slot.isIdlePostHandshake(now_ns, drain_idle_ns))) {
+                    try closeSlot(io, slot, srv_sock, null, now_ns);
                     continue;
+                }
+                if (slot.delivered_ns > 0) {
+                    slot.deadline_ns = @min(slot.deadline_ns, slot.delivered_ns +| drain_idle_ns);
+                    next_wakeup_ns = @min(next_wakeup_ns, slot.deadline_ns);
                 }
                 validated_active += 1;
             }
@@ -701,14 +747,14 @@ pub fn serveH3WithSource(
                 try closeSlot(io, slot, srv_sock, &reason, ts);
                 continue;
             }
-            if (wire.h3CloseReason(&slot.peer)) |reason| {
-                const submitted = slot.peer.response_submitted;
-                try closeSlot(io, slot, srv_sock, &reason, ts);
+            if (wire.h3CloseReason(&slot.peer) != null) {
+                const submitted = slot.endsUncounted();
+                try closeSlot(io, slot, srv_sock, null, ts);
                 if (submitted) served +|= 1;
                 continue;
             }
             if (rrc == c.NGTCP2_ERR_DRAINING or rrc == c.NGTCP2_ERR_CLOSING) {
-                const submitted = slot.peer.response_submitted;
+                const submitted = slot.endsUncounted();
                 slot.deinit();
                 if (submitted) served +|= 1;
                 continue;
@@ -718,16 +764,16 @@ pub fn serveH3WithSource(
             if (!slot.peer.h3_bound and c.ngtcp2_conn_get_handshake_completed(slot.peer.conn) != 0) {
                 if (slot.handshake_completed_ns == 0) slot.handshake_completed_ns = ts;
                 bindH3ControlStreams(&slot.peer) catch {
-                    slot.deinit();
+                    try closeSlot(io, slot, srv_sock, null, ts);
                     continue;
                 };
             }
             if (!try flushSlotOrClose(io, slot, srv_sock, ts)) continue;
             // QUIC stream closure includes the response headers and FIN, even for an empty body.
-            if (slot.peer.response_stream_closed and (slot.peer.response_submitted or slot.peer.request_failed)) {
-                const submitted = slot.peer.response_submitted;
-                slot.deinit();
-                if (submitted) served +|= 1;
+            if (slot.delivered_ns == 0 and wire.exchangeDelivered(&slot.peer)) {
+                if (slot.endsUncounted()) served +|= 1;
+                slot.delivered_ns = @max(ts, 1);
+                slot.deadline_ns = @min(slot.deadline_ns, ts +| delivered_linger_ns);
             }
             continue;
         }
@@ -737,7 +783,9 @@ pub fn serveH3WithSource(
         const hd = acceptCheckedQuicV1InitialHeader(rx_buf[0..pkt.len]) orelse continue;
         // Cap total active slots to at most one per source socket (unvalidated or
         // handshake-completed) so a single UDP socket cannot occupy multiple slots.
-        if (hasActiveSlotForAddr(slots, pkt.peer)) continue;
+        // A delivered exchange gives way to the next connection from its socket.
+        const previous_idx = findSlotForAddr(slots, pkt.peer);
+        if (previous_idx) |idx| if (slots[idx].delivered_ns == 0) continue;
 
         const ts = quicTimestamp(io);
         var verified_retry_odcid: ?c.ngtcp2_cid = null;
@@ -764,17 +812,21 @@ pub fn serveH3WithSource(
             }
             verified_retry_odcid = odcid_out;
             verified_retry_token = hd.token[0..hd.tokenlen];
-        } else if (active_count >= peer_cap or hasUnvalidatedSlotForIp(slots, pkt.peer.ip_v4)) {
+        } else if ((active_count >= peer_cap and findOldestDeliveredSlot(slots) == null) or hasUnvalidatedSlotForIp(slots, pkt.peer.ip_v4)) {
             // Require stateless RFC 9000 Retry address validation before allocating
-            // a second unvalidated slot for the same IP or evicting any occupied slot.
+            // a second unvalidated slot for the same IP or evicting any occupied
+            // slot. A delivered exchange no longer occupies its slot.
             const retry_scid = generateUniqueServerScid(io, slots);
             try sendRetryPacket(io, srv_sock, pkt.peer, &retry_secret, &hd, &retry_scid, ts);
             continue;
         }
 
         const idle_grace_ns = @min(options.exchange_timeout_ns, options.post_handshake_idle_timeout_ns);
-        const evict_idx: ?usize = if (active_count >= peer_cap)
-            findOldestUnvalidatedSlot(slots) orelse
+        const evict_idx: ?usize = if (previous_idx) |idx|
+            idx
+        else if (active_count >= peer_cap)
+            findOldestDeliveredSlot(slots) orelse
+                findOldestUnvalidatedSlot(slots) orelse
                 findOldestIdleHandshakeSlot(slots, ts, idle_grace_ns) orelse
                 continue
         else
@@ -805,7 +857,10 @@ pub fn serveH3WithSource(
             slot.deinit();
             continue;
         }
-        if (evict_idx) |eidx| slots[eidx].deinit();
+        if (evict_idx) |eidx| {
+            const evicted = &slots[eidx];
+            if (evicted.handshakeCompleted()) try closeSlot(io, evicted, srv_sock, null, ts) else evicted.deinit();
+        }
         _ = try flushSlotOrClose(io, slot, srv_sock, ts);
     }
 }

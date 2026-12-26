@@ -13,6 +13,7 @@ from aioquic.buffer import encode_uint_var as varint
 from aioquic.h3.connection import H3Connection, H3_ALPN
 from aioquic.h3.events import DataReceived, HeadersReceived
 from aioquic.quic.configuration import QuicConfiguration
+from aioquic.quic.connection import QuicConnection
 from aioquic.quic.events import ConnectionTerminated, StopSendingReceived, StreamDataReceived, StreamReset
 import pylsqpack
 
@@ -24,6 +25,7 @@ QPACK_DECOMPRESSION_FAILED, QPACK_ENCODER_STREAM_ERROR, QPACK_DECODER_STREAM_ERR
 
 # The server gives each connection this long (H3ServerOptions.exchange_timeout_ns).
 EXCHANGE_TIMEOUT = 5
+CONNECTION_REFUSED = 0x02
 SETTINGS = b"\x00\x04\x00"
 
 
@@ -49,6 +51,7 @@ def headers(*extra, base=((b":method", b"GET"), (b":scheme", b"https"), (b":auth
 
 
 GET = headers()
+GOAWAY = frame(7, b"\x04")
 
 
 class Raw(QuicConnectionProtocol):
@@ -152,9 +155,14 @@ async def expect_close(target, code, *inputs):
     assert client.closed_by_server == code, (inputs[-1][:2], hex(client.closed_by_server), hex(code))
 
 
+def ended(client):
+    """Whether the server said that the connection is over: GOAWAY after the only request, then a close."""
+    return client.closed == NO_ERROR and client.streams.get(3, b"").endswith(GOAWAY)
+
+
 async def expect_reset(target, code, *inputs):
-    client = await raw(target, inputs, lambda client: 0 in client.resets)
-    assert client.resets == {0: code} and client.closed_by_server is None, (inputs[-1], client.resets, client.closed_by_server)
+    client = await raw(target, inputs, lambda client: 0 in client.resets and client.closed is not None)
+    assert client.resets == {0: code} and ended(client), (inputs[-1], client.resets, client.closed, client.streams)
 
 
 async def requests(target):
@@ -173,20 +181,29 @@ async def requests(target):
             status, _ = await exchange(target, b"POST", body=parts, trailers=trailers,
                                        fields=[(b"content-length", str(size).encode())])
             assert status == b"405", (size, status)
-    # Responses are followed by GOAWAY, since a connection serves one request.
+    # Responses are followed by GOAWAY and, a little later, a close, since a
+    # connection serves one request. Until then the server is there.
+    config, port = target
+    async with connect("127.0.0.1", port, configuration=config, create_protocol=Raw) as client:
+        client.write(client._quic.get_next_available_stream_id(), GET, True)
+        await client.until(lambda: 0 in client.streams and client.streams.get(3, b"").endswith(GOAWAY), 3, "GOAWAY")
+        await asyncio.sleep(0.4)
+        await asyncio.wait_for(client.ping(), 0.4)
+        assert client.closed is None, "the client had no time to read the response"
+        await client.until(lambda: ended(client), 3, "close")
     client = await raw(target, [("u0", SETTINGS, False), ("c0", GET, True)],
-                       lambda client: client.streams.get(3, b"").endswith(frame(7, b"\x04")) and 0 in client.streams)
+                       lambda client: ended(client) and 0 in client.streams)
     assert client.streams[7] == b"\x02" and client.streams[11] == b"\x03", client.streams
     # The request may arrive one octet at a time, with frames to ignore around it.
     octets = frame(0x21, b"reserved") + GET + frame(0x1F * 5 + 0x21)
     inputs = [("u0", SETTINGS[:1], False), ("u1", b"\x40", False), ("u1", b"\x54push", False), ("u0", SETTINGS[1:], False),
               *(("c0", octets[at:at + 1], at == len(octets) - 1) for at in range(len(octets)))]
     client = await raw(target, inputs, lambda client: client.streams.get(0, b"").endswith(b"\x00\x02ok"))
-    assert client.closed_by_server is None
+    assert client.closed_by_server in (None, NO_ERROR)
     # Octets that the server throws away return their flow control credit.
     client = await raw(target, [("c0", GET + frame(0x21, b"x" * 400_000), True)],
                        lambda client: client.streams.get(0, b"").endswith(b"\x00\x02ok"))
-    assert client.closed_by_server is None
+    assert client.closed_by_server in (None, NO_ERROR)
 
 
 async def errors(target):
@@ -235,14 +252,14 @@ async def errors(target):
         await client.ping()
         client._quic.reset_stream(stream, REQUEST_CANCELLED)
         client.transmit()
-        await client.until(lambda: stream in client.resets, 3, "reset")
-        assert client.resets == {stream: REQUEST_CANCELLED} and client.closed is None, client.resets
+        await client.until(lambda: stream in client.resets and ended(client), 3, "reset")
+        assert client.resets == {stream: REQUEST_CANCELLED}, client.resets
 
 
 async def limits(target):
     # A field section over the limit is refused by its announced length alone.
     for given in (varint(1) + varint(65537), headers(*[(b"a", b"b")] * 300), headers((b"a", b"b" * 17_000))):
-        client = await raw(target, [("c0", given, False)], lambda client: 0 in client.stops and 0 in client.streams)
+        client = await raw(target, [("c0", given, False)], lambda client: 0 in client.stops and 0 in client.streams and ended(client))
         # The head is one literal: static name 24, ":status", with value 431.
         assert client.stops == {0: NO_ERROR}, client.stops
         assert client.streams[0] == frame(1, b"\x00\x00\x5f\x09\x03431"), client.streams
@@ -283,15 +300,161 @@ async def stalls(target):
         assert (await exchange(target))[0] == b"200"
     assert time.monotonic() - started < EXCHANGE_TIMEOUT / 2, "a stalled peer delayed the others"
     await asyncio.sleep(EXCHANGE_TIMEOUT + 0.5 - (time.monotonic() - started))
-    # The server has forgotten the connections, so completing a request is too late.
+    # The server says that the connections are over, and answers none of the requests.
     for client in opened:
-        client.write(0, b"late", True)
-    await asyncio.sleep(0.5)
-    assert all(0 not in client.streams for client in opened), [client.streams for client in opened]
+        await client.until(lambda: client.closed is not None, 1, "deadline")
+        assert client.closed == NO_ERROR and 0 not in client.streams, (client.closed, client.streams)
+        client._transport.close()
+
+
+class LossyPath(asyncio.DatagramProtocol):
+    """Relays datagrams between one client and the server, except those that `drop` picks."""
+
+    def __init__(self, server, drop):
+        self.server, self.drop, self.client = server, drop, None
+
+    def connection_made(self, transport):
+        self.transport = transport
+
+    def datagram_received(self, data, address):
+        from_server = address[1] == self.server[1]
+        if not from_server:
+            self.client = address
+        if not self.drop(from_server, time.monotonic()):
+            self.transport.sendto(data, self.client if from_server else self.server)
+
+
+async def losses(target):
+    """The outcome of a request, GOAWAY and the close arrive in this order whatever the network drops first."""
+    config, port = target
+    get = ((b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"localhost"), (b":path", b"/healthz"))
+    outcomes = {
+        "response": (GET, lambda client: client.streams.get(0, b"").endswith(b"\x00\x02ok")),
+        "431": (headers((b"a", b"b" * 17_000)), lambda client: client.streams.get(0, b"").endswith(b"431")),
+        "reset": (headers((b"Upper", b"x"), base=get), lambda client: client.resets == {0: MESSAGE_ERROR}),
+    }
+    for name, (request, delivered) in outcomes.items():
+        # Drops for a while: everything from the server, then everything from the
+        # client but its request. Or the first datagrams that answer the request.
+        for kind in ("server", "client", "first", "first three"):
+            state = {"sent": None, "seen": 0}
+
+            def drop(from_server, now):
+                if state["sent"] is None:
+                    return False
+                if kind in ("server", "client"):
+                    return from_server == (kind == "server") and 0.02 * (kind == "client") < now - state["sent"] < 0.4
+                state["seen"] += from_server
+                return from_server and state["seen"] <= (1 if kind == "first" else 3)
+
+            loop = asyncio.get_running_loop()
+            path, _ = await loop.create_datagram_endpoint(lambda: LossyPath(("127.0.0.1", port), drop), ("127.0.0.1", 0))
+            local = path.get_extra_info("sockname")[1]
+            async with connect("127.0.0.1", local, configuration=config, create_protocol=Raw) as client:
+                await client.until(lambda: client.streams.get(3), 3, name)
+                await asyncio.sleep(0.05)
+                state["sent"] = time.monotonic()
+                client.write(client._quic.get_next_available_stream_id(), request, True)
+                await client.until(lambda: client.closed is not None, 4.5, (name, kind))
+                assert delivered(client) and ended(client), (name, kind, client.closed, client.resets, client.streams)
+            path.close()
+
+
+async def reuse(target):
+    """Finished connections that the client leaves open do not keep new ones out."""
+    config, port = target
+    opened, started = [], time.monotonic()
+    for _ in range(20):
+        client = await open_idle(target)
+        client.write(client._quic.get_next_available_stream_id(), GET, True)
+        await client.until(lambda: 0 in client.streams, 1, "one of many")
+        opened.append(client)
+    # Eight slots that each waited for their client would take over two seconds.
+    assert time.monotonic() - started < 1.5, time.monotonic() - started
+    # Nor does one that came from the same UDP port.
+    path, _ = await asyncio.get_running_loop().create_datagram_endpoint(
+        lambda: LossyPath(("127.0.0.1", port), lambda from_server, now: False), ("127.0.0.1", 0))
+    local = path.get_extra_info("sockname")[1]
+    for _ in range(2):
+        started = time.monotonic()
+        client = await open_idle((config, local))
+        client.write(client._quic.get_next_available_stream_id(), GET, True)
+        await client.until(lambda: client.streams.get(3, b"").endswith(GOAWAY), 1, "same port")
+        assert time.monotonic() - started < 0.6, time.monotonic() - started
+        await asyncio.sleep(0.1)
+        opened.append(client)
     for client in opened:
         client._quic.close()
         client.transmit()
         client._transport.close()
+    path.close()
+
+
+class Handshake:
+    """A client that sends its first flight and then only listens."""
+
+    def __init__(self, target):
+        config, port = target
+        self.port, self.quic = port, QuicConnection(configuration=config)
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.sock.bind(("127.0.0.1", 0))
+        self.sock.settimeout(0.2)
+        self.quic.connect(("127.0.0.1", port), now=time.monotonic())
+        for data, address in self.quic.datagrams_to_send(now=time.monotonic()):
+            self.sock.sendto(data, address)
+
+    def close_code(self, timeout):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            try:
+                self.quic.receive_datagram(self.sock.recv(4096), ("127.0.0.1", self.port), now=time.monotonic())
+            except socket.timeout:
+                pass
+            if self.quic._close_event:
+                self.sock.close()
+                return self.quic._close_event.error_code
+        raise AssertionError("no close")
+
+
+async def open_idle(target):
+    config, port = target
+    context = connect("127.0.0.1", port, configuration=config, create_protocol=Raw)
+    client = await context.__aenter__()
+    client.context = context  # Collecting it would close the connection.
+    return client
+
+
+async def farewells(target):
+    """Connections without a request also hear when the server gives them up."""
+    handshake = Handshake(target)
+    idle = await open_idle(target)
+    await idle.until(lambda: idle.closed is not None, EXCHANGE_TIMEOUT + 1.5, "idle until the deadline")
+    assert idle.closed == NO_ERROR, idle.closed
+    idle._transport.close()
+    assert handshake.close_code(2) == CONNECTION_REFUSED
+
+    # Eight idle connections fill the server. A ninth takes the place of the oldest.
+    clients = [await open_idle(target) for _ in range(8)]
+    await asyncio.sleep(1.2)
+    assert (await exchange(target))[0] == b"200"
+    await clients[0].until(lambda: clients[0].closed is not None, 1, "replaced")
+    assert clients[0].closed == NO_ERROR and all(client.closed is None for client in clients[1:])
+    for client in clients:
+        client._quic.close()
+        client.transmit()
+        client._transport.close()
+
+
+async def drain(target, proc):
+    """A server that shuts down tells every connection."""
+    idle = await open_idle(target)
+    handshake = Handshake(target)
+    await asyncio.sleep(0.1)
+    proc.terminate()
+    assert handshake.close_code(1) == CONNECTION_REFUSED
+    await idle.until(lambda: idle.closed is not None, 2, "drain")
+    assert idle.closed == NO_ERROR, idle.closed
+    idle._transport.close()
 
 
 def main(binary):
@@ -311,12 +474,14 @@ def main(binary):
             config = QuicConfiguration(is_client=True, alpn_protocols=H3_ALPN, server_name="localhost",
                                        verify_mode=ssl.CERT_NONE, idle_timeout=30)
             target = (config, port)
-            for check in (requests, errors, limits, stalls):
+            for check in (requests, errors, limits, stalls, losses, reuse, farewells):
                 started = time.monotonic()
                 asyncio.run(check(target))
                 asyncio.run(requests(target))
                 assert proc.poll() is None, proc.returncode
                 print(f"{check.__name__}: ok in {time.monotonic() - started:.1f} s", flush=True)
+            asyncio.run(drain(target, proc))
+            print("drain: ok", flush=True)
         finally:
             proc.terminate()
             proc.wait(timeout=10)
