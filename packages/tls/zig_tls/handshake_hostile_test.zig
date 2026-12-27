@@ -801,12 +801,12 @@ test "alerts are read strictly" {
     defer id.destroy();
     const Case3 = struct { version: types.ProtocolVersion, body: []const u8, want: ?Error };
     const cases = [_]Case3{
-        .{ .version = .tls1_3, .body = &.{ 1, 100 }, .want = error.DecodeError },
+        .{ .version = .tls1_3, .body = &.{ 1, 100 }, .want = error.BadAlert },
         .{ .version = .tls1_2, .body = &.{ 1, 100 }, .want = null },
         .{ .version = .tls1_3, .body = &.{ 2, 40 }, .want = error.PeerAlert },
         .{ .version = .tls1_3, .body = &.{ 3, 40 }, .want = error.IllegalParameter },
-        .{ .version = .tls1_3, .body = &.{2}, .want = error.DecodeError },
-        .{ .version = .tls1_2, .body = &.{ 1, 0, 1, 0 }, .want = error.DecodeError },
+        .{ .version = .tls1_3, .body = &.{2}, .want = error.BadAlert },
+        .{ .version = .tls1_2, .body = &.{ 1, 0, 1, 0 }, .want = error.BadAlert },
     };
     for (cases) |case| {
         const p = try Pair.create(id);
@@ -836,7 +836,7 @@ test "messages after the handshake: only what the version allows" {
         .{ .version = .tls1_3, .from = .client, .content = "\x18\x00\x00\x01\x02", .want = error.IllegalParameter },
         .{ .version = .tls1_3, .from = .client, .content = "\x18\x00\x00\x00", .want = error.DecodeError },
         // Bytes after a KeyUpdate would be under the wrong key.
-        .{ .version = .tls1_3, .from = .client, .content = "\x18\x00\x00\x01\x00\x18", .want = error.UnexpectedMessage },
+        .{ .version = .tls1_3, .from = .client, .content = "\x18\x00\x00\x01\x00\x18", .want = error.ExcessHandshakeData },
     };
     for (cases) |case| {
         const p = try Pair.create(id);
@@ -1415,7 +1415,7 @@ test "a retry with more behind it is refused before it is answered" {
     _ = p.move(&p.client, &p.server);
     _ = try p.server.handshake();
     _ = p.move(&p.server, &p.client);
-    try expectError(error.UnexpectedMessage, p.client.handshake());
+    try expectError(error.ExcessHandshakeData, p.client.handshake());
 }
 
 test "a failed connection repeats its first error whatever is called" {

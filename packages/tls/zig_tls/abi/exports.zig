@@ -680,7 +680,7 @@ fn setVerify(ssl: ?*c.SSL, mode: c_int, callback: context.VerifyCallback) callco
 }
 
 fn verifyResult(ssl: ?*const c.SSL) callconv(.c) c_long {
-    return if (Ssl.from(ssl).has_session) Ssl.from(ssl).verify_result else c.X509_V_ERR_INVALID_CALL;
+    return Ssl.from(ssl).verifyResult();
 }
 
 fn peerCertificate(ssl: ?*const c.SSL) callconv(.c) ?*c.X509 {

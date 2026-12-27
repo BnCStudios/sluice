@@ -268,6 +268,8 @@ test "SSL_read after an alert of our own says that the connection is shut down" 
     for (0..2) |_| {
         try expectEqual(-1, c.SSL_read(pair.server, &byte, 1));
         try expectEqual(c.SSL_R_PROTOCOL_IS_SHUTDOWN, c.ERR_GET_REASON(c.ERR_peek_error()));
+        // Nothing has come from the client.
+        try expectEqual(0, c.SSL_get_shutdown(pair.server));
     }
 }
 
@@ -363,6 +365,7 @@ test "each refusal names the reason that libssl gives" {
     for ([_]Foreign{
         .{ .bytes = "GET / HTTP/1.1\r\n\r\n", .reason = c.SSL_R_HTTP_REQUEST },
         .{ .bytes = "CONNECT a:1 HTTP/1.1\r\n\r\n", .reason = c.SSL_R_HTTPS_PROXY_REQUEST },
+        .{ .bytes = "\x15\x03\x03\x00\x01\x02", .reason = c.SSL_R_BAD_ALERT },
         .{ .bytes = "SSH-2.0-client\r\n", .reason = c.SSL_R_WRONG_VERSION_NUMBER },
     }) |case| {
         var pair: Pair = try .init(certificate);
@@ -576,4 +579,79 @@ test "the client CA names may grow before a retry is answered" {
     try pair.connect();
     try expectEqual(100, Ssl.from(pair.server).client_ca_names.len);
     try expectEqual(c.X509_V_OK, c.SSL_get_verify_result(pair.server));
+}
+
+test "a write behind a KeyUpdate has to be repeated too" {
+    const certificate = try Certificate.create(.{});
+    defer certificate.deinit();
+    defer dropSession();
+    for ([_]bool{ false, true }) |from_server| {
+        var pair: Pair = try .init(certificate);
+        defer pair.deinit();
+        try pair.setVersion(c.TLS1_3_VERSION);
+        try pair.start(2048);
+        try pair.connect();
+        try pair.settle();
+        const from = if (from_server) pair.server else pair.client;
+        const to = if (from_server) pair.client else pair.server;
+        // Room for a part of the KeyUpdate only.
+        var filler: [2038]u8 = @splat(0);
+        try expectEqual(@as(c_int, filler.len), c.BIO_write(c.SSL_get_wbio(from), &filler, filler.len));
+        try Ssl.from(from).connection.requestKeyUpdate(false);
+        try expectEqual(-1, c.SSL_write(from, "first", 5));
+        try expectEqual(c.SSL_ERROR_WANT_WRITE, c.SSL_get_error(from, -1));
+        for ([_][]const u8{ "other", "fir" }) |other| {
+            try expectEqual(-1, c.SSL_write(from, other.ptr, @intCast(other.len)));
+            try expectEqual(c.SSL_R_BAD_WRITE_RETRY, c.ERR_GET_REASON(c.ERR_peek_error()));
+        }
+        try expectEqual(@as(c_int, filler.len), c.BIO_read(c.SSL_get_rbio(to), &filler, filler.len));
+        try expectEqual(5, c.SSL_write(from, "first", 5));
+        var got: [6]u8 = undefined;
+        try expectEqual(5, c.SSL_read(to, &got, got.len));
+        try std.testing.expectEqualStrings("first", got[0..5]);
+    }
+}
+
+test "close_notify in the handshake is an end and not a success" {
+    const certificate = try Certificate.create(.{});
+    defer certificate.deinit();
+    for ([_]bool{ false, true }) |to_client| {
+        var pair: Pair = try .init(certificate);
+        defer pair.deinit();
+        try pair.start(wide);
+        const victim = if (to_client) pair.client else pair.server;
+        if (to_client) try expectEqual(0, Pair.step(pair.client));
+        try expectEqual(7, c.BIO_write(c.SSL_get_wbio(if (to_client) pair.server else pair.client), "\x15\x03\x03\x00\x02\x01\x00", 7));
+        for (0..2) |_| {
+            try expectEqual(0, c.SSL_do_handshake(victim));
+            try expectEqual(c.SSL_ERROR_ZERO_RETURN, c.SSL_get_error(victim, 0));
+            try expectEqual(0, c.SSL_is_init_finished(victim));
+        }
+        try expectEqual(c.SSL_RECEIVED_SHUTDOWN, c.SSL_get_shutdown(victim));
+        try expect(c.SSL_get_verify_result(victim) != c.X509_V_OK);
+        var byte: [1]u8 = .{0};
+        try expectEqual(-1, c.SSL_read(victim, &byte, 1));
+        try expectEqual(-1, c.SSL_write(victim, &byte, 1));
+        try expectEqual(c.SSL_ERROR_SSL, c.SSL_get_error(victim, -1));
+        try expectEqual(0, c.SSL_do_handshake(victim));
+    }
+}
+
+test "only a server that asks for no certificate has nothing left to verify" {
+    const certificate = try Certificate.create(.{});
+    defer certificate.deinit();
+    defer dropSession();
+    for (versions) |version| for ([_]c_int{ c.SSL_VERIFY_NONE, c.SSL_VERIFY_PEER }) |mode| {
+        var pair: Pair = try .init(certificate);
+        defer pair.deinit();
+        try pair.setVersion(version);
+        try pair.start(wide);
+        c.SSL_set_verify(pair.server, mode, null);
+        try expectEqual(c.X509_V_ERR_INVALID_CALL, c.SSL_get_verify_result(pair.server));
+        try expectEqual(0, Pair.step(pair.client));
+        try expectEqual(0, Pair.step(pair.server));
+        try expectEqual(@as(c_long, if (mode == c.SSL_VERIFY_NONE) c.X509_V_OK else c.X509_V_ERR_INVALID_CALL), c.SSL_get_verify_result(pair.server));
+        try pair.connect();
+        try expectEqual(c.X509_V_OK, c.SSL_get_verify_result(pair.server));
+    };
 }

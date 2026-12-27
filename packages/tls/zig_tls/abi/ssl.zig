@@ -81,6 +81,10 @@ pub const Ssl = struct {
     started: bool = false,
     config: zig_tls.Config = undefined,
     connection: zig_tls.Connection = undefined,
+    /// A server that has decided not to ask for a certificate.
+    asked_for_none: bool = false,
+    /// The peer said close_notify before the handshake was over.
+    closed_early: bool = false,
     /// While the engine runs, and with it the callbacks.
     busy: bool = false,
     /// What `SSL_set1_host` was given, in the form of `Config.verify_identity`.
@@ -412,6 +416,10 @@ pub const Ssl = struct {
             return -1;
         };
         if (ssl.complete) return 1;
+        if (ssl.closed_early) {
+            ssl.want = c.SSL_ERROR_ZERO_RETURN;
+            return 0;
+        }
         if (ssl.handshake_failure) |*failure| {
             // Finish sending the alert, if the transport had no room for it.
             if (ssl.started) _ = ssl.flush();
@@ -426,6 +434,13 @@ pub const Ssl = struct {
                 if (sent <= 0) return sent;
             }
             const status = ssl.advance() catch |err| {
+                if (err == error.PeerAlert and ssl.connection.info().close_notify_received) {
+                    // An end without an error, but never a success.
+                    ssl.closed_early = true;
+                    ssl.read_shutdown = .close_notify;
+                    ssl.want = c.SSL_ERROR_ZERO_RETURN;
+                    return 0;
+                }
                 ssl.fail(err);
                 ssl.handshake_failure = .take();
                 return -1;
@@ -450,6 +465,7 @@ pub const Ssl = struct {
         ssl.busy = true;
         defer ssl.busy = false;
         const status = try ssl.connection.handshake();
+        if (ssl.connection.askedForNoCertificate()) ssl.asked_for_none = true;
         if (ssl.unflushed) {
             ssl.unflushed = false;
             const flushFlight = ssl.quic_method.?.flush_flight orelse return error.InternalError;
@@ -536,6 +552,12 @@ pub const Ssl = struct {
         ssl.fail(error.InternalError);
         ssl.handshake_failure = .take();
         return -1;
+    }
+
+    /// NGINX and others rely on X509_V_OK where no certificate was asked for.
+    pub fn verifyResult(ssl: *const Ssl) c_long {
+        if (ssl.has_session) return ssl.verify_result;
+        return if (ssl.asked_for_none) c.X509_V_OK else c.X509_V_ERR_INVALID_CALL;
     }
 
     fn finishHandshake(ssl: *Ssl, role: types.Role) bool {
@@ -704,6 +726,8 @@ pub const Ssl = struct {
         while (true) {
             const result = ssl.readEngine(out) catch |err| {
                 ssl.fail(err);
+                // Our own alert ended this: nothing was received.
+                if (err == error.Closed) return -1;
                 ssl.read_failure = .take();
                 ssl.read_shutdown = .failed;
                 return -1;
@@ -807,16 +831,17 @@ pub const Ssl = struct {
             }
             return ssl.flush();
         }
-        const ready = ssl.flush();
-        if (ready <= 0 or data.len == 0) return ready;
-        const result = ssl.connection.write(data) catch |err| {
+        if (data.len == 0) return ssl.flush();
+        // Sealed before the output in front of it is gone, so that a blocked
+        // write is always one that the caller has to repeat.
+        const result = ssl.connection.writeBehind(data) catch |err| {
             ssl.fail(err);
             ssl.write_shutdown = .failed;
             return -1;
         };
         const count = switch (result) {
             .bytes => |count| count,
-            // Neither can happen once the output is drained.
+            // Neither can happen after the handshake.
             .want_read, .want_write => 0,
         };
         if (count == 0 or count > data.len) {
@@ -1304,7 +1329,7 @@ fn installSecretHook(ptr: *anyopaque, level: types.EncryptionLevel, direction: t
     if (ssl.role == .server and level == .handshake and direction == .write) {
         if (ssl.transport_parameters.len == 0) {
             errors.put(c.SSL_R_QUIC_TRANSPORT_PARAMETERS_MISCONFIGURED);
-            return error.InternalError;
+            return error.Misconfigured;
         }
         ssl.sent_parameters = true;
     }

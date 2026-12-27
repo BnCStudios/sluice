@@ -435,7 +435,7 @@ pub fn receiveFinished13(c: *Connection, hs: *Handshake, m: Message) Error!void 
     const th = hs.transcript.current();
     const mac = key_schedule.finishedMac(hs.hash(), theirs.slice(), th.slice());
     // Also for a wrong length, like libssl.
-    if (!equalSecret(m.body(), mac.slice())) return error.DecryptError;
+    if (!equalSecret(m.body(), mac.slice())) return error.WrongDigest;
     try hs.absorb(c.gpa, m.raw);
 }
 
@@ -524,7 +524,7 @@ pub fn receiveFinished12(c: *Connection, hs: *Handshake, m: Message) Error!void 
     const peer: types.Role = if (c.config.role == .client) .server else .client;
     const th = hs.transcript.current();
     const data = prf12.verifyData(hs.hash(), &hs.master, peer, th.slice());
-    if (!equalSecret(m.body(), &data)) return error.DecryptError;
+    if (!equalSecret(m.body(), &data)) return error.WrongDigest;
     try hs.absorb(c.gpa, m.raw);
 }
 

@@ -425,7 +425,7 @@ fn checkBinder(hs: *const Handshake, m: Message, offer: *const messages.PskOffer
     partial.select(hs.hash());
     const th = partial.current();
     const mac = key_schedule.finishedMac(hs.hash(), key.slice(), th.slice());
-    if (!handshake.equalSecret(mac.slice(), binder)) return error.DecryptError;
+    if (!handshake.equalSecret(mac.slice(), binder)) return error.WrongDigest;
 }
 
 fn sendAlpn(c: *Connection) Error!void {

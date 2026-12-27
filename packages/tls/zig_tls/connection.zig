@@ -325,10 +325,17 @@ pub const Connection = struct {
     /// normal. Returns `want_write` while earlier output is still undrained.
     pub fn write(c: *Connection, data: []const u8) Error!WriteResult {
         if (c.failure) |err| return err;
-        return c.writeInner(data) catch |err| return c.fail(err);
+        return c.writeInner(data, false) catch |err| return c.fail(err);
     }
 
-    fn writeInner(c: *Connection, data: []const u8) Error!WriteResult {
+    /// `write` that puts the record behind output that still waits. A caller
+    /// that repeats this without draining the output lets it grow.
+    pub fn writeBehind(c: *Connection, data: []const u8) Error!WriteResult {
+        if (c.failure) |err| return err;
+        return c.writeInner(data, true) catch |err| return c.fail(err);
+    }
+
+    fn writeInner(c: *Connection, data: []const u8, behind: bool) Error!WriteResult {
         if (!c.connected) switch (try c.advance()) {
             .complete => {},
             .want_read => return .want_read,
@@ -336,7 +343,7 @@ pub const Connection = struct {
         };
         // Writing after close_notify, or records under QUIC, is a caller bug.
         if (c.close_notify_sent or c.config.quic != null) return error.InternalError;
-        if (c.output().len != 0) return .want_write;
+        if (!behind and c.output().len != 0) return .want_write;
         if (data.len == 0) return .{ .bytes = 0 };
         if (c.version == .tls1_3 and c.writer.needsKeyUpdate()) try c.queueKeyUpdate(false);
         const count = @min(data.len, limits.plaintext);
@@ -416,6 +423,13 @@ pub const Connection = struct {
             else
                 limits.handshake_message_max,
         };
+    }
+
+    /// A server has sent its flight without asking for a certificate.
+    pub fn askedForNoCertificate(c: *const Connection) bool {
+        const hs = c.hs orelse return false;
+        if (c.config.role != .server or hs.resumed or hs.certificate_requested) return false;
+        return hs.state == .server_wait_finished or hs.state == .server12_wait_client_key_exchange;
     }
 
     pub fn peerTransportParameters(c: *const Connection) ?[]const u8 {
@@ -514,7 +528,7 @@ pub const Connection = struct {
     /// Handshake messages may not continue across a key change, and nothing
     /// may follow the message that ends a flight (RFC 8446 section 5.1).
     pub fn requireMessageBoundary(c: *const Connection) Error!void {
-        if (c.pendingHandshake().len != 0) return error.UnexpectedMessage;
+        if (c.pendingHandshake().len != 0) return error.ExcessHandshakeData;
     }
 
     pub fn installRead(c: *Connection, level: types.EncryptionLevel, suite: types.CipherSuite, secret: *const Secret) Error!void {
@@ -764,8 +778,7 @@ pub const Connection = struct {
             },
             .alert => try c.receiveAlert(opened.content),
             .application_data => {
-                if (!c.connected) return error.UnexpectedMessage;
-                try c.requireMessageBoundary();
+                if (!c.connected or c.pendingHandshake().len != 0) return error.UnexpectedMessage;
                 if (opened.content.len == 0) {
                     try c.countEmpty();
                     return true;
@@ -814,7 +827,7 @@ pub const Connection = struct {
 
     fn changeCipherSpec(c: *Connection, body: []const u8) Error!void {
         const hs = c.hs orelse return error.UnexpectedMessage;
-        try c.requireMessageBoundary();
+        if (c.pendingHandshake().len != 0) return error.UnexpectedMessage;
         const ready = switch (hs.state) {
             .client12_wait_change_cipher_spec, .server12_wait_change_cipher_spec => true,
             else => false,
@@ -842,7 +855,7 @@ pub const Connection = struct {
 
     fn receiveAlert(c: *Connection, content: []const u8) Error!void {
         // Alerts are never split or joined (RFC 8446 section 5.1).
-        if (content.len != 2) return error.DecodeError;
+        if (content.len != 2) return error.BadAlert;
         const level: types.AlertLevel = @fromBackingInt(content[0]);
         const alert: types.AlertDescription = @fromBackingInt(content[1]);
         if (level != .warning and level != .fatal) return error.IllegalParameter;
@@ -854,7 +867,7 @@ pub const Connection = struct {
         if (level == .fatal) return error.PeerAlert;
         // Since TLS 1.3 user_canceled is the only other alert that is not an
         // error, so nothing else may call itself a warning.
-        if (c.version == .tls1_3 and alert != .user_canceled) return error.DecodeError;
+        if (c.version == .tls1_3 and alert != .user_canceled) return error.BadAlert;
         c.warning_alerts += 1;
         if (c.warning_alerts > limits.warning_alerts_max) return error.UnexpectedMessage;
     }

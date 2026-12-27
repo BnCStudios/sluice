@@ -43,7 +43,10 @@ const End = struct {
     }
 
     fn setRead(ssl: ?*c.SSL, level: c.enum_ssl_encryption_level_t, _: ?*const c.SSL_CIPHER, secret: [*c]const u8, length: usize) callconv(.c) c_int {
-        return keep(&of(ssl).read_secrets, level, secret, length);
+        const end = of(ssl);
+        // Both sides get the key for sending first.
+        if (std.mem.allEqual(u8, &end.write_secrets[level], 0)) return 0;
+        return keep(&end.read_secrets, level, secret, length);
     }
 
     fn setWrite(ssl: ?*c.SSL, level: c.enum_ssl_encryption_level_t, cipher: ?*const c.SSL_CIPHER, secret: [*c]const u8, length: usize) callconv(.c) c_int {
@@ -227,7 +230,28 @@ test "QUIC data at the wrong level and missing parameters are refused" {
     try std.testing.expect(!try pair.client.advance());
     pair.server.late = false;
     try std.testing.expectError(error.Refused, pair.server.step(&pair.client));
-    try std.testing.expect(pair.server.alert != null);
+    try std.testing.expectEqual(c.SSL_R_QUIC_TRANSPORT_PARAMETERS_MISCONFIGURED, c.ERR_GET_REASON(c.ERR_peek_error()));
+    // Nothing that the client did.
+    try std.testing.expectEqual(null, pair.server.alert);
+}
+
+test "QUIC data behind the end of a level, and a wrong Finished" {
+    for ([_]struct { extra: []const u8 = "", flip: u8 = 0, reason: c_int }{
+        .{ .extra = "\x14", .reason = c.SSL_R_EXCESS_HANDSHAKE_DATA },
+        .{ .flip = 1, .reason = c.SSL_R_DIGEST_CHECK_FAILED },
+    }) |case| {
+        var pair: Pair = undefined;
+        try pair.init();
+        defer pair.deinit();
+        _ = try pair.client.advance();
+        _ = try pair.server.step(&pair.client);
+        const flight = &pair.server.out[c.ssl_encryption_handshake];
+        flight.items[flight.items.len - 1] ^= case.flip;
+        try flight.appendSlice(std.testing.allocator, case.extra);
+        try std.testing.expectError(error.Refused, pair.client.step(&pair.server));
+        try std.testing.expectEqual(case.reason, c.ERR_GET_REASON(c.ERR_peek_error()));
+        try std.testing.expect(pair.client.alert != null);
+    }
 }
 
 test "the name, protocols and groups are fixed once the first ClientHello is out" {

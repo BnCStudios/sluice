@@ -507,7 +507,7 @@ fn finish13(c: *Connection, hs: *Handshake, m: Message) Error!void {
     try handshake.receiveFinished13(c, hs, m);
     var secrets = handshake.deriveApplicationSecrets(c, hs);
     defer secrets.wipe();
-    try c.installRead(.application, hs.suite, &secrets.server);
+    try c.requireMessageBoundary();
 
     if (hs.certificate_requested) {
         if (hs.certificate_scheme) |scheme| {
@@ -522,7 +522,9 @@ fn finish13(c: *Connection, hs: *Handshake, m: Message) Error!void {
     try handshake.sendFinished13(c, hs);
     const th = hs.transcript.current();
     c.resumption_master = hs.schedule.?.resumptionMaster(th.slice());
+    // In this order, like libssl: QUIC hands both keys to the application.
     try c.installWrite(.application, hs.suite, &secrets.client);
+    try c.installRead(.application, hs.suite, &secrets.server);
     try c.complete(hs);
 }
 

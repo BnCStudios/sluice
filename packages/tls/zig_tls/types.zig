@@ -321,11 +321,19 @@ pub const limits = struct {
 pub const Error = error{
     /// The peer sent a message or record that is not allowed in this state.
     UnexpectedMessage,
+    /// Bytes behind the message that ends a flight or a level.
+    ExcessHandshakeData,
+    /// An alert of the wrong size, or a warning that TLS 1.3 does not have.
+    BadAlert,
     BadRecordMac,
     RecordOverflow,
     HandshakeFailure,
     /// Our certificate fits none of the peer's signature schemes.
     NoCommonSignatureScheme,
+    /// A Finished message or binder that does not match the handshake.
+    WrongDigest,
+    /// The application left out something this connection cannot do without.
+    Misconfigured,
     /// TLS 1.2: the server asks for another kind of certificate than ours.
     UnknownCertificateType,
     /// TLS 1.2, where `CertificateRequired` has no alert of its own.
@@ -371,7 +379,7 @@ pub const Error = error{
 /// The fatal alert to send for `err`, or null when none may be sent.
 pub fn alertFor(err: Error) ?AlertDescription {
     return switch (err) {
-        error.UnexpectedMessage => .unexpected_message,
+        error.UnexpectedMessage, error.ExcessHandshakeData => .unexpected_message,
         error.BadRecordMac => .bad_record_mac,
         error.RecordOverflow => .record_overflow,
         error.HandshakeFailure,
@@ -387,8 +395,8 @@ pub fn alertFor(err: Error) ?AlertDescription {
         error.IllegalParameter, error.MessageTooLong => .illegal_parameter,
         error.UnknownCa => .unknown_ca,
         error.AccessDenied => .access_denied,
-        error.DecodeError => .decode_error,
-        error.DecryptError => .decrypt_error,
+        error.DecodeError, error.BadAlert => .decode_error,
+        error.DecryptError, error.WrongDigest => .decrypt_error,
         error.ProtocolVersion, error.WrongVersionNumber => .protocol_version,
         error.InsufficientSecurity => .insufficient_security,
         error.InternalError, error.OutOfMemory => .internal_error,
@@ -403,7 +411,7 @@ pub fn alertFor(err: Error) ?AlertDescription {
         error.KeyLimitReached => null,
         // Whoever speaks HTTP would only print it.
         error.HttpRequest, error.HttpsProxyRequest => null,
-        error.Closed => null,
+        error.Closed, error.Misconfigured => null,
         error.PeerAlert, error.TruncatedStream => null,
     };
 }

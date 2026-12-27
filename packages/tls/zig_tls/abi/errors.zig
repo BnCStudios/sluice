@@ -50,6 +50,10 @@ const alert_reason_offset = 1000;
 pub fn reasonFor(err: Error, received: ?Alert) c_int {
     return switch (err) {
         error.UnexpectedMessage => c.SSL_R_UNEXPECTED_MESSAGE,
+        error.ExcessHandshakeData => c.SSL_R_EXCESS_HANDSHAKE_DATA,
+        error.BadAlert => c.SSL_R_BAD_ALERT,
+        error.WrongDigest => c.SSL_R_DIGEST_CHECK_FAILED,
+        error.Misconfigured => c.ERR_R_INTERNAL_ERROR,
         error.BadRecordMac => c.SSL_R_DECRYPTION_FAILED_OR_BAD_RECORD_MAC,
         error.RecordOverflow => c.SSL_R_ENCRYPTED_LENGTH_TOO_LONG,
         error.HandshakeFailure => c.SSL_R_NO_SHARED_CIPHER,

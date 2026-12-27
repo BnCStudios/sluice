@@ -314,6 +314,10 @@ test "a session of an unverified server never replaces a verification" {
         p.client_side.chain_result = error.UnknownCa;
         try p.start();
         try expectEqual(@as(?Error, error.UnknownCa), p.run().client);
+        // Not even if it names the right server.
+        session.verified_identity = try gpa.dupe(u8, p.client_config.identity());
+        try p.start();
+        try expectEqual(@as(?Error, error.UnknownCa), p.run().client);
     }
 }
 
@@ -474,7 +478,7 @@ test "a binder of the wrong length is a wrong binder" {
         const tamper = script.tamper(false);
         try p.start();
         p.client.tamper = &tamper;
-        try expectEqual(@as(?Error, error.DecryptError), p.run().server);
+        try expectEqual(@as(?Error, error.WrongDigest), p.run().server);
     }
 }
 
