@@ -623,7 +623,7 @@ test "an HTTP/2 connection outlives reads that end inside a frame and many cheap
 }
 
 test "a peer that sends a TLS record in small pieces cannot outlast the limit" {
-    if (comptime !build_options.enable_h2) return;
+    if (comptime !build_options.enable_c_cores) return;
     const io = std.testing.io;
     var leaf = try pki.x509.issueLeaf(null, "localhost", "DNS:localhost", .server_auth, 1, 3600);
     defer leaf.deinit();
