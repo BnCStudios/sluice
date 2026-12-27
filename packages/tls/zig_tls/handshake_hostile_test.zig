@@ -527,6 +527,27 @@ test "a key may leave the second hello only when it no longer fits" {
     }
 }
 
+test "an Encrypted ClientHello that the server ignores may change after a retry" {
+    const id = try Identity.create(.ed25519, "server");
+    defer id.destroy();
+    for ([_]types.ExtensionType{ .encrypted_client_hello, @fromBackingInt(0xfe0e) }) |kind| {
+        const p = try Pair.create(id);
+        defer p.destroy();
+        p.client_config.groups = &.{ .secp256r1, .x25519 };
+        var first: Script = .{ .kind = .client_hello, .edit = set(kind, "one payload") };
+        var second: Script = .{ .kind = .client_hello, .skip = 1, .edit = set(kind, "another") };
+        var chain: Chain = .{ .first = first.tamper(false), .second = second.tamper(false) };
+        const tamper = chain.tamper();
+        try p.start();
+        p.client.tamper = &tamper;
+        const out = p.run();
+        const may_change = kind == .encrypted_client_hello;
+        try expectEqual(if (may_change) null else @as(?Error, error.IllegalParameter), out.server);
+        try expectEqual(may_change, p.server.info().handshake_complete);
+        try expect(p.server.info().used_hello_retry_request);
+    }
+}
+
 test "a session whose suite is no longer offered is not resumed" {
     const id = try Identity.create(.ed25519, "server");
     defer id.destroy();

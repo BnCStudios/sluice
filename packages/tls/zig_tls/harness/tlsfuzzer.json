@@ -1,0 +1,238 @@
+{
+ "scripts": {
+  "aesccm, tls13-ffdhe-*, ffdhe-*, dhe-*, dsa-*, bleichenbacher-*, *kRSA*, invalid-rsa-key-exchange-messages, export-ciphers-rejected, cve-2016-2107, lucky13, fuzzed-MAC, fuzzed-padding, encrypt-then-mac*, SSLv3-padding, sslv2*, TLSv1_2-rejected-without-TLSv1_2":
+   "suites, key exchanges and versions that the library leaves out: CCM, finite field Diffie-Hellman, DSA, static RSA, CBC, and everything before TLS 1.2",
+  "fuzzed-plaintext":
+   "about the padding of CBC suites",
+  "tls13-psk-ke, tls13-psk-dhe-ke":
+   "need an external pre-shared key, which has no function in the C interface that the callers use",
+  "tls13-post-handshake-auth, tls13-certificate-compression, tls13-client-certificate-compression, ocsp-stapling, heartbeat, record-size-limit":
+   "features that neither this library nor its callers use",
+  "tls13-ecdhe-brainpool-curves, tls13-ecdsa-brainpool-in-certificate-verify, tls13-mldsa-in-certificate-verify, tls13-rsapss-signatures":
+   "curves and signatures that the library leaves out",
+  "eddsa-in-certificate-verify, tls13-eddsa*":
+   "the default signature list refuses Ed25519 certificates, as libssl's does; interop.py covers Ed25519 server keys",
+  "tls13-count-tickets, tls13-keyupdate-from-server":
+   "expect the server to send before the client asks; the tickets go out with the first answer and KeyUpdate from the server is covered by interop.py",
+  "renegotiation-disabled with an interleaved write, interleaved-*-in-renegotiation":
+   "renegotiation is always refused, which other scripts check",
+  "tls13-minerva, aes-gcm-nonces":
+   "need a timing or traffic capture, not a verdict"
+ },
+ "outside": {
+  "x448|ffdhe|DHE\\b.*(extension|fallback)|fallback to DHE|extended master secret w/DHE":
+   "X448 and finite field Diffie-Hellman are left out",
+  "secp521r1|secp224r1":
+   "key exchange over P-521 and P-224 is left out",
+  "brainpool":
+   "brainpool curves are left out",
+  "CCM":
+   "CCM suites are left out",
+  "rsa_pss_pss":
+   "needs a certificate with an RSA-PSS key",
+  "(?i)tls ?v?1\\.[01]\\b|to 1\\.1$|SSL ?3|Protocol \\(3, [012]\\)|SSLv2 compatible":
+   "versions before TLS 1.2 are left out",
+  "encrypt then MAC|Encrypt then MAC":
+   "CBC suites are left out",
+  "client-compatibility: ":
+   "old clients that offer neither TLS 1.2 nor an ECDHE suite with AEAD, or send an SSLv2 ClientHello",
+  "reneg|renegotiation|openssl-3712: weaved":
+   "renegotiation is always refused",
+  "sessionID-resumption: session ID resume|sanity - session ID resume|session_id resumption":
+   "resumption from a server's cache is left out, tickets are not",
+  "(?i)sha-?1\\b|sha224|signature-algorithms: (implicit|explicit)":
+   "signatures over SHA-1 and SHA-224 are left out",
+  "obsolete-curves: (sec[pt]|gost|unknown)":
+   "wants illegal_parameter for an obsolete curve; an unknown group is ignored, so this is handshake_failure (RFC 8446 4.2.7)",
+  "multiple-ccs-messages: ":
+   "the script sends change_cipher_spec with record version 3.0",
+  "\\\"?empty heartbeat":
+   "heartbeat is left out",
+  "tls13-connection-abort: After NewSessionTicket":
+   "the tickets go out with the first answer, which the script does not ask for",
+  "extensions: 16383 extensions":
+   "the script fails before it connects",
+  "curve-fallback: check for":
+   "wants finite field Diffie-Hellman when no curve fits",
+  "(^|[^-])extensions: sanity":
+   "its hello has no groups; the run of this script that adds them checks the same",
+  "x25519: default to P-256":
+   "wants SHA-1 or finite field Diffie-Hellman",
+  "EMS with session resume|with certificate and EMS|resumption with cipher from old CH|resumption-with-wrong-ciphers|PSK_ONLY":
+   "resumption from a server's cache, or without a key exchange, is left out",
+  "(alpn-negotiation: resumption|server-name-extension-resumption: session resume)":
+   "resumption from a server's cache is left out",
+  "server-name-extension(-resumption)?: (sanity|Sanity check, SNI)$":
+   "the script sends an alert with level 0",
+  "server-name-extension: (incorrect SNI|SNI name with (ANSI|BEL|UTF-8))":
+   "the name is the application's to check",
+  "message-skipping: skip Client Hello":
+   "the script fails on its own",
+  "ecdsa-support: Test with ecdsa_secp384r1":
+   "needs a P-384 certificate; interop.py has one",
+  "unassigned extensions.* ids in range from 2 |single unassigned.*\\b(18|47|57)\\b|large-hello: multiple extensions":
+   "extensions 18, 47 and 57 are assigned, so the payload is wrong"
+ },
+ "known": {
+  "invalid-client-hello: (cipher suites|compression methods) len fuzz":
+   "the changed length still gives a hello that can be read, so another alert follows, the same as from AWS-LC",
+  "tls13-legacy-version":
+   "legacy_version is ignored when supported_versions is there, as AWS-LC does",
+  "x25519 key share|SNI name with NULL|multiple host_names|multiple types in SNI|bad SNI|two bytes long CCS":
+   "sends decode_error, as AWS-LC does",
+  "finished: padding .* pad_right (131072|196608|16777\\d+)$|(huge|max) pad|max client hello|huge hello":
+   "a message above the size limit gets illegal_parameter",
+  "fuzz empty certificate":
+   "the bytes of the next message complete the certificate, and what is left of it is unexpected_message",
+  "session-ticket-resumption|tls13-session-resumption: (sanity - TLS 1.2|use TLS 1.2 ticket)":
+   "no ticket without extended master secret, which the script does not offer",
+  "check cert types in cert request":
+   "lists ecdsa_sign first",
+  "keyupdate: multiple KeyUpdate":
+   "answers several requests with one KeyUpdate, as AWS-LC does and RFC 8446 4.6.3 allows",
+  "keyupdate: app data split":
+   "the answer to a KeyUpdate goes out with the next write, as with AWS-LC"
+ },
+ "groups": [
+  {"server": ["-cert", "tests/serverX509Cert.pem", "-key", "tests/serverX509Key.pem", "-groups", "X25519MLKEM768:X25519:P-256:P-384"], "tests": [
+   ["test-tls13-ccs.py"],
+   ["test-tls13-connection-abort.py"],
+   ["test-tls13-conversation.py"],
+   ["test-tls13-crfg-curves.py"],
+   ["test-tls13-dhe-shared-secret-padding.py", "-n", "0"],
+   ["test-tls13-ecdhe-curves.py"],
+   ["test-tls13-empty-alert.py"],
+   ["test-tls13-finished.py", "-n", "0"],
+   ["test-tls13-finished-plaintext.py", "-n", "0"],
+   ["test-tls13-hrr.py"],
+   ["test-tls13-invalid-ciphers.py", "-n", "0"],
+   ["test-tls13-keyshare-omitted.py"],
+   ["test-tls13-keyupdate.py", "-n", "0"],
+   ["test-tls13-large-number-of-extensions.py", "-n", "0"],
+   ["test-tls13-legacy-version.py"],
+   ["test-tls13-multiple-ccs-messages.py"],
+   ["test-tls13-nociphers.py"],
+   ["test-tls13-pkcs-signature.py"],
+   ["test-tls13-record-layer-limits.py", "-n", "0"],
+   ["test-tls13-record-padding.py"],
+   ["test-tls13-rsa-signatures.py"],
+   ["test-tls13-serverhello-random.py"],
+   ["test-tls13-shuffled-extentions.py"],
+   ["test-tls13-unencrypted-alert.py"],
+   ["test-tls13-unrecognised-groups.py"],
+   ["test-tls13-zero-content-type.py"],
+   ["test-tls13-zero-length-data.py"],
+   ["test-tls13-signature-algorithms.py", "-n", "0"],
+   ["test-tls13-symetric-ciphers.py", "-n", "0"],
+   ["test-tls13-obsolete-curves.py", "--relaxed"],
+   ["test-tls13-mlkem.py", "--kems", "x25519mlkem768"],
+   ["test-connection-abort.py", "-C", "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256"],
+   ["test-conversation.py", "-C", "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256"],
+   ["test-cve-2004-0079.py", "-C", "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256"],
+   ["test-cve-2016-6309.py", "-C", "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256"],
+   ["test-early-application-data.py", "-C", "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256"],
+   ["test-fuzzed-ciphertext.py", "-C", "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256"],
+   ["test-hello-request-by-client.py", "-C", "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256"],
+   ["test-interleaved-CKE-with-CCS.py", "-C", "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256"],
+   ["test-invalid-client-hello-w-record-overflow.py", "-C", "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256"],
+   ["test-invalid-compression-methods.py", "-C", "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256"],
+   ["test-invalid-content-type.py", "-C", "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256"],
+   ["test-no-mlkem-in-old-tls.py", "-C", "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256"],
+   ["test-point-extension.py", "-C", "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256"],
+   ["test-record-layer-fragmentation.py", "-C", "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256"],
+   ["test-version-numbers.py", "-C", "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256"],
+   ["test-zero-length-data.py", "-C", "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256"],
+   ["test-conversation.py", "-C", "TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256"],
+   ["test-cve-2016-7054.py", "-C", "TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256"],
+   ["test-truncating-of-client-hello.py", "-C", "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256"]
+  ]},
+  {"server": ["-cert", "tests/serverX509Cert.pem", "-key", "tests/serverX509Key.pem", "-groups", "X25519:P-256:P-384"], "tests": [
+   ["test-tls13-no-unknown-groups.py", "--groups", "x25519,secp256r1,secp384r1"]
+  ]},
+  {"server": ["-cert", "tests/serverX509Cert.pem", "-key", "tests/serverX509Key.pem", "-groups", "X25519MLKEM768:X25519:P-256:P-384"], "gcm": true, "tests": [
+   ["test-extensions.py", "-e", "100 extensions", "-e", "100 extensions last empty", "-e", "1024 extensions", "-e", "1024 extensions last empty", "-e", "127 extensions", "-e", "127 extensions last empty", "-e", "128 extensions", "-e", "128 extensions last empty", "-e", "129 extensions", "-e", "129 extensions last empty", "-e", "16383 extensions", "-e", "16383 extensions last empty", "-e", "256 extensions", "-e", "256 extensions last empty", "-e", "31 extensions", "-e", "31 extensions last empty", "-e", "32 extensions", "-e", "32 extensions last empty", "-e", "33 extensions", "-e", "33 extensions last empty", "-e", "4085 extensions", "-e", "4085 extensions last empty", "-e", "4086 extensions", "-e", "4086 extensions last empty", "-e", "4096 extensions", "-e", "4096 extensions last empty", "-e", "63 extensions", "-e", "63 extensions last empty", "-e", "64 extensions", "-e", "64 extensions last empty", "-e", "65 extensions", "-e", "65 extensions last empty", "-e", "8192 extensions", "-e", "8192 extensions last empty"],
+   ["test-x25519.py"],
+   ["test-ecdhe-rsa-key-exchange-with-bad-messages.py"]
+  ]},
+  {"server": ["-cert", "tests/serverX509Cert.pem", "-key", "tests/serverX509Key.pem", "-groups", "X25519MLKEM768:X25519:P-256:P-384"], "gcm": true, "hello": true, "tests": [
+   ["test-chacha20.py", "-n", "0"],
+   ["test-clienthello-md5.py"],
+   ["test-empty-extensions.py"],
+   ["test-fuzzed-finished.py"],
+   ["test-invalid-cipher-suites.py"],
+   ["test-invalid-client-hello.py", "-n", "0"],
+   ["test-invalid-session-id.py"],
+   ["test-invalid-version.py"],
+   ["test-message-duplication.py"],
+   ["test-openssl-3712.py"],
+   ["test-truncating-of-finished.py"],
+   ["test-sig-algs.py"],
+   ["test-unsupported-curve-fallback.py"],
+   ["test-renegotiation-disabled.py"],
+   ["test-signature-algorithms.py", "-n", "0"],
+   ["test-serverhello-random.py", "-n", "0"],
+   ["test-ecdhe-padded-shared-secret.py", "-n", "0"],
+   ["test-tls13-0rtt-garbage.py", "-d"],
+   ["test-tls13-session-resumption.py", "-d"],
+   ["test-tls13-version-negotiation.py", "-n", "0", "-d"],
+   ["test-atypical-padding.py", "-d"],
+   ["test-client-compatibility.py", "-n", "0", "-d"],
+   ["test-client-hello-max-size.py", "-d"],
+   ["test-extended-master-secret-extension.py", "-d"],
+   ["test-invalid-server-name-extension.py", "-d"],
+   ["test-invalid-server-name-extension-resumption.py", "-d"],
+   ["test-large-number-of-extensions.py", "-d"],
+   ["test-legacy-renegotiation.py", "-d"],
+   ["test-message-skipping.py", "-d"],
+   ["test-no-heartbeat.py", "-d"],
+   ["test-renegotiation-changed-clienthello.py", "-d"],
+   ["test-resumption-with-wrong-ciphers.py", "-d"],
+   ["test-sessionID-resumption.py", "-d"],
+   ["test-session-ticket-resumption.py", "-d"],
+   ["test-sig-algs-renegotiation-resumption.py", "-d"],
+   ["test-ssl-death-alert.py", "-n", "0", "-d"],
+   ["test-fallback-scsv.py", "-d", "--tls-1.3"],
+   ["test-ecdhe-rsa-key-exchange.py"],
+   ["test-ecdhe-rsa-key-share-random.py"],
+   ["test-ccs.py"],
+   ["test-large-hello.py", "-n", "0", "-d"],
+   ["test-extensions.py", "100 extensions", "100 extensions last empty", "1024 extensions", "1024 extensions last empty", "127 extensions", "127 extensions last empty", "128 extensions", "128 extensions last empty", "129 extensions", "129 extensions last empty", "16383 extensions", "16383 extensions last empty", "256 extensions", "256 extensions last empty", "31 extensions", "31 extensions last empty", "32 extensions", "32 extensions last empty", "33 extensions", "33 extensions last empty", "4085 extensions", "4085 extensions last empty", "4086 extensions", "4086 extensions last empty", "4096 extensions", "4096 extensions last empty", "63 extensions", "63 extensions last empty", "64 extensions", "64 extensions last empty", "65 extensions", "65 extensions last empty", "8192 extensions", "8192 extensions last empty"]
+  ]},
+  {"server": ["-cert", "tests/serverX509Cert.pem", "-key", "tests/serverX509Key.pem", "-groups", "X25519MLKEM768:X25519:P-256:P-384", "-alpn", "http/1.1,h2"], "gcm": true, "hello": true, "tests": [
+   ["test-alpn-negotiation.py", "-d"]
+  ]},
+  {"server": ["-cert", "tests/serverX509Cert.pem", "-key", "tests/serverX509Key.pem", "-groups", "X25519MLKEM768:X25519:P-256:P-384", "-max", "12"], "gcm": true, "hello": true, "tests": [
+   ["test-tls13-non-support.py"],
+   ["test-downgrade-protection.py", "-d", "--server-max-protocol", "TLSv1.2"]
+  ]},
+  {"server": ["-cert", "tests/serverX509Cert.pem", "-key", "tests/serverX509Key.pem", "-groups", "X25519MLKEM768:X25519:P-256:P-384", "-echo", "1"], "tests": [
+   ["test-tls13-lengths.py"],
+   ["test-lengths.py", "-C", "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256"]
+  ]},
+  {"server": ["-cert", "tests/serverX509Cert.pem", "-key", "tests/serverX509Key.pem", "-groups", "X25519MLKEM768:X25519:P-256:P-384", "-request-cert"], "tests": [
+   ["test-tls13-certificate-request.py", "-s", "ecdsa_secp256r1_sha256 rsa_pss_rsae_sha256 rsa_pkcs1_sha256 ecdsa_secp384r1_sha384 rsa_pss_rsae_sha384 rsa_pkcs1_sha384 ecdsa_secp521r1_sha512 rsa_pss_rsae_sha512 rsa_pkcs1_sha512"],
+   ["test-tls13-certificate-verify.py", "-n", "0", "-s", "ecdsa_secp256r1_sha256 rsa_pss_rsae_sha256 rsa_pkcs1_sha256 ecdsa_secp384r1_sha384 rsa_pss_rsae_sha384 rsa_pkcs1_sha384 ecdsa_secp521r1_sha512 rsa_pss_rsae_sha512 rsa_pkcs1_sha512", "-k", "tests/clientX509Key.pem", "-c", "tests/clientX509Cert.pem"],
+   ["test-tls13-ecdsa-in-certificate-verify.py", "-n", "0", "-s", "ecdsa_secp256r1_sha256 rsa_pss_rsae_sha256 rsa_pkcs1_sha256 ecdsa_secp384r1_sha384 rsa_pss_rsae_sha384 rsa_pkcs1_sha384 ecdsa_secp521r1_sha512 rsa_pss_rsae_sha512 rsa_pkcs1_sha512", "-k", "tests/serverECKey.pem", "-c", "tests/serverECCert.pem"]
+  ]},
+  {"server": ["-cert", "tests/serverX509Cert.pem", "-key", "tests/serverX509Key.pem", "-groups", "X25519MLKEM768:X25519:P-256:P-384", "-request-cert"], "gcm": true, "hello": true, "tests": [
+   ["test-certificate-malformed.py", "-d", "-k", "tests/clientX509Key.pem", "-c", "tests/clientX509Cert.pem"],
+   ["test-certificate-verify.py", "-d", "-k", "tests/clientX509Key.pem", "-c", "tests/clientX509Cert.pem"],
+   ["test-certificate-verify-malformed.py", "-d", "-k", "tests/clientX509Key.pem", "-c", "tests/clientX509Cert.pem"],
+   ["test-certificate-verify-malformed-sig.py", "-d", "-k", "tests/clientX509Key.pem", "-c", "tests/clientX509Cert.pem"],
+   ["test-rsa-sigs-on-certificate-verify.py", "-d", "-k", "tests/clientX509Key.pem", "-c", "tests/clientX509Cert.pem"],
+   ["test-extended-master-secret-extension-with-client-cert.py", "-d", "-k", "tests/clientX509Key.pem", "-c", "tests/clientX509Cert.pem"],
+   ["test-renegotiation-disabled-client-cert.py", "-d", "-k", "tests/clientX509Key.pem", "-c", "tests/clientX509Cert.pem"],
+   ["test-rsa-pss-sigs-on-certificate-verify.py", "-n", "0", "-s", "ecdsa_secp256r1_sha256 rsa_pss_rsae_sha256 rsa_pkcs1_sha256 ecdsa_secp384r1_sha384 rsa_pss_rsae_sha384 rsa_pkcs1_sha384 ecdsa_secp521r1_sha512 rsa_pss_rsae_sha512 rsa_pkcs1_sha512", "-k", "tests/clientX509Key.pem", "-c", "tests/clientX509Cert.pem"],
+   ["test-ecdsa-in-certificate-verify.py", "-n", "0", "-k", "tests/serverECKey.pem", "-c", "tests/serverECCert.pem"],
+   ["test-certificate-request.py", "-d", "-s", "ecdsa_secp256r1_sha256 rsa_pss_rsae_sha256 rsa_pkcs1_sha256 ecdsa_secp384r1_sha384 rsa_pss_rsae_sha384 rsa_pkcs1_sha384 ecdsa_secp521r1_sha512 rsa_pss_rsae_sha512 rsa_pkcs1_sha512"]
+  ]},
+  {"server": ["-cert", "tests/serverECCert.pem", "-key", "tests/serverECKey.pem", "-groups", "X25519MLKEM768:X25519:P-256:P-384"], "tests": [
+   ["test-tls13-conversation.py"],
+   ["test-tls13-ecdsa-support.py"],
+   ["test-conversation.py", "-C", "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256"]
+  ]},
+  {"server": ["-cert", "tests/serverECCert.pem", "-key", "tests/serverECKey.pem", "-groups", "X25519MLKEM768:X25519:P-256:P-384"], "gcm": true, "hello": true, "tests": [
+   ["test-signature-algorithms.py", "--ecdsa", "-g", "secp256r1", "-n", "0"]
+  ]}
+ ]
+}
