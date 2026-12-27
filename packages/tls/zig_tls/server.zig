@@ -56,6 +56,10 @@ fn receiveClientHello(c: *Connection, hs: *Handshake, m: Message) Error!void {
     try c.requireMessageBoundary();
     if (hs.state == .server_wait_second_client_hello) {
         try checkSecondHello(hs, &hello);
+        if (c.config.hooks.updateSelectionFn) |hook| {
+            const first = try ClientHello.parse(hs.first_hello);
+            try hook(c.config.hooks.ptr, &viewOf(&first), &hs.selection);
+        }
         return serve13(c, hs, m, &hello);
     }
 
@@ -89,7 +93,11 @@ fn select(c: *Connection, hs: *Handshake, hello: *const ClientHello) Error!void 
         .session_context = c.config.session_context,
     };
     const hook = c.config.hooks.onClientHelloFn orelse return;
-    const view: config.ClientHelloView = .{
+    try hook(c.config.hooks.ptr, &viewOf(hello), hello.server_name, &hs.selection);
+}
+
+fn viewOf(hello: *const ClientHello) config.ClientHelloView {
+    return .{
         .legacy_version = hello.legacy_version,
         .random = hello.random,
         .session_id = hello.session_id,
@@ -97,7 +105,16 @@ fn select(c: *Connection, hs: *Handshake, hello: *const ClientHello) Error!void 
         .compression_methods = hello.compression_methods,
         .extensions = hello.extensions.bytes,
     };
-    try hook(c.config.hooks.ptr, &view, hello.server_name, &hs.selection);
+}
+
+/// Refuses a client without a certificate if the caller requires one by now.
+/// libssl looks again only when it had asked for one; a caller that starts to
+/// require it later must not get an unknown client either.
+fn admitWithoutCertificate(c: *Connection, hs: *Handshake) Error!void {
+    if (c.peer_chain.len != 0) return;
+    if (c.config.hooks.updateSelectionFn) |hook| try hook(c.config.hooks.ptr, null, &hs.selection);
+    if (hs.selection.client_auth != .require) return;
+    return if (c.version == .tls1_3) error.CertificateRequired else error.ClientCertificateMissing;
 }
 
 fn newestOffered(hello: *const ClientHello) u16 {
@@ -221,23 +238,9 @@ fn ticketLifetime(c: *Connection) u32 {
 
 // TLS 1.3.
 
-/// RFC 8446 section 4.1.2: only these extensions may differ after a retry.
-/// A client encrypts its Encrypted ClientHello again for the second hello, also
-/// when the server knows nothing of it (RFC 9849 section 6.1.5).
-fn mayChange(kind: types.ExtensionType) bool {
-    return switch (kind) {
-        .key_share, .early_data, .cookie, .pre_shared_key, .padding, .encrypted_client_hello => true,
-        else => false,
-    };
-}
-
-fn nextFixed(it: *messages.Extensions.Iterator) ?messages.Extensions.Entry {
-    while (it.next()) |entry| {
-        if (!mayChange(entry.kind)) return entry;
-    }
-    return null;
-}
-
+/// Everything but the key share and the PSK was settled by the first
+/// ClientHello and is taken from there, so like libssl this lets the client
+/// change what no longer matters.
 fn checkSecondHello(hs: *const Handshake, second: *const ClientHello) Error!void {
     const first = try ClientHello.parse(hs.first_hello);
     if (first.legacy_version != second.legacy_version or
@@ -245,14 +248,6 @@ fn checkSecondHello(hs: *const Handshake, second: *const ClientHello) Error!void
         !std.mem.eql(u8, first.session_id, second.session_id) or
         !std.mem.eql(u8, first.cipher_suites.bytes, second.cipher_suites.bytes) or
         !std.mem.eql(u8, first.compression_methods, second.compression_methods)) return error.IllegalParameter;
-    var a = first.extensions.iterator();
-    var b = second.extensions.iterator();
-    while (nextFixed(&a)) |entry| {
-        const other = nextFixed(&b) orelse return error.IllegalParameter;
-        if (entry.kind != other.kind or !std.mem.eql(u8, entry.body, other.body)) return error.IllegalParameter;
-    }
-    if (nextFixed(&b) != null) return error.IllegalParameter;
-    if (second.early_data) return error.IllegalParameter;
     if (second.psk != null and first.psk == null) return error.IllegalParameter;
     // Only keys that do not fit the chosen suite may be dropped.
     if (second.psk == null and hs.first_hello_resumed) return error.IllegalParameter;
@@ -281,7 +276,7 @@ fn serve13(c: *Connection, hs: *Handshake, m: Message, hello: *const ClientHello
     }
 
     const suite = chooseSuite(c, hello, cfg.tls13_suites, null) orelse return error.HandshakeFailure;
-    const group = chooseGroup(c, .tls1_3, groups) orelse return error.HandshakeFailure;
+    const group = if (second) hs.retry_group.? else chooseGroup(c, .tls1_3, groups) orelse return error.HandshakeFailure;
     if (!second) {
         if (cfg.quic != null) {
             try c.setPeerParameters(hello.transport_parameters orelse return error.MissingExtension);
@@ -294,11 +289,12 @@ fn serve13(c: *Connection, hs: *Handshake, m: Message, hello: *const ClientHello
         hs.suite = suite;
         c.suite = suite;
         hs.skip_early_data = if (hello.early_data and cfg.quic == null) skipped_early_data_max else 0;
-    } else if (suite != hs.suite or group != hs.retry_group) {
-        return error.IllegalParameter;
+        if (hello.psk_modes) |modes| hs.peer_dhe_psk = std.mem.findScalar(u8, modes, 1) != null;
+    } else {
+        if (suite != hs.suite) return error.IllegalParameter;
+        // The client has seen the retry, so no more early data may follow.
+        hs.skip_early_data = 0;
     }
-
-    if (hello.psk_modes) |modes| hs.peer_dhe_psk = std.mem.findScalar(u8, modes, 1) != null;
     const chosen = if (hello.psk) |*offer| try choosePsk(c, hs, m, offer) else null;
     if (shares.find(group) == null) {
         hs.first_hello_resumed = chosen != null;
@@ -314,7 +310,7 @@ fn serve13(c: *Connection, hs: *Handshake, m: Message, hello: *const ClientHello
     var scheme: SignatureScheme = undefined;
     if (credential) |own| {
         if (own.chain.len == 0) return error.HandshakeFailure;
-        scheme = handshake.chooseScheme(c, own, .tls1_3, hs.peer_schemes[0..hs.peer_schemes_count]) orelse return error.HandshakeFailure;
+        scheme = handshake.chooseScheme(c, own, .tls1_3, hs.peer_schemes[0..hs.peer_schemes_count]) orelse return error.NoCommonSignatureScheme;
     }
 
     var public: [kx.public_length_max]u8 = undefined;
@@ -330,7 +326,7 @@ fn serve13(c: *Connection, hs: *Handshake, m: Message, hello: *const ClientHello
     handshake.deriveHandshakeSecrets(c, hs, response.secret.slice());
     try handshake.sendCompatChangeCipherSpec(c, hs);
     try c.installWrite(.handshake, hs.suite, &hs.server_secret);
-    try sendEncryptedExtensions(c, hs, hello);
+    try sendEncryptedExtensions(c, hs);
     if (credential) |own| {
         if (hs.selection.client_auth != .none) {
             try sendCertificateRequest13(c, hs);
@@ -443,18 +439,18 @@ fn sendAlpn(c: *Connection) Error!void {
     try e.close(w);
 }
 
-fn sendServerNameAck(c: *Connection, hs: *const Handshake, hello: *const ClientHello) Error!void {
+fn sendServerNameAck(c: *Connection, hs: *const Handshake) Error!void {
     // Not after resumption (RFC 6066 section 3).
-    if (!hs.selection.acknowledge_server_name or hello.server_name == null or hs.resumed) return;
+    if (!hs.selection.acknowledge_server_name or c.server_name.len == 0 or hs.resumed) return;
     try c.handshake_out.int(u16, @backingInt(types.ExtensionType.server_name));
     try c.handshake_out.int(u16, 0);
 }
 
-fn sendEncryptedExtensions(c: *Connection, hs: *Handshake, hello: *const ClientHello) Error!void {
+fn sendEncryptedExtensions(c: *Connection, hs: *Handshake) Error!void {
     const w = &c.handshake_out;
     const d = try Draft.begin(c, .encrypted_extensions);
     const extensions = try w.open(u16);
-    try sendServerNameAck(c, hs, hello);
+    try sendServerNameAck(c, hs);
     try sendAlpn(c);
     if (c.config.quic) |quic| {
         try w.int(u16, @backingInt(types.ExtensionType.quic_transport_parameters));
@@ -507,9 +503,7 @@ fn receiveCertificate(c: *Connection, hs: *Handshake, m: Message) Error!void {
         try messages.certificate12(m.body(), &buffer);
     try hs.absorb(c.gpa, m.raw);
     if (chain.len == 0) {
-        if (hs.selection.client_auth == .require) {
-            return if (modern) error.CertificateRequired else error.HandshakeFailure;
-        }
+        try admitWithoutCertificate(c, hs);
         hs.state = if (modern) .server_wait_finished else .server12_wait_client_key_exchange;
         return;
     }
@@ -519,6 +513,7 @@ fn receiveCertificate(c: *Connection, hs: *Handshake, m: Message) Error!void {
 
 fn finish13(c: *Connection, hs: *Handshake, m: Message) Error!void {
     try handshake.receiveFinished13(c, hs, m);
+    try admitWithoutCertificate(c, hs);
     try c.installRead(.application, hs.suite, &hs.application.client);
     const th = hs.transcript.current();
     c.resumption_master = hs.schedule.?.resumptionMaster(th.slice());
@@ -584,8 +579,12 @@ fn serve12(c: *Connection, hs: *Handshake, m: Message, hello: *const ClientHello
         const s = &hs.session.?;
         const suite_offered = hello.offersSuite(@backingInt(s.suite)) and std.mem.findScalar(CipherSuite, cfg.tls12_suites, s.suite) != null;
         if (suite_offered and fits(c, hs, s)) {
-            // RFC 7627 section 5.3: dropping the extension is an attack, and
-            // sessions made without it are not resumed at all.
+            // RFC 7627 section 5.3: dropping the extension is an attack.
+            // Stricter than libssl: a session made without it is not resumed
+            // even if the client still does not offer it, which gives up the
+            // protection of that RFC (section 5.4) for clients that can do a
+            // full handshake as well. No tickets are issued for such sessions
+            // either. BoGo's ExtendedMasterSecret-NoToNo-Server wants both.
             if (s.extended_master_secret and !hello.extended_master_secret) return error.HandshakeFailure;
             if (s.extended_master_secret) return resume12(c, hs, m, hello, s);
         }
@@ -596,7 +595,7 @@ fn serve12(c: *Connection, hs: *Handshake, m: Message, hello: *const ClientHello
     const group = chooseGroup(c, .tls1_2, groups) orelse return error.HandshakeFailure;
     const credential = hs.selection.credential orelse return error.HandshakeFailure;
     if (credential.chain.len == 0) return error.HandshakeFailure;
-    const scheme = handshake.chooseScheme(c, credential, .tls1_2, hs.peer_schemes[0..hs.peer_schemes_count]) orelse return error.HandshakeFailure;
+    const scheme = handshake.chooseScheme(c, credential, .tls1_2, hs.peer_schemes[0..hs.peer_schemes_count]) orelse return error.NoCommonSignatureScheme;
     const suite = chooseSuite(c, hello, cfg.tls12_suites, handshake.authenticationOf(scheme)) orelse return error.HandshakeFailure;
     hs.suite = suite;
     c.suite = suite;
@@ -646,7 +645,7 @@ fn sendServerHello12(c: *Connection, hs: *Handshake, hello: *const ClientHello, 
         try w.int(u16, @backingInt(types.ExtensionType.session_ticket));
         try w.int(u16, 0);
     }
-    try sendServerNameAck(c, hs, hello);
+    try sendServerNameAck(c, hs);
     try sendAlpn(c);
     try extensions.close(w);
     // A client without extensions may not know the field at all.
@@ -730,6 +729,7 @@ fn receiveCertificateVerify12(c: *Connection, hs: *Handshake, m: Message) Error!
 
 fn finish12(c: *Connection, hs: *Handshake, m: Message) Error!void {
     try handshake.receiveFinished12(c, hs, m);
+    try admitWithoutCertificate(c, hs);
     if (!hs.resumed) {
         if (!hs.peer_authenticated) c.authenticated_ms = handshake.nowMs(c);
         if (hs.ticket_promised) try sendTicket12(c, hs);

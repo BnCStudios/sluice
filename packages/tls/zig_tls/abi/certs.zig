@@ -182,6 +182,7 @@ pub const Certs = struct {
         };
         // An EC certificate may be for key agreement only.
         if (kind == .ecc and !allowsSignatures(x509)) {
+            errors.put(c.SSL_R_KEY_USAGE_BIT_INCORRECT);
             errors.put(c.SSL_R_UNKNOWN_CERTIFICATE_TYPE);
             return false;
         }
@@ -288,6 +289,15 @@ pub const Certs = struct {
     /// among signature schemes. If nothing fits, the current certificate goes
     /// to the engine, which ends the handshake with the right alert.
     pub fn chooseForClient(certs: *const Certs, offer: Offer) ?Kind {
+        if (certs.anyFit(offer)) |kind| return kind;
+        // libssl sends a certificate on a curve the client did not list, so
+        // that is still better than nothing.
+        var wider = offer;
+        wider.peer_groups = null;
+        return certs.anyFit(wider) orelse certs.own();
+    }
+
+    fn anyFit(certs: *const Certs, offer: Offer) ?Kind {
         if (offer.tls12_suites) |suites| {
             const outer, const inner = if (offer.prefer_ours) .{ suites.ours, suites.theirs } else .{ suites.theirs, suites.ours };
             for (outer) |suite| {
@@ -295,8 +305,9 @@ pub const Certs = struct {
                 const authentication = suite.tls12Authentication() orelse continue;
                 if (certs.firstFit(offer, authentication)) |kind| return kind;
             }
-        } else if (certs.firstFit(offer, null)) |kind| return kind;
-        return certs.own();
+            return null;
+        }
+        return certs.firstFit(offer, null);
     }
 
     fn firstFit(certs: *const Certs, offer: Offer, authentication: ?types.Tls12Authentication) ?Kind {
@@ -308,13 +319,11 @@ pub const Certs = struct {
             if (!certs.usable(algorithm.kind)) continue;
             const leaf = certs.slots[@backingInt(algorithm.kind)].leaf orelse continue;
             const key = c.X509_get0_pubkey(leaf.x509) orelse continue;
-            // The engine ties a scheme to its curve in TLS 1.2 too.
-            if (algorithm.kind == .ecc and curveOf(key) != algorithm.curve) continue;
+            if (offer.peer_groups) |groups| if (leafGroup(key)) |group| {
+                if (!contains16(groups, @backingInt(group))) continue;
+            };
             if (!algorithm.fits(key, offer.tls12_suites == null)) continue;
-            var i: usize = 0;
-            while (i + 2 <= offer.peer_schemes.len) : (i += 2) {
-                if (std.mem.readInt(u16, offer.peer_schemes[i..][0..2], .big) == @backingInt(scheme)) return algorithm.kind;
-            }
+            if (contains16(offer.peer_schemes, @backingInt(scheme))) return algorithm.kind;
         }
         return null;
     }
@@ -328,9 +337,21 @@ pub const Certs = struct {
     }
 };
 
+fn contains16(list: []const u8, wanted: u16) bool {
+    var i: usize = 0;
+    while (i + 2 <= list.len) : (i += 2) {
+        if (std.mem.readInt(u16, list[i..][0..2], .big) == wanted) return true;
+    }
+    return false;
+}
+
 pub const Offer = struct {
     /// Big-endian u16 list, empty if the client sent none.
     peer_schemes: []const u8,
+    /// The same for supported_groups. In TLS 1.2 it covers the curve of our
+    /// certificate too (RFC 8422 section 5.1). Null when the client sent none,
+    /// which is no limit, and in TLS 1.3, where the scheme names the curve.
+    peer_groups: ?[]const u8 = null,
     /// Null stands for `signing_order`.
     our_schemes: ?[]const SignatureScheme = null,
     /// Null in TLS 1.3, whose suites do not depend on the certificate.
@@ -611,6 +632,11 @@ test "the server picks a certificate that suits the client" {
     try std.testing.expectEqual(.rsa, certs.chooseForClient(.{ .peer_schemes = all, .tls12_suites = .{ .ours = &.{ ecdsa_suite, rsa_suite }, .theirs = &.{rsa_suite} } }));
     try std.testing.expectEqual(.ecc, certs.chooseForClient(.{ .peer_schemes = all, .tls12_suites = .{ .ours = &.{ ecdsa_suite, rsa_suite }, .theirs = &.{ rsa_suite, ecdsa_suite } } }));
     try std.testing.expectEqual(.rsa, certs.chooseForClient(.{ .peer_schemes = all, .prefer_ours = false, .tls12_suites = .{ .ours = &.{ ecdsa_suite, rsa_suite }, .theirs = &.{ rsa_suite, ecdsa_suite } } }));
+    // In TLS 1.2 the curve of the certificate must be among the groups.
+    const both: @FieldType(Offer, "tls12_suites") = .{ .ours = &.{ ecdsa_suite, rsa_suite }, .theirs = &.{ ecdsa_suite, rsa_suite } };
+    try std.testing.expectEqual(.rsa, certs.chooseForClient(.{ .peer_schemes = all, .peer_groups = "\x00\x1d\x00\x18", .tls12_suites = both }));
+    try std.testing.expectEqual(.ecc, certs.chooseForClient(.{ .peer_schemes = all, .peer_groups = "\x00\x1d\x00\x17", .tls12_suites = both }));
+    try std.testing.expectEqual(.ecc, certs.chooseForClient(.{ .peer_schemes = "\x04\x03", .peer_groups = "\x00\x1d", .tls12_suites = both }));
     // Nothing in common: the one set last.
     try std.testing.expectEqual(.rsa, certs.chooseForClient(.{ .peer_schemes = "\x08\x07" }));
 }

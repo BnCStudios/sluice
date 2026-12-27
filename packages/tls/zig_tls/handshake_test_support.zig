@@ -60,7 +60,7 @@ pub const Identity = struct {
         gpa.destroy(id);
     }
 
-    fn rawSign(id: *Identity, message: []const u8, out: []u8) !usize {
+    fn rawSign(id: *Identity, scheme: ?types.SignatureScheme, message: []const u8, out: []u8) !usize {
         switch (id.key) {
             .ed25519 => |pair| {
                 const sig = (try pair.sign(message, null)).toBytes();
@@ -68,8 +68,16 @@ pub const Identity = struct {
                 return sig.len;
             },
             inline .p256, .p384 => |pair, tag| {
-                if (tag == .p384 and id.short_hash) {
+                if (tag == .p384 and (id.short_hash or scheme == .ecdsa_secp256r1_sha256)) {
                     const Mixed = std.crypto.sign.ecdsa.Ecdsa(std.crypto.ecc.P384, std.crypto.hash.sha2.Sha256);
+                    const mixed: Mixed.KeyPair = try .fromSecretKey(try .fromBytes(pair.secret_key.toBytes()));
+                    var bytes: [Mixed.Signature.der_encoded_length_max]u8 = undefined;
+                    const sig = (try mixed.sign(message, null)).toDer(&bytes);
+                    @memcpy(out[0..sig.len], sig);
+                    return sig.len;
+                }
+                if (tag == .p256 and scheme == .ecdsa_secp384r1_sha384) {
+                    const Mixed = std.crypto.sign.ecdsa.Ecdsa(std.crypto.ecc.P256, std.crypto.hash.sha2.Sha384);
                     const mixed: Mixed.KeyPair = try .fromSecretKey(try .fromBytes(pair.secret_key.toBytes()));
                     var bytes: [Mixed.Signature.der_encoded_length_max]u8 = undefined;
                     const sig = (try mixed.sign(message, null)).toDer(&bytes);
@@ -85,9 +93,9 @@ pub const Identity = struct {
         }
     }
 
-    fn signHook(ptr: *anyopaque, _: types.SignatureScheme, message: []const u8, out: []u8) Error!usize {
+    fn signHook(ptr: *anyopaque, scheme: types.SignatureScheme, message: []const u8, out: []u8) Error!usize {
         const id: *Identity = @ptrCast(@alignCast(ptr));
-        const length = id.rawSign(message, out) catch return error.InternalError;
+        const length = id.rawSign(scheme, message, out) catch return error.InternalError;
         if (id.corrupt) out[length - 1] ^= 1;
         return length;
     }
@@ -137,7 +145,7 @@ pub const Identity = struct {
         tbs.close(outer);
 
         var sig: [128]u8 = undefined;
-        const sig_length = try id.rawSign(tbs.bytes[0..tbs.length], &sig);
+        const sig_length = try id.rawSign(null, tbs.bytes[0..tbs.length], &sig);
         var cert: Der = .{};
         const whole = cert.open(0x30);
         cert.put(tbs.bytes[0..tbs.length]);
@@ -192,13 +200,16 @@ const Der = struct {
 pub const Side = struct {
     prng: std.Random.DefaultPrng,
     now_ms: i64 = 1_800_000_000_000,
-    chain_result: Error!void = {},
+    chain_result: Error!config.Verdict = .verified,
     chain_calls: usize = 0,
     /// Name the server picks when offered.
     alpn: ?[]const u8 = null,
     hello_error: ?Error = null,
     acknowledge_name: bool = false,
     ca_names: []const []const u8 = &.{},
+    /// Settings that changed after the first ClientHello was answered.
+    late_auth: ?config.ClientAuth = null,
+    late_credential: ?*const config.Credential = null,
     seen_name: [64]u8 = undefined,
     seen_name_length: usize = 0,
     sessions: std.ArrayList(Session) = .empty,
@@ -224,6 +235,7 @@ pub const Side = struct {
             .nowMsFn = nowHook,
             .verifyChainFn = chainHook,
             .onClientHelloFn = helloHook,
+            .updateSelectionFn = updateHook,
             .selectAlpnFn = alpnHook,
             .sealTicketFn = sealHook,
             .openTicketFn = openHook,
@@ -244,7 +256,7 @@ pub const Side = struct {
         return from(ptr).now_ms;
     }
 
-    fn chainHook(ptr: *anyopaque, chain: []const []const u8) Error!void {
+    fn chainHook(ptr: *anyopaque, chain: []const []const u8) Error!config.Verdict {
         const s = from(ptr);
         s.chain_calls += 1;
         if (chain.len == 0) return error.InternalError;
@@ -261,6 +273,14 @@ pub const Side = struct {
         selection.acknowledge_server_name = s.acknowledge_name;
         if (s.ca_names.len != 0) selection.client_ca_names = s.ca_names;
         if (s.hello_error) |err| return err;
+    }
+
+    fn updateHook(ptr: *anyopaque, hello: ?*const config.ClientHelloView, selection: *config.ServerSelection) Error!void {
+        const s = from(ptr);
+        if (s.late_auth) |auth| selection.client_auth = auth;
+        if (hello != null) if (s.late_credential) |credential| {
+            selection.credential = credential;
+        };
     }
 
     fn alpnHook(ptr: *anyopaque, offered: []const u8) Error!?[]const u8 {

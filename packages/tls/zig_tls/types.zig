@@ -301,12 +301,15 @@ pub const limits = struct {
     pub const record_max: usize = record_header + plaintext + tls12_expansion;
     /// Largest record the engine sends, header included.
     pub const sealed_record_max: usize = record_header + plaintext + 1 + 8 + aead_tag;
-    /// Largest handshake message accepted from a peer, header included.
-    pub const handshake_message_max: usize = 128 * 1024;
-    /// Empty records and warning alerts in a row before the connection
-    /// fails. KeyUpdates need no limit: each costs its sender a record, and
-    /// replies do not pile up.
+    /// Largest handshake message accepted from a peer, without its header.
+    /// `Config.certificate_message_max` may allow more where certificates,
+    /// lists of authorities and tickets arrive.
+    pub const handshake_message_max: usize = 16 * 1024;
+    /// Empty records, KeyUpdates without data between them, and warning
+    /// alerts in a row before the connection fails. libssl does not count
+    /// KeyUpdates, and BoGo sends a hundred.
     pub const empty_records_max: u8 = 32;
+    pub const key_updates_max: u16 = 1000;
     pub const warning_alerts_max: u8 = 4;
     /// The message size bounds a chain long before this for real
     /// certificates; the count bounds the bookkeeping.
@@ -321,12 +324,20 @@ pub const Error = error{
     BadRecordMac,
     RecordOverflow,
     HandshakeFailure,
+    /// Our certificate fits none of the peer's signature schemes.
+    NoCommonSignatureScheme,
+    /// TLS 1.2: the server asks for another kind of certificate than ours.
+    UnknownCertificateType,
+    /// TLS 1.2, where `CertificateRequired` has no alert of its own.
+    ClientCertificateMissing,
     BadCertificate,
     UnsupportedCertificate,
     CertificateRevoked,
     CertificateExpired,
     CertificateUnknown,
     IllegalParameter,
+    /// A handshake message longer than its kind may be.
+    MessageTooLong,
     UnknownCa,
     AccessDenied,
     DecodeError,
@@ -343,6 +354,13 @@ pub const Error = error{
     NoApplicationProtocol,
     /// The record sequence number or a key's usage limit is used up.
     KeyLimitReached,
+    /// The first bytes from the client are plain HTTP.
+    HttpRequest,
+    HttpsProxyRequest,
+    /// A record header without a version of TLS: not TLS at all.
+    WrongVersionNumber,
+    /// The caller has ended the connection with an alert of its own.
+    Closed,
     /// The peer sent a fatal alert; the description is kept on the connection.
     PeerAlert,
     /// The transport ended without close_notify.
@@ -356,18 +374,22 @@ pub fn alertFor(err: Error) ?AlertDescription {
         error.UnexpectedMessage => .unexpected_message,
         error.BadRecordMac => .bad_record_mac,
         error.RecordOverflow => .record_overflow,
-        error.HandshakeFailure => .handshake_failure,
+        error.HandshakeFailure,
+        error.NoCommonSignatureScheme,
+        error.UnknownCertificateType,
+        error.ClientCertificateMissing,
+        => .handshake_failure,
         error.BadCertificate => .bad_certificate,
         error.UnsupportedCertificate => .unsupported_certificate,
         error.CertificateRevoked => .certificate_revoked,
         error.CertificateExpired => .certificate_expired,
         error.CertificateUnknown => .certificate_unknown,
-        error.IllegalParameter => .illegal_parameter,
+        error.IllegalParameter, error.MessageTooLong => .illegal_parameter,
         error.UnknownCa => .unknown_ca,
         error.AccessDenied => .access_denied,
         error.DecodeError => .decode_error,
         error.DecryptError => .decrypt_error,
-        error.ProtocolVersion => .protocol_version,
+        error.ProtocolVersion, error.WrongVersionNumber => .protocol_version,
         error.InsufficientSecurity => .insufficient_security,
         error.InternalError, error.OutOfMemory => .internal_error,
         error.InappropriateFallback => .inappropriate_fallback,
@@ -379,6 +401,9 @@ pub fn alertFor(err: Error) ?AlertDescription {
         error.NoApplicationProtocol => .no_application_protocol,
         // Nothing may be sealed once the sequence number is used up.
         error.KeyLimitReached => null,
+        // Whoever speaks HTTP would only print it.
+        error.HttpRequest, error.HttpsProxyRequest => null,
+        error.Closed => null,
         error.PeerAlert, error.TruncatedStream => null,
     };
 }

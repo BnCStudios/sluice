@@ -20,5 +20,6 @@ test {
     _ = @import("context.zig");
     _ = @import("ssl.zig");
     _ = @import("quic_test.zig");
+    _ = @import("tls_test.zig");
     _ = exports;
 }

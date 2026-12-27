@@ -23,6 +23,7 @@ const SignatureScheme = types.SignatureScheme;
 
 /// Larger tickets are not offered, so that every ClientHello can be encoded.
 const ticket_offer_max = 32 * 1024;
+const session_id_max = 32;
 
 fn offers13(c: *const Connection) bool {
     return c.config.max_version == .tls1_3;
@@ -39,11 +40,14 @@ pub fn start(c: *Connection, hs: *Handshake) Error!void {
     handshake.fillRandom(c, &hs.client_random);
     hs.offer = usableSession(c);
     const resumes12 = if (hs.offer) |s| s.version == .tls1_2 else false;
+    const by_id = resumes12 and hs.offer.?.by_id;
+    if (resumes12 and !by_id) hs.ticket12 = hs.offer.?.ticket;
     // Compatibility mode for TLS 1.3, and the way a server says that it took
     // the ticket for TLS 1.2 (RFC 5077 section 3.4). QUIC forbids it.
     if (cfg.quic == null and (offers13(c) or resumes12)) {
-        handshake.fillRandom(c, &hs.session_id_bytes);
-        hs.session_id_length = 32;
+        const id = if (by_id) hs.offer.?.ticket else &.{};
+        hs.session_id_length = if (by_id) @intCast(id.len) else hs.session_id_bytes.len;
+        if (by_id) @memcpy(hs.session_id_bytes[0..id.len], id) else handshake.fillRandom(c, &hs.session_id_bytes);
     }
     if (offers13(c)) try makeShares(c, hs);
     try sendClientHello(c, hs, null);
@@ -55,15 +59,20 @@ fn usableSession(c: *Connection) ?*const Session {
     const cfg = c.config;
     const s = cfg.session orelse return null;
     if (!cfg.enable_tickets) return null;
-    if (s.ticket.len == 0 or s.ticket.len > ticket_offer_max) return null;
-    if (s.version != .tls1_2 and s.version != .tls1_3) return null;
+    if (s.ticket.len == 0 or s.ticket.len > @as(usize, if (s.by_id) session_id_max else ticket_offer_max)) return null;
+    if (s.version != .tls1_2 and (s.version != .tls1_3 or s.by_id)) return null;
     if (s.suite.version() != s.version) return null;
     if (!s.isFresh(handshake.nowMs(c))) return null;
     if (!std.mem.eql(u8, s.server_name, cfg.server_name orelse &.{})) return null;
     if (!std.mem.eql(u8, s.session_context, cfg.session_context)) return null;
     if (s.alpn.len != 0 and !messages.offersProtocol(cfg.alpn, s.alpn)) return null;
-    // Resumption skips the certificate, so an unchecked peer stays unchecked.
-    if (cfg.verify_peer and (!s.peer_verified or s.peer_chain.len == 0)) return null;
+    // Resumption skips the certificate, so the check that is left out must
+    // have happened, and for the same identity.
+    if (cfg.verify_peer and !cfg.accept_unverified) {
+        if (!s.peer_verified or s.peer_chain.len == 0) return null;
+        const identity = cfg.identity();
+        if (identity.len == 0 or !std.mem.eql(u8, s.verified_identity, identity)) return null;
+    }
     switch (s.version) {
         .tls1_3 => {
             if (!offers13(c) or s.secret_length != s.suite.hash().digestLength()) return null;
@@ -73,8 +82,10 @@ fn usableSession(c: *Connection) ?*const Session {
             return null;
         },
         else => {
-            // Without the extended master secret a session can be spliced
-            // into another connection (RFC 7627 section 1).
+            // Stricter than libssl: without the extended master secret a
+            // session can be spliced into another connection (RFC 7627
+            // section 1), and a client SHOULD NOT offer it (section 5.3).
+            // BoGo's ExtendedMasterSecret-NoToNo-Client wants it resumed.
             if (!offers12(c) or !s.extended_master_secret or s.secret_length != 48) return null;
             if (std.mem.findScalar(types.CipherSuite, cfg.tls12_suites, s.suite) == null) return null;
             return s;
@@ -152,7 +163,7 @@ fn sendClientHello(c: *Connection, hs: *Handshake, cookie: ?[]const u8) Error!vo
         try formats.close(w);
         if (cfg.enable_tickets) {
             const ticket = try extension(c, hs, .session_ticket);
-            if (hs.offer) |s| if (s.version == .tls1_2) try w.bytes(s.ticket);
+            try w.bytes(hs.ticket12);
             try ticket.close(w);
         }
     }
@@ -309,7 +320,8 @@ fn receiveServerHello(c: *Connection, hs: *Handshake, m: Message) Error!void {
         // Tolerated only as long as TLS 1.3 was still possible.
         if (hs.early_change_cipher_spec) return error.UnexpectedMessage;
     }
-    if (hello.compression_method != 0) return error.IllegalParameter;
+    // libssl reads this field as a constant part of the TLS 1.3 message.
+    if (hello.compression_method != 0) return if (version == .tls1_3) error.DecodeError else error.IllegalParameter;
     c.version = version;
     if (version == .tls1_2) return receiveServerHello12(c, hs, m, &hello);
 
@@ -434,7 +446,9 @@ fn receiveEncryptedExtensions(c: *Connection, hs: *Handshake, m: Message) Error!
             .supported_groups => _ = try messages.signatureSchemes(entry.body), // same shape
             .application_layer_protocol_negotiation => try receiveAlpn(c, hs, entry.body),
             .quic_transport_parameters => try c.setPeerParameters(entry.body),
-            else => return error.IllegalParameter,
+            // Offered, but with no place here. RFC 8446 section 4.3.1 has
+            // illegal_parameter for it; libssl does not tell it apart.
+            else => return error.UnsupportedExtension,
         }
     }
     if (c.config.quic != null) {
@@ -446,13 +460,15 @@ fn receiveEncryptedExtensions(c: *Connection, hs: *Handshake, m: Message) Error!
     hs.state = if (hs.resumed) .client_wait_finished else .client_wait_certificate_or_request;
 }
 
-/// Remembers how to answer a CertificateRequest.
-fn chooseClientScheme(c: *Connection, hs: *Handshake, peer: codec.List16) void {
+/// Remembers how to answer a CertificateRequest. A client without a
+/// certificate says so, but like libssl one whose certificate does not suit
+/// the server stops instead of going on as nobody.
+fn chooseClientScheme(c: *Connection, hs: *Handshake, peer: codec.List16) Error!void {
     hs.certificate_requested = true;
     const credential = c.config.credential orelse return;
     if (credential.chain.len == 0) return;
     storePeerSchemes(hs, peer);
-    hs.certificate_scheme = handshake.chooseScheme(c, credential, c.version.?, hs.peer_schemes[0..hs.peer_schemes_count]);
+    hs.certificate_scheme = handshake.chooseScheme(c, credential, c.version.?, hs.peer_schemes[0..hs.peer_schemes_count]) orelse return error.NoCommonSignatureScheme;
 }
 
 /// Keeps each known scheme once, wherever it stands in the list.
@@ -468,7 +484,7 @@ pub fn storePeerSchemes(hs: *Handshake, list: codec.List16) void {
 }
 
 fn receiveCertificateRequest13(c: *Connection, hs: *Handshake, m: Message) Error!void {
-    chooseClientScheme(c, hs, try messages.certificateRequest13(m.body()));
+    try chooseClientScheme(c, hs, try messages.certificateRequest13(m.body()));
     try hs.absorb(c.gpa, m.raw);
     hs.state = .client_wait_certificate;
 }
@@ -569,6 +585,8 @@ fn receiveServerHello12(c: *Connection, hs: *Handshake, m: Message, hello: *cons
     const echoed = hello.session_id.len != 0 and std.mem.eql(u8, hello.session_id, hs.sessionId());
     if (!echoed) {
         hs.offer = null;
+        hs.server_session_id_length = @intCast(hello.session_id.len);
+        @memcpy(hs.server_session_id[0..hello.session_id.len], hello.session_id);
         c.extended_master_secret = hs.extended_master_secret;
         hs.state = .client12_wait_certificate;
         return;
@@ -617,14 +635,14 @@ fn receiveServerKeyExchange(c: *Connection, hs: *Handshake, m: Message) Error!vo
 
 fn receiveCertificateRequest12(c: *Connection, hs: *Handshake, m: Message) Error!void {
     const request = try messages.CertificateRequest12.parse(m.body());
-    chooseClientScheme(c, hs, request.schemes);
-    if (hs.certificate_scheme) |scheme| {
-        const wanted: u8 = switch (handshake.authenticationOf(scheme) orelse return error.InternalError) {
-            .rsa => 1, // rsa_sign
-            .ecdsa => 64, // ecdsa_sign
+    if (c.config.credential) |credential| if (credential.chain.len != 0) {
+        const wanted: u8 = switch (credential.key_type) {
+            .rsa, .rsa_pss => 1, // rsa_sign
+            .ecdsa_p256, .ecdsa_p384, .ecdsa_p521, .ed25519 => 64, // ecdsa_sign
         };
-        if (std.mem.findScalar(u8, request.certificate_types, wanted) == null) hs.certificate_scheme = null;
-    }
+        if (std.mem.findScalar(u8, request.certificate_types, wanted) == null) return error.UnknownCertificateType;
+    };
+    try chooseClientScheme(c, hs, request.schemes);
     try hs.absorb(c.gpa, m.raw);
     hs.state = .client12_wait_done;
 }
@@ -671,12 +689,17 @@ fn finish12(c: *Connection, hs: *Handshake, m: Message) Error!void {
     try handshake.receiveFinished12(c, hs, m);
     try c.requireMessageBoundary();
     if (hs.resumed) try handshake.sendChangeCipherSpecAndFinished12(c, hs);
-    if (hs.ticket.len != 0 and hs.extended_master_secret) if (c.config.hooks.onNewSessionFn) |store| {
+    // Reported even without the extended master secret, which the session
+    // remembers; `usableSession` then never offers it.
+    const by_id = hs.ticket.len == 0;
+    const ticket = if (by_id) hs.server_session_id[0..hs.server_session_id_length] else hs.ticket;
+    if (ticket.len != 0) if (c.config.hooks.onNewSessionFn) |store| {
         var s = handshake.sessionTemplate(c, c.config.session_context);
         defer s.wipe();
         s.secret = hs.master;
         s.secret_length = hs.master.len;
-        s.ticket = hs.ticket;
+        s.ticket = ticket;
+        s.by_id = by_id;
         // Zero means that the server gives no hint (RFC 5077 section 3.3).
         const hint = if (hs.ticket_lifetime_hint == 0) c.config.ticket_lifetime_seconds else hs.ticket_lifetime_hint;
         s.lifetime_seconds = @min(hint, Session.lifetime_seconds_max);

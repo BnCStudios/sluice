@@ -400,7 +400,7 @@ test "a change to any byte of a record is refused" {
                         _ => try expectError(error.UnexpectedMessage, result),
                         else => try expectError(if (suite.version().? == .tls1_3) error.UnexpectedMessage else error.BadRecordMac, result),
                     },
-                    1, 2 => try expectError(error.ProtocolVersion, result),
+                    1, 2 => try expectError(error.WrongVersionNumber, result),
                     3 => try expectError(if (copy[3] >= 0x80) error.RecordOverflow else error.DecodeError, result),
                     4 => try expectError(error.DecodeError, result),
                     else => try expectError(error.BadRecordMac, result),
@@ -648,7 +648,7 @@ test "missing judges the header alone" {
             const header = [_]u8{ 22, @intCast(version >> 8), @truncate(version), 0, 1 };
             if (version == 0x0303 or (version >> 8 == 3 and limit == .plaintext)) {
                 try expectEqual(1, try record.missing(&header, limit));
-            } else try expectError(error.ProtocolVersion, record.missing(&header, limit));
+            } else try expectError(error.WrongVersionNumber, record.missing(&header, limit));
         }
         for (0..65536) |length| {
             const header = [_]u8{ 22, 3, 3, @intCast(length >> 8), @truncate(length) };

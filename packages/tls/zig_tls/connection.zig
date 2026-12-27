@@ -90,6 +90,8 @@ pub const Connection = struct {
     alpn_length: u8 = 0,
     peer_chain: []const []const u8 = &.{},
     peer_verified: bool = false,
+    /// Client: whom the peer was verified for, here or before resumption.
+    verified_identity: []const u8 = &.{},
     /// When the peer last did a full handshake.
     authenticated_ms: i64 = 0,
     peer_parameters: ?[]const u8 = null,
@@ -102,6 +104,7 @@ pub const Connection = struct {
 
     empty_records: u8 = 0,
     warning_alerts: u8 = 0,
+    key_updates: u16 = 0,
     /// A KeyUpdate of ours that is still in `out`, untouched. It also answers
     /// every request that arrives before it leaves, which bounds the replies.
     key_update_queued: enum { none, plain, requesting } = .none,
@@ -134,6 +137,7 @@ pub const Connection = struct {
         c.handshake_out.deinit();
         c.out.deinit(c.gpa);
         c.gpa.free(c.server_name);
+        c.gpa.free(c.verified_identity);
         session_file.freeChain(c.gpa, c.peer_chain);
         if (c.peer_parameters) |bytes| c.gpa.free(bytes);
         c.* = undefined;
@@ -357,7 +361,7 @@ pub const Connection = struct {
         if (c.failure != null) return;
         c.handshake_out.list.clearRetainingCapacity();
         c.queueAlert(.fatal, alert) catch {};
-        c.failure = error.InternalError;
+        c.failure = error.Closed;
         c.wipeSecrets();
     }
 
@@ -382,14 +386,36 @@ pub const Connection = struct {
 
     // QUIC side; `Config.quic` must be set.
 
-    /// Buffers handshake bytes, in order, for the next `handshake` or `read`.
+    /// Buffers handshake bytes, in order, for the next `handshake` or `read`,
+    /// which also reports what is wrong with them. `UnexpectedMessage` for the
+    /// wrong level and `MessageTooLong` for more than may wait refuse the
+    /// bytes and leave the connection as it was.
     pub fn provideCrypto(c: *Connection, level: types.EncryptionLevel, data: []const u8) Error!void {
         if (c.failure) |err| return err;
         if (c.config.quic == null) return error.InternalError;
+        if (level != c.read_level) return error.UnexpectedMessage;
         if (data.len == 0) return;
-        if (level != c.read_level) return c.fail(error.UnexpectedMessage);
-        if (c.pendingHandshake().len + data.len > 2 * limits.handshake_message_max) return c.fail(error.UnexpectedMessage);
+        if (data.len > c.cryptoMax(level) -| c.pendingHandshake().len) return error.MessageTooLong;
+        c.checkIncoming(data) catch |err| {
+            c.fail(err) catch {};
+            return;
+        };
         c.appendHandshake(data) catch |err| return c.fail(err);
+    }
+
+    /// Bytes that may wait at one level, with libssl's limits. A client reads
+    /// both a CertificateRequest and a Certificate during the handshake.
+    fn cryptoMax(c: *const Connection, level: types.EncryptionLevel) usize {
+        return switch (level) {
+            .initial, .application => limits.handshake_message_max,
+            .early_data => 0,
+            .handshake => if (c.config.role == .client)
+                2 * c.largeMessageMax()
+            else if (c.hs != null and c.hs.?.certificate_requested)
+                c.largeMessageMax()
+            else
+                limits.handshake_message_max,
+        };
     }
 
     pub fn peerTransportParameters(c: *const Connection) ?[]const u8 {
@@ -457,6 +483,12 @@ pub const Connection = struct {
         c.alpn_length = length;
     }
 
+    pub fn setVerifiedIdentity(c: *Connection, identity: []const u8) Error!void {
+        const copy = try c.gpa.dupe(u8, identity);
+        c.gpa.free(c.verified_identity);
+        c.verified_identity = copy;
+    }
+
     pub fn setPeerParameters(c: *Connection, bytes: []const u8) Error!void {
         const copy = try c.gpa.dupe(u8, bytes);
         if (c.peer_parameters) |old| c.gpa.free(old);
@@ -489,7 +521,8 @@ pub const Connection = struct {
         try c.requireMessageBoundary();
         c.read_level = level;
         if (c.config.quic) |quic| return quic.installSecretFn(quic.ptr, level, .read, suite, secret.slice());
-        const next: Protection = try .createTls13(c.config.aead, suite, secret.slice());
+        var next: Protection = try .createTls13(c.config.aead, suite, secret.slice());
+        defer std.crypto.secureZero(u8, std.mem.asBytes(&next));
         c.reader.wipe();
         c.reader = next;
         c.reader_limit = .tls13;
@@ -501,7 +534,8 @@ pub const Connection = struct {
         c.write_level = level;
         if (c.config.quic) |quic| return quic.installSecretFn(quic.ptr, level, .write, suite, secret.slice());
         // Made first: if it fails, the alert still goes out under the old key.
-        const next: Protection = try .createTls13(c.config.aead, suite, secret.slice());
+        var next: Protection = try .createTls13(c.config.aead, suite, secret.slice());
+        defer std.crypto.secureZero(u8, std.mem.asBytes(&next));
         c.writer.wipe();
         c.writer = next;
         if (level == .application) c.write_secret = secret.*;
@@ -582,13 +616,87 @@ pub const Connection = struct {
         try c.handshake_in.appendSlice(c.gpa, bytes);
     }
 
+    /// Certificates, lists of authorities and tickets may take more room.
+    fn largeMessageMax(c: *const Connection) usize {
+        return @max(limits.handshake_message_max, c.config.certificate_message_max);
+    }
+
+    /// Judges a message by its header alone, so that nothing is buffered of
+    /// one that has no place here or is longer than its kind can be. Call it
+    /// only for the message that comes next.
+    fn checkHeader(c: *const Connection, header: *const [4]u8) Error!void {
+        const kind: types.HandshakeType = @fromBackingInt(header[0]);
+        const length = std.mem.readInt(u24, header[1..4], .big);
+        const hs = c.hs orelse return c.checkLateHeader(kind, length);
+        const expected = switch (hs.state) {
+            .client_start, .client_wait_server_hello => kind == .server_hello,
+            .client_wait_encrypted_extensions => kind == .encrypted_extensions,
+            .client_wait_certificate_or_request => kind == .certificate or kind == .certificate_request,
+            .client_wait_certificate,
+            .client12_wait_certificate,
+            .server_wait_certificate,
+            .server12_wait_certificate,
+            => kind == .certificate,
+            .client_wait_certificate_verify,
+            .server_wait_certificate_verify,
+            .server12_wait_certificate_verify,
+            => kind == .certificate_verify,
+            .client_wait_finished,
+            .client12_wait_finished,
+            .server_wait_finished,
+            .server12_wait_finished,
+            => kind == .finished,
+            .client12_wait_server_key_exchange => kind == .server_key_exchange,
+            .client12_wait_request_or_done => kind == .certificate_request or kind == .server_hello_done,
+            .client12_wait_done => kind == .server_hello_done,
+            .client12_wait_ticket => kind == .new_session_ticket,
+            .server_wait_client_hello, .server_wait_second_client_hello => kind == .client_hello,
+            .server12_wait_client_key_exchange => kind == .client_key_exchange,
+            .client12_wait_change_cipher_spec, .server12_wait_change_cipher_spec => false,
+        };
+        if (!expected) return error.UnexpectedMessage;
+        const most = switch (kind) {
+            .certificate, .certificate_request, .new_session_ticket => c.largeMessageMax(),
+            else => limits.handshake_message_max,
+        };
+        if (length > most) return error.MessageTooLong;
+    }
+
+    /// The same once the handshake is over.
+    fn checkLateHeader(c: *const Connection, kind: types.HandshakeType, length: usize) Error!void {
+        const from_server = c.config.role == .client;
+        if (c.version == .tls1_2) {
+            if (!from_server) return if (kind == .client_hello) error.NoRenegotiation else error.UnexpectedMessage;
+            if (kind != .hello_request) return error.UnexpectedMessage;
+            if (length != 0) return error.DecodeError;
+            return;
+        }
+        if (kind == .new_session_ticket and from_server) {
+            if (length > c.largeMessageMax()) return error.MessageTooLong;
+            return;
+        }
+        if (kind != .key_update or c.config.quic != null) return error.UnexpectedMessage;
+        if (length != 1) return error.DecodeError;
+    }
+
+    /// `checkHeader` for a header that `bytes` complete, before they are kept.
+    fn checkIncoming(c: *const Connection, bytes: []const u8) Error!void {
+        const pending = c.pendingHandshake();
+        if (pending.len >= 4 or pending.len + bytes.len < 4) return;
+        var header: [4]u8 = undefined;
+        @memcpy(header[0..pending.len], pending);
+        @memcpy(header[pending.len..], bytes[0 .. header.len - pending.len]);
+        try c.checkHeader(&header);
+    }
+
     /// The next whole message already received. It stays valid until more
     /// input is processed.
     fn takeMessage(c: *Connection) Error!?Message {
         const pending = c.pendingHandshake();
         if (pending.len < 4) return null;
+        // Checked again: this message may have come behind another one.
+        try c.checkHeader(pending[0..4]);
         const length = std.mem.readInt(u24, pending[1..4], .big);
-        if (length > limits.handshake_message_max - 4) return error.IllegalParameter;
         if (pending.len - 4 < length) return null;
         const raw = pending[0 .. 4 + @as(usize, length)];
         c.handshake_in_start += raw.len;
@@ -611,7 +719,8 @@ pub const Connection = struct {
     /// Processes one record; false when it has not arrived in full.
     fn nextRecord(c: *Connection) Error!bool {
         if (c.config.quic != null) return false;
-        if (try record.missing(c.input[0..c.input_length], c.reader_limit) != 0) {
+        const missing = record.missing(c.input[0..c.input_length], c.reader_limit) catch |err| return c.foreign() orelse err;
+        if (missing != 0) {
             if (c.input_ended) return error.TruncatedStream;
             return false;
         }
@@ -650,6 +759,7 @@ pub const Connection = struct {
                 if (opened.content.len == 0) return error.UnexpectedMessage;
                 c.empty_records = 0;
                 c.warning_alerts = 0;
+                try c.checkIncoming(opened.content);
                 try c.appendHandshake(opened.content);
             },
             .alert => try c.receiveAlert(opened.content),
@@ -662,6 +772,7 @@ pub const Connection = struct {
                 }
                 c.empty_records = 0;
                 c.warning_alerts = 0;
+                c.key_updates = 0;
                 const start = @intFromPtr(opened.content.ptr) - @intFromPtr(c.input.ptr);
                 c.plain = .{ .start = start, .end = start + opened.content.len };
                 // Keep the bytes until they are read.
@@ -670,6 +781,18 @@ pub const Connection = struct {
             else => return error.UnexpectedMessage,
         }
         return true;
+    }
+
+    /// Tells apart the clients that speak HTTP to a TLS port, as libssl does.
+    /// Only for a bad record header, which no such request can avoid.
+    fn foreign(c: *const Connection) ?Error {
+        const hs = c.hs orelse return null;
+        if (hs.state != .server_wait_client_hello or c.pendingHandshake().len != 0) return null;
+        const start = c.input[0..c.input_length];
+        for ([_][]const u8{ "GET ", "POST ", "HEAD ", "PUT " }) |method| {
+            if (std.mem.startsWith(u8, start, method)) return error.HttpRequest;
+        }
+        return if (std.mem.startsWith(u8, start, "CONNE")) error.HttpsProxyRequest else null;
     }
 
     fn awaitsFirstProtected(c: *const Connection) bool {
@@ -737,14 +860,11 @@ pub const Connection = struct {
     }
 
     fn afterHandshake(c: *Connection, message: Message) Error!void {
-        const from_server = c.config.role == .client;
-        if (c.version == .tls1_2) {
-            if (message.kind == .hello_request and from_server) try messages.emptyBody(message.body());
-            const wants_new = if (from_server) message.kind == .hello_request else message.kind == .client_hello;
-            return if (wants_new) error.NoRenegotiation else error.UnexpectedMessage;
-        }
-        if (message.kind == .new_session_ticket and from_server) return client.receiveTicket13(c, message);
-        if (message.kind != .key_update or c.config.quic != null) return error.UnexpectedMessage;
+        // `checkLateHeader` has let through nothing but a HelloRequest.
+        if (c.version == .tls1_2) return error.NoRenegotiation;
+        if (message.kind == .new_session_ticket) return client.receiveTicket13(c, message);
+        c.key_updates += 1;
+        if (c.key_updates > limits.key_updates_max) return error.UnexpectedMessage;
         const request = try messages.keyUpdate(message.body());
         const suite = c.suite.?;
         var next = key_schedule.nextTraffic(suite.hash(), c.read_secret.slice());

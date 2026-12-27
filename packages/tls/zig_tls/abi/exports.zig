@@ -661,7 +661,8 @@ fn setHostName(pointer: ?*c.SSL, text: [*c]const u8) callconv(.c) c_int {
 }
 
 fn setVerifyHost(ssl: ?*c.SSL, name: [*c]const u8) callconv(.c) c_int {
-    return c.X509_VERIFY_PARAM_set1_host(Ssl.from(ssl).parameters, name, span(name).len);
+    if (c.X509_VERIFY_PARAM_set1_host(Ssl.from(ssl).parameters, name, span(name).len) != 1) return 0;
+    return @intFromBool(Ssl.from(ssl).setIdentity(span(name)));
 }
 
 fn setGroups(ssl: ?*c.SSL, text: [*c]const u8) callconv(.c) c_int {

@@ -36,6 +36,8 @@ const TicketPrefix = extern struct {
     scheme: u16 align(1),
     has_peer_certificate: u8,
     quic: u8,
+    /// When the client's certificate expires, in seconds since the epoch.
+    not_after: i64 align(1),
 };
 
 pub const Ssl = struct {
@@ -43,8 +45,11 @@ pub const Ssl = struct {
     /// The context the connection was created from; its ticket keys and server
     /// name callback stay in use when a callback switches `ctx`.
     session_ctx: *Context,
-    /// Owns names lent to the engine for the handshake.
+    /// Owns the suites the server chooses from, which the first ClientHello
+    /// settles.
     negotiated_ctx: ?*Context = null,
+    /// Owns the names in `client_ca_names`.
+    settled_ctx: ?*Context = null,
     /// The context `start` lent lists from, which the engine keeps using
     /// however often `ctx` is switched.
     start_ctx: ?*Context = null,
@@ -70,10 +75,18 @@ pub const Ssl = struct {
     transport_parameters: []u8 = &.{},
     /// Server: the message with our parameters may have been written.
     sent_parameters: bool = false,
+    /// Handshake bytes went out since the last flush_flight.
+    unflushed: bool = false,
 
     started: bool = false,
     config: zig_tls.Config = undefined,
     connection: zig_tls.Connection = undefined,
+    /// While the engine runs, and with it the callbacks.
+    busy: bool = false,
+    /// What `SSL_set1_host` was given, in the form of `Config.verify_identity`.
+    verify_identity: []u8 = &.{},
+    /// The names `clientHelloHook` lent to the engine.
+    client_ca_names: []const []const u8 = &.{},
     presented: ?*Presented = null,
     session_context: [certs_mod.session_context_max]u8 = undefined,
     offered_session: ?*const zig_tls.Session = null,
@@ -92,6 +105,7 @@ pub const Ssl = struct {
     ticket_verify_result: c_long = c.X509_V_ERR_INVALID_CALL,
     ticket_group: u16 = 0,
     ticket_scheme: u16 = 0,
+    ticket_not_after: i64 = 0,
 
     want: c_int = c.SSL_ERROR_NONE,
     /// Set while part of a record has been read.
@@ -161,10 +175,13 @@ pub const Ssl = struct {
         gpa.free(ssl.peer_der);
         gpa.free(ssl.alpn);
         gpa.free(ssl.transport_parameters);
+        gpa.free(ssl.verify_identity);
+        gpa.free(ssl.client_ca_names);
         if (ssl.host_name) |name| gpa.free(name);
         if (ssl.peer_host_name) |name| gpa.free(name);
         ssl.certs.deinit();
         if (ssl.negotiated_ctx) |ctx| ctx.release();
+        if (ssl.settled_ctx) |ctx| ctx.release();
         if (ssl.start_ctx) |ctx| ctx.release();
         ssl.session_ctx.release();
         ssl.ctx.release();
@@ -197,6 +214,60 @@ pub const Ssl = struct {
     pub fn mayConfigure(ssl: *const Ssl) bool {
         if (ssl.started) errors.put(c.ERR_R_SHOULD_NOT_HAVE_BEEN_CALLED);
         return !ssl.started;
+    }
+
+    /// Callbacks run in the middle of the engine's work, which must not start
+    /// over from there.
+    fn refuseReentry(ssl: *const Ssl) bool {
+        if (ssl.busy) errors.put(c.ERR_R_SHOULD_NOT_HAVE_BEEN_CALLED);
+        return ssl.busy;
+    }
+
+    /// The name that `SSL_set1_host` wants in the certificate becomes part of
+    /// what a session was verified for.
+    pub fn setIdentity(ssl: *Ssl, name: []const u8) bool {
+        const copy = std.mem.concat(gpa, u8, &.{ identity_prefix, name }) catch return false;
+        gpa.free(ssl.verify_identity);
+        ssl.verify_identity = copy;
+        if (ssl.started and ssl.role == .client) ssl.config.verify_identity = ssl.identity();
+        return true;
+    }
+
+    const identity_prefix = "host:";
+
+    fn identity(ssl: *const Ssl) []const u8 {
+        return if (ssl.verify_identity.len != 0) ssl.verify_identity else identity_prefix;
+    }
+
+    /// Whether the client may skip the server's certificate for `session`.
+    /// Addresses and other rules sit in `parameters`, where only a verification
+    /// can see them. So the certificate that the session stands for has to pass
+    /// what a new one would have to pass now.
+    fn mayOffer(ssl: *Ssl, session: *const zig_tls.Session) bool {
+        // The test harness judges certificates itself.
+        if (ssl.verify_mode & c.SSL_VERIFY_PEER == 0 or ssl.ctx.overrides.custom_verify != null) return true;
+        if (!session.peer_verified or session.peer_chain.len == 0) return false;
+        const before = ssl.verify_result;
+        ssl.busy = true;
+        defer {
+            ssl.busy = false;
+            ssl.verify_result = before;
+            c.ERR_clear_error();
+        }
+        const stack = parseChain(session.peer_chain) catch return false;
+        defer c.sk_X509_pop_free(stack, c.X509_free);
+        // An application that verifies by itself is asked once per
+        // certificate, as by libssl. It still has to be the right address.
+        if (ssl.ctx.chain_callback != null) return ssl.judgeWith(stack, null, namesOnly) catch false;
+        return (ssl.judge(stack) catch return false) and ssl.verify_result == c.X509_V_OK;
+    }
+
+    fn namesOnly(ok: c_int, store_ctx: ?*c.X509_STORE_CTX) callconv(.c) c_int {
+        if (ok == 1) return 1;
+        return switch (c.X509_STORE_CTX_get_error(store_ctx)) {
+            c.X509_V_ERR_HOSTNAME_MISMATCH, c.X509_V_ERR_EMAIL_MISMATCH, c.X509_V_ERR_IP_ADDRESS_MISMATCH => 0,
+            else => 1,
+        };
     }
 
     // Handshake.
@@ -254,6 +325,7 @@ pub const Ssl = struct {
         switch (role) {
             .server => {
                 ssl.config.hooks.onClientHelloFn = clientHelloHook;
+                ssl.config.hooks.updateSelectionFn = updateSelectionHook;
                 ssl.config.hooks.selectAlpnFn = selectAlpnHook;
                 ssl.config.hooks.sealTicketFn = sealTicketHook;
                 ssl.config.hooks.openTicketFn = openTicketHook;
@@ -261,7 +333,11 @@ pub const Ssl = struct {
             .client => {
                 ssl.config.server_name = ssl.host_name;
                 ssl.config.alpn = ssl.alpn;
-                ssl.config.session = ssl.offered_session;
+                ssl.config.verify_identity = ssl.identity();
+                ssl.config.accept_unverified = ssl.verify_mode & c.SSL_VERIFY_PEER == 0;
+                if (ssl.offered_session) |session| {
+                    if (ssl.mayOffer(session)) ssl.config.session = session;
+                }
                 if (ssl.ctx.new_session != null) ssl.config.hooks.onNewSessionFn = newSessionHook;
                 if (ssl.certs.own()) |kind| {
                     ssl.config.credential = ssl.present(kind) catch {
@@ -278,6 +354,11 @@ pub const Ssl = struct {
         ssl.start_ctx = ssl.ctx.retain();
         ssl.started = true;
         return true;
+    }
+
+    fn clientAuth(ssl: *const Ssl) zig_tls.config.ClientAuth {
+        if (ssl.verify_mode & c.SSL_VERIFY_PEER == 0) return .none;
+        return if (ssl.verify_mode & c.SSL_VERIFY_FAIL_IF_NO_PEER_CERT != 0) .require else .request;
     }
 
     /// What the client accepts decides which of our certificates to use.
@@ -297,6 +378,9 @@ pub const Ssl = struct {
                     if (std.mem.readInt(u16, body[i..][0..2], .big) == c.TLS1_3_VERSION) return ssl.certs.chooseForClient(offer);
                 }
             }
+        }
+        if (hello.extension(@backingInt(types.ExtensionType.supported_groups))) |body| {
+            if (body.len >= 2) offer.peer_groups = body[2..];
         }
         // More suites than exist in TLS 1.2 cannot all matter.
         var theirs: [16]types.CipherSuite = undefined;
@@ -321,6 +405,7 @@ pub const Ssl = struct {
 
     /// Returns what SSL_do_handshake returns.
     pub fn handshake(ssl: *Ssl) c_int {
+        if (ssl.refuseReentry()) return -1;
         ssl.resetErrors();
         const role = ssl.role orelse {
             errors.put(c.SSL_R_CONNECTION_TYPE_NOT_SET);
@@ -340,7 +425,7 @@ pub const Ssl = struct {
                 const sent = ssl.flush();
                 if (sent <= 0) return sent;
             }
-            const status = ssl.connection.handshake() catch |err| {
+            const status = ssl.advance() catch |err| {
                 ssl.fail(err);
                 ssl.handshake_failure = .take();
                 return -1;
@@ -359,6 +444,18 @@ pub const Ssl = struct {
             const received = ssl.fill();
             if (received <= 0) return received;
         }
+    }
+
+    fn advance(ssl: *Ssl) Error!zig_tls.connection.Status {
+        ssl.busy = true;
+        defer ssl.busy = false;
+        const status = try ssl.connection.handshake();
+        if (ssl.unflushed) {
+            ssl.unflushed = false;
+            const flushFlight = ssl.quic_method.?.flush_flight orelse return error.InternalError;
+            if (flushFlight(ssl.handle()) != 1) return callbackFailed();
+        }
+        return status;
     }
 
     // QUIC.
@@ -382,6 +479,7 @@ pub const Ssl = struct {
     /// Takes handshake bytes from CRYPTO frames for the next `handshake` or
     /// `processPostHandshake`.
     pub fn provideCrypto(ssl: *Ssl, level: types.EncryptionLevel, data: []const u8) bool {
+        if (ssl.refuseReentry()) return false;
         ssl.resetErrors();
         const role = ssl.role orelse {
             errors.put(c.SSL_R_CONNECTION_TYPE_NOT_SET);
@@ -393,13 +491,20 @@ pub const Ssl = struct {
         }
         if (!ssl.started and !ssl.start(role)) return false;
         ssl.connection.provideCrypto(level, data) catch |err| {
-            ssl.failCrypto(err);
+            if (ssl.connection.info().failure != null) {
+                ssl.failCrypto(err);
+            } else errors.put(switch (err) {
+                // The bytes were not taken, and nothing else has happened.
+                error.UnexpectedMessage => c.SSL_R_WRONG_ENCRYPTION_LEVEL_RECEIVED,
+                else => errors.reasonFor(err, null),
+            });
             return false;
         };
         return true;
     }
 
     pub fn processPostHandshake(ssl: *Ssl) bool {
+        if (ssl.refuseReentry()) return false;
         ssl.resetErrors();
         if (ssl.quic_method == null or !ssl.complete) {
             errors.put(c.ERR_R_SHOULD_NOT_HAVE_BEEN_CALLED);
@@ -409,7 +514,7 @@ pub const Ssl = struct {
             ssl.read_failure.restore();
             return false;
         }
-        const status = ssl.connection.handshake() catch |err| {
+        const status = ssl.advance() catch |err| {
             ssl.failCrypto(err);
             return false;
         };
@@ -436,6 +541,13 @@ pub const Ssl = struct {
     fn finishHandshake(ssl: *Ssl, role: types.Role) bool {
         const info = ssl.connection.info();
         if (info.resumed) {
+            // The rules may have changed since the session was offered.
+            if (role == .client and ssl.verify_mode & c.SSL_VERIFY_PEER != 0 and
+                (!ssl.connection.peer_verified or !std.mem.eql(u8, ssl.connection.verified_identity, ssl.identity())))
+            {
+                errors.put(c.SSL_R_CERTIFICATE_VERIFY_FAILED);
+                return false;
+            }
             if (info.peer_chain.len != 0 and !ssl.keepPeer(info.peer_chain[0])) {
                 errors.put(c.ERR_R_INTERNAL_ERROR);
                 return false;
@@ -565,6 +677,7 @@ pub const Ssl = struct {
     }
 
     pub fn read(ssl: *Ssl, out: []u8) c_int {
+        if (ssl.refuseReentry()) return -1;
         ssl.resetErrors();
         if (ssl.refuseOverQuic()) return -1;
         if (ssl.role == null) {
@@ -589,7 +702,7 @@ pub const Ssl = struct {
             return 0;
         }
         while (true) {
-            const result = ssl.connection.read(out) catch |err| {
+            const result = ssl.readEngine(out) catch |err| {
                 ssl.fail(err);
                 ssl.read_failure = .take();
                 ssl.read_shutdown = .failed;
@@ -620,6 +733,12 @@ pub const Ssl = struct {
         }
     }
 
+    fn readEngine(ssl: *Ssl, out: []u8) Error!zig_tls.connection.ReadResult {
+        ssl.busy = true;
+        defer ssl.busy = false;
+        return ssl.connection.read(out);
+    }
+
     fn stuckReading(ssl: *Ssl) c_int {
         errors.put(c.ERR_R_INTERNAL_ERROR);
         ssl.read_failure = .take();
@@ -635,6 +754,7 @@ pub const Ssl = struct {
     }
 
     pub fn write(ssl: *Ssl, ptr: ?[*]const u8, length: c_int) c_int {
+        if (ssl.refuseReentry()) return -1;
         ssl.resetErrors();
         if (ssl.refuseOverQuic()) return -1;
         if (ssl.role == null) {
@@ -708,7 +828,11 @@ pub const Ssl = struct {
         return ssl.flush();
     }
 
+    /// While a write waits to be repeated this fails with BAD_WRITE_RETRY and
+    /// changes nothing. libssl marks its side as shut down first, after which
+    /// the write can never be finished and neither can the shutdown.
     pub fn shutdown(ssl: *Ssl) c_int {
+        if (ssl.refuseReentry()) return -1;
         ssl.resetErrors();
         if (ssl.role == null) {
             errors.put(c.SSL_R_UNINITIALIZED);
@@ -729,7 +853,7 @@ pub const Ssl = struct {
             // The caller still owes the rest of a record it was told is unsent.
             // Closing behind it would make a cut-off message look complete.
             if (ssl.pending_write != null) {
-                ssl.write_shutdown = .close_notify;
+                errors.put(c.SSL_R_BAD_WRITE_RETRY);
                 return -1;
             }
             ssl.connection.sendCloseNotify() catch |err| {
@@ -738,23 +862,22 @@ pub const Ssl = struct {
             };
             ssl.write_shutdown = .close_notify;
             if (ssl.flush() <= 0) return -1;
-        } else if (ssl.pending_write != null) {
-            errors.put(c.SSL_R_BAD_WRITE_RETRY);
-            return -1;
         } else if (ssl.connection.output().len != 0) {
             if (ssl.flush() <= 0) return -1;
         } else if (ssl.read_shutdown != .close_notify) {
-            var byte: [1]u8 = undefined;
-            if (ssl.read(&byte) > 0) {
+            // An empty read brings data in without taking it from the caller.
+            const result = ssl.read(&.{});
+            if (ssl.pending() != 0) {
                 errors.put(c.SSL_R_APPLICATION_DATA_ON_SHUTDOWN);
                 return -1;
             }
-            if (ssl.read_shutdown != .close_notify) return -1;
+            if (result > 0 or ssl.read_shutdown != .close_notify) return -1;
         }
         return @intFromBool(ssl.read_shutdown == .close_notify);
     }
 
     pub fn sendFatalAlert(ssl: *Ssl, alert: u8) c_int {
+        if (ssl.refuseReentry()) return -1;
         if (!ssl.started) {
             const role = ssl.role orelse {
                 errors.put(c.SSL_R_UNINITIALIZED);
@@ -803,12 +926,9 @@ pub const Ssl = struct {
         return flags;
     }
 
-    /// The chain verification of libssl: same purpose, parameters and callbacks.
-    fn verifyChain(ssl: *Ssl, chain: []const []const u8) Error!void {
-        if (chain.len == 0) return error.InternalError;
-        const tls13 = (ssl.connection.info().version orelse return error.InternalError) == .tls1_3;
+    fn parseChain(chain: []const []const u8) Error!*certs_mod.X509Stack {
         const stack = c.sk_X509_new_null() orelse return error.OutOfMemory;
-        defer c.sk_X509_pop_free(stack, c.X509_free);
+        errdefer c.sk_X509_pop_free(stack, c.X509_free);
         for (chain) |der| {
             const x509 = certs_mod.parse(der) orelse {
                 errors.put(c.SSL_R_CANNOT_PARSE_LEAF_CERT);
@@ -819,6 +939,16 @@ pub const Ssl = struct {
                 return error.OutOfMemory;
             }
         }
+        return stack;
+    }
+
+    /// `verified` only if a verification ran and found nothing wrong: under
+    /// SSL_VERIFY_NONE any other chain gets through as `unverified`.
+    fn verifyChain(ssl: *Ssl, chain: []const []const u8) Error!zig_tls.config.Verdict {
+        if (chain.len == 0) return error.InternalError;
+        const tls13 = (ssl.connection.info().version orelse return error.InternalError) == .tls1_3;
+        const stack = try parseChain(chain);
+        defer c.sk_X509_pop_free(stack, c.X509_free);
         const leaf = c.sk_X509_value(stack, 0) orelse return error.InternalError;
         const key = c.X509_get0_pubkey(leaf) orelse {
             errors.put(c.SSL_R_DECODE_ERROR);
@@ -827,10 +957,9 @@ pub const Ssl = struct {
         // libssl tolerates RSA servers with an encryption-only certificate in
         // TLS 1.2, where RSA once was a key exchange.
         const lenient = !ssl.ctx.overrides.enforce_rsa_key_usage and !tls13 and ssl.role == .client and c.EVP_PKEY_id(key) == c.EVP_PKEY_RSA;
-        if (!lenient and !certs_mod.allowsSignatures(leaf)) {
-            errors.put(c.SSL_R_KEY_USAGE_BIT_INCORRECT);
-            return error.IllegalParameter;
-        }
+        const usable = lenient or certs_mod.allowsSignatures(leaf);
+        // TLS 1.3 looks at the leaf first; `verifySignatureHook` has already.
+        if (tls13 and !usable) return unusable();
         // In TLS 1.2 our group list covers the certificate's curve too.
         if (!tls13 and ssl.role == .client) {
             if (certs_mod.leafGroup(key)) |group| {
@@ -841,19 +970,53 @@ pub const Ssl = struct {
             }
         }
         if (!ssl.keepPeer(chain[0])) return error.InternalError;
+        const verdict = try ssl.verdictOn(stack);
+        // TLS 1.2 does so last, also when the chain did not have to be good.
+        if (!usable) return unusable();
+        return verdict;
+    }
+
+    fn unusable() Error {
+        errors.put(c.SSL_R_KEY_USAGE_BIT_INCORRECT);
+        return error.IllegalParameter;
+    }
+
+    fn verdictOn(ssl: *Ssl, stack: *certs_mod.X509Stack) Error!zig_tls.config.Verdict {
         if (ssl.ctx.overrides.custom_verify) |callback| {
             ssl.has_session = true;
             var alert: u8 = c.SSL_AD_CERTIFICATE_UNKNOWN;
             if (callback(ssl.handle(), &alert) == c.ssl_verify_ok) {
                 ssl.verify_result = c.X509_V_OK;
-                return;
+                return .verified;
             }
             ssl.verify_result = c.X509_V_ERR_APPLICATION_VERIFICATION;
-            if (ssl.verify_mode == 0) return c.ERR_clear_error();
+            if (ssl.verify_mode == 0) {
+                c.ERR_clear_error();
+                return .unverified;
+            }
             errors.put(c.SSL_R_CERTIFICATE_VERIFY_FAILED);
             return errors.fromAlert(alert);
         }
 
+        const accepted = try ssl.judge(stack);
+        ssl.has_session = true;
+        if (!accepted and ssl.verify_mode != 0) {
+            errors.put(c.SSL_R_CERTIFICATE_VERIFY_FAILED);
+            return errors.fromAlert(alertForVerifyResult(ssl.verify_result));
+        }
+        c.ERR_clear_error();
+        // A callback may accept a chain and still leave an error behind.
+        return if (accepted and ssl.verify_result == c.X509_V_OK) .verified else .unverified;
+    }
+
+    /// The chain verification of libssl: same purpose, parameters and
+    /// callbacks. Leaves the details in `verify_result`.
+    fn judge(ssl: *Ssl, stack: *certs_mod.X509Stack) Error!bool {
+        return ssl.judgeWith(stack, ssl.ctx.chain_callback, ssl.verify_callback);
+    }
+
+    fn judgeWith(ssl: *Ssl, stack: *certs_mod.X509Stack, chain_callback: @FieldType(Context, "chain_callback"), verify_callback: VerifyCallback) Error!bool {
+        const leaf = c.sk_X509_value(stack, 0) orelse return error.InternalError;
         const store_ctx = c.X509_STORE_CTX_new() orelse return error.OutOfMemory;
         defer c.X509_STORE_CTX_free(store_ctx);
         const purpose = if (ssl.role == .server) "ssl_client" else "ssl_server";
@@ -865,18 +1028,23 @@ pub const Ssl = struct {
             errors.put(c.ERR_R_X509_LIB);
             return error.InternalError;
         }
-        if (ssl.verify_callback != null) c.X509_STORE_CTX_set_verify_cb(store_ctx, ssl.verify_callback);
-        const verdict = if (ssl.ctx.chain_callback) |callback|
+        if (verify_callback != null) c.X509_STORE_CTX_set_verify_cb(store_ctx, verify_callback);
+        const verdict = if (chain_callback) |callback|
             callback(store_ctx, ssl.ctx.chain_argument)
         else
             c.X509_verify_cert(store_ctx);
         ssl.verify_result = c.X509_STORE_CTX_get_error(store_ctx);
-        ssl.has_session = true;
-        if (verdict <= 0 and ssl.verify_mode != 0) {
-            errors.put(c.SSL_R_CERTIFICATE_VERIFY_FAILED);
-            return errors.fromAlert(alertForVerifyResult(ssl.verify_result));
-        }
-        c.ERR_clear_error();
+        return verdict > 0;
+    }
+
+    /// When the client's certificate expires; its tickets live no longer.
+    fn peerNotAfter(ssl: *const Ssl) i64 {
+        if (ssl.connection.info().resumed) return ssl.ticket_not_after;
+        const forever = std.math.maxInt(i64);
+        const x509 = ssl.peer orelse return forever;
+        var seconds: i64 = 0;
+        // A date that cannot be read is no reason to trust it for longer.
+        return if (c.ASN1_TIME_to_posix(c.X509_get0_notAfter(x509), &seconds) == 1) seconds else 0;
     }
 };
 
@@ -952,13 +1120,19 @@ fn nowHook(ptr: *anyopaque) i64 {
     return self(ptr).now();
 }
 
-fn verifyChainHook(ptr: *anyopaque, chain: []const []const u8) Error!void {
+fn verifyChainHook(ptr: *anyopaque, chain: []const []const u8) Error!zig_tls.config.Verdict {
     return self(ptr).verifyChain(chain);
 }
 
 fn verifySignatureHook(ptr: *anyopaque, version: types.ProtocolVersion, scheme: types.SignatureScheme, leaf: []const u8, message: []const u8, sig: []const u8) Error!void {
     const ssl = self(ptr);
     if (ssl.peer == null or !std.mem.eql(u8, ssl.peer_der, leaf)) {
+        if (version == .tls1_3) {
+            // A leaf that may not sign is never shown to the caller.
+            const x509 = certs_mod.parse(leaf) orelse return error.DecodeError;
+            defer c.X509_free(x509);
+            if (!certs_mod.allowsSignatures(x509)) return Ssl.unusable();
+        }
         if (!ssl.keepPeer(leaf)) return error.DecodeError;
     }
     const key = c.X509_get0_pubkey(ssl.peer) orelse return error.DecodeError;
@@ -1008,23 +1182,36 @@ fn clientHelloHook(ptr: *anyopaque, hello: *const zig_tls.config.ClientHelloView
     ssl.negotiated_ctx = ctx.retain();
     ssl.config.tls12_suites = ctx.tls12_suites.slice();
     ssl.config.tls13_suites = ctx.tls13_suites.slice();
+    try settle(ssl, hello, selection);
+    selection.acknowledge_server_name = acknowledge;
+}
 
+/// Settles what may still change until the server's own certificate is sent.
+fn settle(ssl: *Ssl, hello: *const zig_tls.config.ClientHelloView, selection: *zig_tls.config.ServerSelection) Error!void {
+    const ctx = ssl.ctx;
+    if (ssl.settled_ctx) |old| old.release();
+    ssl.settled_ctx = ctx.retain();
     const kind = ssl.chooseCertificate(hello) orelse {
         errors.put(c.SSL_R_NO_CERTIFICATE_SET);
         return error.HandshakeFailure;
     };
     selection.credential = try ssl.present(kind);
-    selection.client_auth = if (ssl.verify_mode & c.SSL_VERIFY_PEER == 0)
-        .none
-    else if (ssl.verify_mode & c.SSL_VERIFY_FAIL_IF_NO_PEER_CERT != 0)
-        .require
-    else
-        .request;
-    selection.client_ca_names = ctx.client_ca_der.items;
+    selection.client_auth = ssl.clientAuth();
+    // The context keeps the names, but its list may grow and move before a
+    // second ClientHello is answered.
+    const names = try gpa.dupe([]const u8, ctx.client_ca_der.items);
+    gpa.free(ssl.client_ca_names);
+    ssl.client_ca_names = names;
+    selection.client_ca_names = names;
     const session_context = ssl.certs.sessionContext();
     @memcpy(ssl.session_context[0..session_context.len], session_context);
     selection.session_context = ssl.session_context[0..session_context.len];
-    selection.acknowledge_server_name = acknowledge;
+}
+
+fn updateSelectionHook(ptr: *anyopaque, hello: ?*const zig_tls.config.ClientHelloView, selection: *zig_tls.config.ServerSelection) Error!void {
+    const ssl = self(ptr);
+    if (hello) |first| return settle(ssl, first, selection);
+    selection.client_auth = ssl.clientAuth();
 }
 
 fn selectAlpnHook(ptr: *anyopaque, offered: []const u8) Error!?[]const u8 {
@@ -1065,6 +1252,7 @@ fn sealTicketHook(ptr: *anyopaque, plaintext: []const u8, out: []u8) ?usize {
         else if (ssl.has_session) ssl.verify_result else c.X509_V_OK) orelse return null,
         .has_peer_certificate = @intFromBool(ssl.peer != null or ssl.connection.info().peer_chain.len != 0),
         .quic = @intFromBool(ssl.quic_method != null),
+        .not_after = ssl.peerNotAfter(),
     };
     const joined = gpa.alloc(u8, @sizeOf(TicketPrefix) + plaintext.len) catch return null;
     defer {
@@ -1092,12 +1280,14 @@ fn openTicketHook(ptr: *anyopaque, ticket: []const u8, out: []u8) ?usize {
     // The rules may be stricter now than when the ticket was issued.
     if (ssl.verify_mode & required == required and prefix.has_peer_certificate == 0) return null;
     if (ssl.verify_mode & c.SSL_VERIFY_PEER != 0 and prefix.verify_result != c.X509_V_OK) return null;
+    if (@divFloor(ssl.now(), 1000) >= prefix.not_after) return null;
     const plaintext = joined[@sizeOf(TicketPrefix)..length];
     if (plaintext.len > out.len) return null;
     @memcpy(out[0..plaintext.len], plaintext);
     ssl.ticket_verify_result = prefix.verify_result;
     ssl.ticket_group = prefix.group;
     ssl.ticket_scheme = prefix.scheme;
+    ssl.ticket_not_after = prefix.not_after;
     return plaintext.len;
 }
 
@@ -1124,8 +1314,7 @@ fn writeCryptoHook(ptr: *anyopaque, level: types.EncryptionLevel, data: []const 
     const ssl = self(ptr);
     const add = ssl.quic_method.?.add_handshake_data orelse return error.InternalError;
     if (add(ssl.handle(), @backingInt(level), data.ptr, data.len) != 1) return callbackFailed();
-    const flush = ssl.quic_method.?.flush_flight orelse return error.InternalError;
-    if (flush(ssl.handle()) != 1) return callbackFailed();
+    ssl.unflushed = true;
 }
 
 fn callbackFailed() Error {
