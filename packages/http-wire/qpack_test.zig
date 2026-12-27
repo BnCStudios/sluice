@@ -271,7 +271,8 @@ test "Huffman text is limited by its decoded length" {
     var decoder: qpack.SectionDecoder = .{ .step = .start };
     var rest: []const u8 = wire[0..len];
     try testing.expectError(error.FieldTooLarge, decoder.next(&rest, &scratch, 64));
-    try testing.expect(len - rest.len <= value_max * 5 / 8 + 100 and rest.len > 6000);
+    // One piece of 64 octets holds at most 102 symbols.
+    try testing.expect(decoder.text.len > value_max and decoder.text.len <= value_max + 102);
 
     // Whichever comes first, the limit or an encoded EOS, decides.
     try testing.expectError(error.InvalidHuffman, decodeLine("\x51\x85\x00\xff\xff\xff\xff", scratch[0..9], 64));
