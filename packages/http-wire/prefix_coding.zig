@@ -2,8 +2,8 @@
 //! and 5.2), shared by HPACK (HTTP/2) and QPACK (HTTP/3, RFC 9204 Section 4.1).
 //!
 //! Decoders never read past the input: they report `Truncated` when more bytes
-//! could complete the value, and every length is checked against the caller's
-//! limit before the bytes it announces are awaited.
+//! could complete the value. HPACK and QPACK read string literals piece by piece
+//! themselves.
 
 const std = @import("std");
 const huffman = @import("huffman.zig");
@@ -84,44 +84,6 @@ pub fn encodeInt(comptime T: type, prefix: u4, flags: u8, value: T, out: []u8) u
     return len + 1;
 }
 
-pub const StringError = error{
-    Truncated,
-    InvalidInteger,
-    InvalidHuffman,
-    /// The encoded string is longer than the caller's limit.
-    StringTooLong,
-};
-
-/// A string literal still in its wire form.
-pub const StringLiteral = struct {
-    encoded: []const u8,
-    is_huffman: bool,
-    /// Bytes the literal used, including its length.
-    len: usize,
-
-    /// Returns the text: the input itself when it is not Huffman coded, or the
-    /// decoded text in `scratch`.
-    pub fn text(literal: StringLiteral, scratch: []u8) huffman.DecodeError![]const u8 {
-        if (!literal.is_huffman) return literal.encoded;
-        return huffman.decode(literal.encoded, scratch);
-    }
-};
-
-/// Reads a string literal whose length has a `prefix`-bit first octet; the bit
-/// above the prefix is the Huffman flag.
-pub fn decodeString(prefix: u4, in: []const u8, encoded_max: usize) StringError!StringLiteral {
-    assert(prefix >= 1 and prefix <= 7);
-    const length = try decodeInt(u32, prefix, in);
-    if (length.value > encoded_max) return error.StringTooLong;
-    const rest = in[length.len..];
-    if (rest.len < length.value) return error.Truncated;
-    return .{
-        .encoded = rest[0..length.value],
-        .is_huffman = in[0] & (@as(u8, 1) << @intCast(prefix)) != 0,
-        .len = length.len + length.value,
-    };
-}
-
 /// Upper bound for `encodeString`; Huffman is used only when it is shorter.
 pub fn stringLenMax(text_len: usize) usize {
     return intLenMax(u32) + text_len;
@@ -194,9 +156,8 @@ test "integers round trip in every prefix and in the QUIC varint range" {
     };
 }
 
-test "string literals keep the shorter form and respect the limit" {
+test "string literals keep the shorter form" {
     var wire: [64]u8 = undefined;
-    var scratch: [64]u8 = undefined;
     const plain = "\x01\x02\x03";
     const plain_len = encodeString(7, 0, plain, &wire);
     try testing.expectEqualSlices(u8, "\x03\x01\x02\x03", wire[0..plain_len]);
@@ -205,12 +166,4 @@ test "string literals keep the shorter form and respect the limit" {
     // The QPACK name form: pattern 001, Huffman flag 0x08, three-bit prefix.
     const coded_len = encodeString(3, 0x20, "custom-key", &wire);
     try testing.expectEqualSlices(u8, "\x2f\x01\x25\xa8\x49\xe9\x5b\xa9\x7d\x7f", wire[0..coded_len]);
-    const literal = try decodeString(3, wire[0..coded_len], 8);
-    try testing.expectEqual(coded_len, literal.len);
-    try testing.expectEqualStrings("custom-key", try literal.text(&scratch));
-    try testing.expectError(error.NoSpaceLeft, literal.text(scratch[0..9]));
-    try testing.expectError(error.StringTooLong, decodeString(3, wire[0..coded_len], 7));
-    // The limit applies before the announced bytes arrive.
-    try testing.expectError(error.StringTooLong, decodeString(3, wire[0..2], 7));
-    for (0..coded_len) |cut| try testing.expectError(error.Truncated, decodeString(3, wire[0..cut], 8));
 }
