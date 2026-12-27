@@ -44,6 +44,13 @@ test "SSRF filter blocks private, metadata, IPv6 transition ranges, and fd00:ec2
     try std.testing.expect(isSsrfBlocked(.{ .v4 = .{ 192, 168, 1, 1 } }));
     try std.testing.expect(!isSsrfBlocked(.{ .v4 = .{ 1, 1, 1, 1 } }));
     try std.testing.expect(!isSsrfBlocked(.{ .v4 = .{ 93, 184, 216, 34 } }));
+    // 192.0.0.0/24 and 198.18.0.0/15 are not reachable globally; their neighbors are.
+    for ([_][4]u8{ .{ 192, 0, 0, 1 }, .{ 192, 0, 0, 255 }, .{ 198, 18, 0, 1 }, .{ 198, 19, 255, 254 } }) |v4| {
+        try std.testing.expect(isSsrfBlockedWithPolicy(.{ .v4 = v4 }, .{ .allow_loopback = true, .allow_rfc1918 = true }));
+    }
+    for ([_][4]u8{ .{ 192, 0, 1, 1 }, .{ 192, 1, 0, 1 }, .{ 198, 17, 255, 254 }, .{ 198, 20, 0, 1 } }) |v4| {
+        try std.testing.expect(!isSsrfBlocked(.{ .v4 = v4 }));
+    }
 
     // IPv4-mapped IPv6 ::ffff:169.254.169.254 must be blocked.
     try std.testing.expect(isSsrfBlocked(.{ .v6 = .{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF, 169, 254, 169, 254 } }));
