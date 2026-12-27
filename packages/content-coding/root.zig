@@ -135,11 +135,14 @@ pub const Decoder = struct {
     source: Source,
     /// Called with the source that was passed to `create`, to stop decoding for
     /// a reason outside the body, such as a deadline. Set it before the first
-    /// read. It runs before every read from the source and every decoding step,
-    /// also while they give no output, as empty blocks, padding and skippable
-    /// frames do. Between two calls each coding uses at most about 128 KiB of
-    /// input and gives as much output. Its error ends decoding with `ReadFailed`.
+    /// read. It runs before every read from the source, and in between after a
+    /// bounded amount of work: `check_work` octets given by any coding, with
+    /// `step_work` added for each decoding step, and then at most one more step,
+    /// of up to 128 KiB. Empty blocks, padding and skippable frames count as
+    /// well. Its error ends decoding with `ReadFailed`.
     check: ?*const fn (source: *Reader) error{ReadFailed}!void = null,
+    /// Work since the last call of `check`.
+    work: usize = 0,
     /// `layers[0]` reads the source.
     layers: [codings_max]*Layer = undefined,
     layers_len: u8 = 0,
@@ -170,6 +173,20 @@ pub const Decoder = struct {
             input = &layer.reader;
         }
         return self;
+    }
+
+    const check_work = 16 * 1024;
+    const step_work = 64;
+
+    /// Counts work that is about to start, after a check when one is due.
+    fn spend(self: *Decoder, work: usize) error{ReadFailed}!void {
+        if (self.work >= check_work) try self.runCheck();
+        self.work += work;
+    }
+
+    fn runCheck(self: *Decoder) error{ReadFailed}!void {
+        self.work = 0;
+        if (self.check) |check| try check(self.source.inner);
     }
 
     pub fn destroy(self: *Decoder) void {
@@ -215,12 +232,12 @@ pub const Decoder = struct {
 /// Buffers and counts the encoded input.
 const Source = struct {
     reader: Reader,
-    decoder: *const Decoder,
+    decoder: *Decoder,
     inner: *Reader,
     received: u64,
     buffer: [input_buffer_bytes]u8,
 
-    fn init(self: *Source, decoder: *const Decoder, inner: *Reader) void {
+    fn init(self: *Source, decoder: *Decoder, inner: *Reader) void {
         self.decoder = decoder;
         self.inner = inner;
         self.received = 0;
@@ -229,14 +246,10 @@ const Source = struct {
 
     fn stream(r: *Reader, w: *Writer, limit: std.Io.Limit) Reader.StreamError!usize {
         const self: *Source = @alignCast(@fieldParentPtr("reader", r));
-        try self.runCheck();
+        try self.decoder.runCheck();
         const n = try self.inner.stream(w, limit);
         self.received += n;
         return n;
-    }
-
-    fn runCheck(self: *Source) error{ReadFailed}!void {
-        if (self.decoder.check) |check| try check(self.inner);
     }
 };
 
@@ -293,6 +306,7 @@ const Layer = struct {
     fn stream(r: *Reader, w: *Writer, limit: std.Io.Limit) Reader.StreamError!usize {
         const self: *Layer = @alignCast(@fieldParentPtr("reader", r));
         if (self.failed) return error.ReadFailed;
+        try self.decoder.spend(0);
         while (self.delivered == self.end) {
             if (self.state == .end) return error.EndOfStream;
             self.advance() catch |err| {
@@ -304,12 +318,13 @@ const Layer = struct {
         }
         const n = try w.write(limit.slice(self.window[self.delivered..self.end]));
         self.delivered += n;
+        self.decoder.work += n;
         return n;
     }
 
     /// Decodes some input. All earlier output has been delivered.
     fn advance(self: *Layer) Error!void {
-        try self.decoder.source.runCheck();
+        try self.decoder.spend(Decoder.step_work);
         const options = &self.decoder.options;
         if (self.produced == 0 and self.state != .end) {
             // A body without any bytes is an empty body in every coding.
@@ -470,8 +485,13 @@ const Deflate = struct {
                 try layer.reserve(flate.history_len, 2 * step_bytes, window_bytes_max);
                 // std returns only at the limit or the end of the data, and
                 // waits for input before that. Ask for no more than the
-                // buffered input gives.
-                const ready = (input.bufferedLen() -| block_header_bytes_max) / input_per_byte_max;
+                // buffered input gives, or than a started match gives without
+                // input: std reads on once the match is complete.
+                const started = switch (self.inflate.state) {
+                    inline .fixed_block_match, .dynamic_block_match => |match| match.length - 1,
+                    else => 0,
+                };
+                const ready = @max(started, (input.bufferedLen() -| block_header_bytes_max) / input_per_byte_max);
                 const start = layer.end;
                 layer.run(&self.inflate.reader, .limited(@min(step_bytes, @max(ready, 1)))) catch |err| switch (err) {
                     error.EndOfStream => {

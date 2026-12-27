@@ -471,6 +471,24 @@ test "a cancellation after the last output is reported" {
     };
 }
 
+test "activity checks follow the size of a body" {
+    const message = std.fmt.comptimePrint("HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: {d}\r\n\r\n", .{zeros_gz.len}) ++ zeros_gz;
+    const response_buf = try testing.allocator.alloc(u8, (4 << 20) + 256);
+    defer testing.allocator.free(response_buf);
+    for ([_]usize{ 7, 4096 }) |size| {
+        var script: Script = .{ .data = message, .size = size };
+        var scratch: [1024]u8 = undefined;
+        const response = try root.executeOnTransport(script.transport(), .{
+            .max_body_bytes = 4 << 20,
+            .content_decoding = .{ .gpa = testing.allocator, .options = .{ .max_expansion = 0 } },
+        }, &scratch, response_buf);
+        try testing.expectEqual(4 << 20, response.body.len);
+        // One for a read or for 16 KiB, with some work for each decoding step.
+        try testing.expect(script.checks >= (4 << 20) / (144 * 1024));
+        try testing.expect(script.checks <= message.len / size + 1000);
+    }
+}
+
 test "activity is checked while received data gives no output" {
     // An empty gzip member and 8 MiB of zero padding, in 128 KiB runs of zstd.
     const runs = 64;
@@ -563,11 +581,12 @@ const Holding = struct {
         return n;
     }
 
-    /// Nothing was decoded after the exchange had to end.
+    /// Little of the 4 MiB was decoded after the exchange had to end: what a
+    /// decoder may give between two checks.
     fn expectStopped(self: *const Holding) !void {
         try testing.expect(self.entered.isSet());
         try testing.expect(self.due);
-        try testing.expectEqual(1, self.written);
+        try testing.expect(self.written <= 256 * 1024);
     }
 };
 
@@ -579,11 +598,11 @@ test "fetch ends at the total timeout while it decodes received data" {
     }) |case| {
         var holding = case[0];
         var origin: Origin = undefined;
-        try origin.start("200 OK", "Content-Encoding: gzip\r\n", hello_gz, .fixed);
+        try origin.start("200 OK", "Content-Encoding: gzip\r\n", zeros_gz, .fixed);
         defer origin.finish();
         var response_buf: [1024]u8 = undefined;
         const result = origin.fetchWith(Clock.init(), .{
-            .content_decoding = .{},
+            .content_decoding = .{ .max_expansion = 0 },
             .response_sink = holding.sink(),
             .total_timeout_ms = case[1],
         }, &response_buf);
@@ -596,11 +615,11 @@ test "canceling the caller ends a fetch that decodes received data" {
     const io = testing.io;
     var holding: Holding = .init(.canceled);
     var origin: Origin = undefined;
-    try origin.start("200 OK", "Content-Encoding: gzip\r\n", hello_gz, .fixed);
+    try origin.start("200 OK", "Content-Encoding: gzip\r\n", zeros_gz, .fixed);
     defer origin.finish();
     var response_buf: [1024]u8 = undefined;
     var task = try io.concurrent(Origin.fetch, .{ &origin, root.FetchOptions{
-        .content_decoding = .{},
+        .content_decoding = .{ .max_expansion = 0 },
         .response_sink = holding.sink(),
         .total_timeout_ms = 0,
         .read_timeout_ms = 0,
