@@ -1,5 +1,5 @@
-//! A TLS 1.3 and TLS 1.2 engine that does no I/O, for clients, servers and
-//! QUIC. No product code uses it yet.
+//! A TLS 1.3 and TLS 1.2 engine that does no I/O. Selected by
+//! `-Dtls-backend=zig`; AWS-LC's libssl stays the default.
 
 pub const types = @import("types.zig");
 pub const config = @import("config.zig");

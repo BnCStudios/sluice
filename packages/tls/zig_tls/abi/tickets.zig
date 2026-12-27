@@ -1,0 +1,149 @@
+//! Session ticket protection. Each context draws its own keys at random and
+//! replaces them on a schedule, so a leaked key opens a bounded set of tickets.
+
+const std = @import("std");
+
+const Aead = std.crypto.aead.chacha_poly.XChaCha20Poly1305;
+
+const rotation_ms = 24 * 60 * 60 * 1000;
+const name_length = 16;
+pub const overhead = name_length + Aead.nonce_length + Aead.tag_length;
+
+pub const RandomFn = *const fn ([]u8) void;
+
+pub const Key = struct {
+    name: [name_length]u8,
+    secret: [Aead.key_length]u8,
+    created_ms: i64,
+
+    fn age(key: *const Key, now_ms: i64) i64 {
+        return now_ms -| key.created_ms;
+    }
+
+    /// A clock that ran backwards also retires the key.
+    fn current(key: *const Key, now_ms: i64) bool {
+        const elapsed = key.age(now_ms);
+        return elapsed >= 0 and elapsed < rotation_ms;
+    }
+};
+
+const Lock = struct {
+    held: std.atomic.Value(bool) = .init(false),
+
+    fn acquire(lock: *Lock) void {
+        while (lock.held.swap(true, .acquire)) std.atomic.spinLoopHint();
+    }
+
+    fn release(lock: *Lock) void {
+        lock.held.store(false, .release);
+    }
+};
+
+pub const Keys = struct {
+    /// Held only to copy or rotate keys, never during encryption.
+    lock: Lock = .{},
+    newest: ?Key = null,
+    previous: ?Key = null,
+
+    pub fn wipe(keys: *Keys) void {
+        std.crypto.secureZero(u8, std.mem.asBytes(&keys.newest));
+        std.crypto.secureZero(u8, std.mem.asBytes(&keys.previous));
+        keys.newest = null;
+        keys.previous = null;
+    }
+
+    pub fn sealing(keys: *Keys, now_ms: i64, random: RandomFn) Key {
+        keys.lock.acquire();
+        defer keys.lock.release();
+        if (keys.newest) |*key| {
+            if (key.current(now_ms)) return key.*;
+        }
+        keys.previous = keys.newest;
+        var fresh: Key = .{ .name = undefined, .secret = undefined, .created_ms = now_ms };
+        random(&fresh.name);
+        random(&fresh.secret);
+        keys.newest = fresh;
+        return fresh;
+    }
+
+    fn opening(keys: *Keys, name: *const [name_length]u8, now_ms: i64) ?Key {
+        keys.lock.acquire();
+        defer keys.lock.release();
+        for ([_]*const ?Key{ &keys.newest, &keys.previous }) |slot| {
+            const key = &(slot.* orelse continue);
+            if (!std.mem.eql(u8, &key.name, name)) continue;
+            const elapsed = key.age(now_ms);
+            // A retired key still opens tickets for one more period.
+            return if (elapsed >= 0 and elapsed < 2 * rotation_ms) key.* else null;
+        }
+        return null;
+    }
+
+    /// Encrypts `plaintext` into `out`; null when it does not fit.
+    pub fn seal(keys: *Keys, now_ms: i64, random: RandomFn, plaintext: []const u8, out: []u8) ?usize {
+        if (out.len < overhead or out.len - overhead < plaintext.len) return null;
+        var key = keys.sealing(now_ms, random);
+        defer std.crypto.secureZero(u8, std.mem.asBytes(&key));
+        const nonce = out[name_length..][0..Aead.nonce_length];
+        out[0..name_length].* = key.name;
+        random(nonce);
+        const ciphertext = out[name_length + Aead.nonce_length ..][0..plaintext.len];
+        const tag = out[overhead - Aead.tag_length + plaintext.len ..][0..Aead.tag_length];
+        Aead.encrypt(ciphertext, tag, plaintext, &key.name, nonce.*, key.secret);
+        return overhead + plaintext.len;
+    }
+
+    pub fn open(keys: *Keys, now_ms: i64, ticket: []const u8, out: []u8) ?usize {
+        if (ticket.len < overhead) return null;
+        const length = ticket.len - overhead;
+        if (out.len < length) return null;
+        var key = keys.opening(ticket[0..name_length], now_ms) orelse return null;
+        defer std.crypto.secureZero(u8, std.mem.asBytes(&key));
+        const nonce = ticket[name_length..][0..Aead.nonce_length].*;
+        const ciphertext = ticket[name_length + Aead.nonce_length ..][0..length];
+        const tag = ticket[ticket.len - Aead.tag_length ..][0..Aead.tag_length].*;
+        Aead.decrypt(out[0..length], ciphertext, tag, &key.name, nonce, key.secret) catch return null;
+        return length;
+    }
+};
+
+fn testRandom(out: []u8) void {
+    const State = struct {
+        var next: u8 = 0;
+    };
+    for (out) |*byte| {
+        State.next +%= 1;
+        byte.* = State.next;
+    }
+}
+
+test "tickets open under their own context only, and not once changed" {
+    var keys: Keys = .{};
+    var other: Keys = .{};
+    var ticket: [128]u8 = undefined;
+    var plain: [128]u8 = undefined;
+    const length = keys.seal(0, testRandom, "session", &ticket).?;
+    _ = other.seal(0, testRandom, "session", &plain).?;
+    try std.testing.expectEqualStrings("session", plain[0..keys.open(0, ticket[0..length], &plain).?]);
+    try std.testing.expectEqual(null, other.open(0, ticket[0..length], &plain));
+    for (0..length) |i| {
+        ticket[i] ^= 1;
+        try std.testing.expectEqual(null, keys.open(0, ticket[0..length], &plain));
+        ticket[i] ^= 1;
+    }
+    for (0..length) |cut| try std.testing.expectEqual(null, keys.open(0, ticket[0..cut], &plain));
+    try std.testing.expectEqual(null, keys.seal(0, testRandom, "session", ticket[0 .. length - 1]));
+}
+
+test "a retired ticket key works for one more period" {
+    var keys: Keys = .{};
+    var ticket: [128]u8 = undefined;
+    var newer: [128]u8 = undefined;
+    var plain: [128]u8 = undefined;
+    const length = keys.seal(0, testRandom, "session", &ticket).?;
+    _ = keys.seal(rotation_ms, testRandom, "session", &newer).?;
+    try std.testing.expect(!std.mem.eql(u8, ticket[0..name_length], newer[0..name_length]));
+    try std.testing.expect(keys.open(rotation_ms, ticket[0..length], &plain) != null);
+    try std.testing.expectEqual(null, keys.open(2 * rotation_ms, ticket[0..length], &plain));
+    try std.testing.expectEqual(null, keys.open(-1, ticket[0..length], &plain));
+}

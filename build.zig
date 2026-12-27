@@ -100,6 +100,8 @@ pub fn build(b: *std.Build) !void {
         "aws-lc-no-getenv",
         "Compile out getenv() reads in bundled AWS-LC (OPENSSL_ia32cap/armcap, SSL_CERT_FILE/DIR, console UI, crypto policy); defaults to true on static musl release builds",
     ) orelse default_aws_lc_no_getenv;
+    const TlsBackend = enum { @"aws-lc", zig };
+    const tls_backend = b.option(TlsBackend, "tls-backend", "TLS protocol engine behind the OpenSSL API: aws-lc (libssl; the default) or zig (experimental)") orelse .@"aws-lc";
 
     const build_options = b.addOptions();
     if (b.option(u32, "ingress-clients", "TCP client slots per ingress pump (64, 128, 256 or 512)")) |clients| {
@@ -125,10 +127,10 @@ pub fn build(b: *std.Build) !void {
             // One libcrypto and one libssl, shared by every module below.
             const aws_lc = aws_lc_recipe.addLibraries(b, upstream, target, optimize);
             libcrypto = aws_lc.crypto;
-            libssl = aws_lc.ssl;
+            libssl = if (tls_backend == .zig) buildZigTls(b, aws_lc.crypto, target, optimize) else aws_lc.ssl;
             if (aws_lc_no_getenv) {
                 disableAwsLcGetenv(b, libcrypto.?);
-                disableAwsLcGetenv(b, libssl.?);
+                if (tls_backend == .@"aws-lc") disableAwsLcGetenv(b, libssl.?);
             }
         }
     }
@@ -660,6 +662,19 @@ pub fn build(b: *std.Build) !void {
     const replay_step = b.step("sim-check", "Replay deterministic duplex streams (-- --seed N --count N)");
     replay_step.dependOn(&replay.step);
 
+    const harness_step = b.step("zig-tls-harness", "Build the TLS conformance test programs against the selected -Dtls-backend");
+    if (enable_tls and libcrypto != null and libssl != null) {
+        addTlsHarness(b, harness_step, .{
+            .crypto = libcrypto.?,
+            .libssl = if (tls_backend == .zig) null else libssl.?,
+            .build_options = build_options_mod,
+            .tls_c = tls_mod.import_table.get("tls_c").?,
+            .core_io = core_io_mod,
+        }, target, optimize);
+    } else {
+        harness_step.dependOn(&b.addFail("zig-tls-harness needs -Dprofile=tls or h2").step);
+    }
+
     // Unified test step covering all 13 packages.
     const test_step = b.step("test", "Run all package unit and deterministic simulation tests");
     const test_filters = b.option(
@@ -876,7 +891,14 @@ pub fn build(b: *std.Build) !void {
             }),
         },
     };
-    for (named_tests) |entry| {
+    var all_tests: std.ArrayList(NamedTest) = .empty;
+    all_tests.appendSlice(b.allocator, &named_tests) catch @panic("OOM");
+    if (libcrypto) |crypto| all_tests.append(b.allocator, .{
+        .step_name = "test-zig-tls-abi",
+        .desc = "Run unit tests of the Zig TLS engine's OpenSSL API",
+        .mod = zigTlsAbiModule(b, crypto, target, optimize),
+    }) catch @panic("OOM");
+    for (all_tests.items) |entry| {
         const unit_tests = b.addTest(.{ .root_module = entry.mod });
         const fast_step = b.step(entry.step_name, entry.desc);
         if (test_filters.len == 0) {
@@ -1495,6 +1517,127 @@ pub const StaticDevServerStepOptions = struct {
     index_file: []const u8 = "index.html",
     depends_on: []const *std.Build.Step = &.{},
 };
+
+/// The OpenSSL API of the Zig TLS engine, on top of libcrypto.
+fn zigTlsAbiModule(
+    b: *std.Build,
+    crypto: *std.Build.Step.Compile,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+) *std.Build.Module {
+    const openssl = b.addTranslateC(.{
+        .root_source_file = b.path("packages/tls/zig_tls/abi/openssl.h"),
+        .target = target,
+        .optimize = optimize,
+    });
+    openssl.addIncludePath(crypto.getEmittedIncludeTree());
+    const mod = b.createModule(.{
+        .root_source_file = b.path("packages/tls/zig_tls/abi/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "openssl_c", .module = openssl.createModule() },
+            .{ .name = "zig_tls", .module = b.createModule(.{
+                .root_source_file = b.path("packages/tls/zig_tls/root.zig"),
+                .target = target,
+                .optimize = optimize,
+            }) },
+        },
+    });
+    mod.linkLibrary(crypto);
+    return mod;
+}
+
+/// Programs that test suites drive over loopback. Without `libssl` they use
+/// the Zig engine, extended with functions that only they need.
+fn addTlsHarness(
+    b: *std.Build,
+    step: *std.Build.Step,
+    deps: struct {
+        crypto: *std.Build.Step.Compile,
+        libssl: ?*std.Build.Step.Compile,
+        build_options: *std.Build.Module,
+        tls_c: *std.Build.Module,
+        core_io: *std.Build.Module,
+    },
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+) void {
+    const crypto = deps.crypto;
+    const ssl = deps.libssl orelse blk: {
+        const lib_optimize = tlsLibraryOptimize(optimize);
+        const abi = zigTlsAbiModule(b, crypto, target, lib_optimize);
+        const mod = b.createModule(.{
+            .root_source_file = b.path("packages/tls/zig_tls/harness/extra.zig"),
+            .target = target,
+            .optimize = lib_optimize,
+            .link_libc = true,
+            .imports = &.{
+                .{ .name = "abi", .module = abi },
+                .{ .name = "openssl_c", .module = abi.import_table.get("openssl_c").? },
+                .{ .name = "zig_tls", .module = abi.import_table.get("zig_tls").? },
+            },
+        });
+        break :blk b.addLibrary(.{ .name = "ssl", .linkage = .static, .root_module = mod });
+    };
+    const headers = b.addTranslateC(.{
+        .root_source_file = b.path("packages/tls/zig_tls/harness/harness.h"),
+        .target = target,
+        .optimize = optimize,
+    });
+    headers.addIncludePath(crypto.getEmittedIncludeTree());
+    const harness_c = headers.createModule();
+    // The file alone: the whole package would bring the product's libssl.
+    const tls_ctx = b.createModule(.{
+        .root_source_file = b.path("packages/tls/ctx.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "build_options", .module = deps.build_options },
+            .{ .name = "tls_c", .module = deps.tls_c },
+        },
+    });
+    for ([_][]const u8{ "shim", "bench", "peer" }) |name| {
+        const mod = b.createModule(.{
+            .root_source_file = b.path(b.fmt("packages/tls/zig_tls/harness/{s}.zig", .{name})),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{
+                .{ .name = "harness_c", .module = harness_c },
+                .{ .name = "tls_ctx", .module = tls_ctx },
+                .{ .name = "core_io", .module = deps.core_io },
+            },
+        });
+        mod.linkLibrary(ssl);
+        mod.linkLibrary(crypto);
+        const exe = b.addExecutable(.{ .name = b.fmt("zig-tls-{s}", .{name}), .root_module = mod });
+        step.dependOn(&b.addInstallArtifact(exe, .{}).step);
+    }
+}
+
+/// Like AWS-LC, the engine is built optimized even in Debug builds: a debug
+/// build takes 20 ms per handshake and overruns the deadlines of some tests.
+/// Its own unit tests do run in Debug.
+fn tlsLibraryOptimize(optimize: std.builtin.OptimizeMode) std.builtin.OptimizeMode {
+    return if (optimize == .debug) .safe else optimize;
+}
+
+/// A library that takes libssl's place, name included.
+fn buildZigTls(
+    b: *std.Build,
+    crypto: *std.Build.Step.Compile,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+) *std.Build.Step.Compile {
+    return b.addLibrary(.{
+        .name = "ssl",
+        .linkage = .static,
+        .root_module = zigTlsAbiModule(b, crypto, target, tlsLibraryOptimize(optimize)),
+    });
+}
 
 fn addStaticDevServerStepForArtifact(
     b: *std.Build,

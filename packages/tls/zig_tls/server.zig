@@ -222,9 +222,11 @@ fn ticketLifetime(c: *Connection) u32 {
 // TLS 1.3.
 
 /// RFC 8446 section 4.1.2: only these extensions may differ after a retry.
+/// A client encrypts its Encrypted ClientHello again for the second hello, also
+/// when the server knows nothing of it (RFC 9849 section 6.1.5).
 fn mayChange(kind: types.ExtensionType) bool {
     return switch (kind) {
-        .key_share, .early_data, .cookie, .pre_shared_key, .padding => true,
+        .key_share, .early_data, .cookie, .pre_shared_key, .padding, .encrypted_client_hello => true,
         else => false,
     };
 }
