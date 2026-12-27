@@ -273,7 +273,7 @@ test "SSL_read after an alert of our own says that the connection is shut down" 
     }
 }
 
-test "a client resumes only what it would trust again" {
+test "a client resumes only for the server it verified" {
     const certificate = try Certificate.create(.{});
     defer certificate.deinit();
     defer dropSession();
@@ -300,7 +300,12 @@ test "a client resumes only what it would trust again" {
         .{ .verified = false, .first = .{ .host = "other.example" }, .second = .{ .host = "server.example" } },
         .{ .custom = true, .first = .{ .address = "192.0.2.1" }, .second = .{ .address = "192.0.2.1" }, .resumes = true },
         .{ .custom = true, .first = .{ .address = "192.0.2.1" }, .second = .{ .address = "192.0.2.9" } },
-        .{ .first = .{ .host = "server.example" }, .second = .{ .host = "server.example" }, .trusted = false, .reason = c.SSL_R_CERTIFICATE_VERIFY_FAILED },
+        // Trust is not judged again, but the names are, even so.
+        .{ .first = .{ .host = "server.example" }, .second = .{ .host = "server.example" }, .trusted = false, .resumes = true },
+        .{ .first = .{ .address = "192.0.2.1" }, .second = .{ .address = "192.0.2.1" }, .trusted = false, .resumes = true },
+        .{ .first = .{ .address = "192.0.2.1" }, .second = .{ .address = "192.0.2.9" }, .trusted = false, .reason = c.SSL_R_CERTIFICATE_VERIFY_FAILED },
+        // Never verified: now it is, and fails.
+        .{ .verified = false, .first = .{ .host = "other.example" }, .second = .{ .host = "server.example" }, .trusted = false, .reason = c.SSL_R_CERTIFICATE_VERIFY_FAILED },
     }) |case| {
         errdefer std.debug.print("{x} {any}\n", .{ version, case });
         var pair: Pair = try .init(certificate);
@@ -654,4 +659,57 @@ test "only a server that asks for no certificate has nothing left to verify" {
         try pair.connect();
         try expectEqual(c.X509_V_OK, c.SSL_get_verify_result(pair.server));
     };
+}
+
+test "a resumed client judges the names it wants at the end" {
+    const certificate = try Certificate.create(.{});
+    defer certificate.deinit();
+    defer dropSession();
+    for (versions) |version| for ([_]?[:0]const u8{ null, "192.0.2.1", "192.0.2.9" }) |late| {
+        var pair: Pair = try .init(certificate);
+        defer pair.deinit();
+        try pair.setVersion(version);
+        try trust(pair.client_ctx, certificate.x509);
+        c.SSL_CTX_set_verify(pair.client_ctx, c.SSL_VERIFY_PEER, null);
+        try pair.start(wide);
+        try pair.connect();
+        try pair.settle();
+        var session = try latest.?.clone(gpa);
+        defer session.free(gpa);
+        try pair.start(wide);
+        pair.offer(&session);
+        try expectEqual(0, Pair.step(pair.client));
+        if (late) |address| try expectEqual(1, c.X509_VERIFY_PARAM_set1_ip_asc(c.SSL_get0_param(pair.client), address));
+        const wrong = late != null and std.mem.eql(u8, late.?, "192.0.2.9");
+        try expectEqual(@as(c_int, if (wrong) c.SSL_R_CERTIFICATE_VERIFY_FAILED else 0), pair.run().client);
+        try expectEqual(!wrong, c.SSL_is_init_finished(pair.client) == 1);
+        try expect(Ssl.from(pair.client).connection.info().resumed);
+    };
+}
+
+test "a retry after a switch to a certificate that does not suit the client fails" {
+    const certificate = try Certificate.create(.{});
+    defer certificate.deinit();
+    const rsa = try Certificate.create(.{ .rsa = true });
+    defer rsa.deinit();
+    defer dropSession();
+    for ([_]?Certificate{ rsa, null }) |held| {
+        var pair: Pair = try .init(certificate);
+        defer pair.deinit();
+        try pair.setVersion(c.TLS1_3_VERSION);
+        Context.from(pair.client_ctx).overrides.verify_schemes = &.{.ecdsa_secp256r1_sha256};
+        try pair.start(wide);
+        try expectEqual(1, c.SSL_set1_groups_list(pair.client, "X25519:P-384"));
+        try expectEqual(1, c.SSL_set1_groups_list(pair.server, "P-384"));
+        try expectEqual(0, Pair.step(pair.client));
+        try expectEqual(0, Pair.step(pair.server));
+        const next = Context.create() orelse return error.Failed;
+        defer next.release();
+        if (held) |own| try own.use(next.handle());
+        _ = c.SSL_set_SSL_CTX(pair.server, next.handle());
+        const out = pair.run();
+        try expectEqual(if (held == null) c.SSL_R_NO_CERTIFICATE_SET else c.SSL_R_NO_COMMON_SIGNATURE_ALGORITHMS, out.server);
+        try expectEqual(c.SSL_R_SSLV3_ALERT_HANDSHAKE_FAILURE, out.client);
+        try expectEqual(null, c.SSL_get_peer_certificate(pair.client));
+    }
 }

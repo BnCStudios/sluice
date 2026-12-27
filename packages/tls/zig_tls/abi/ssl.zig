@@ -244,13 +244,18 @@ pub const Ssl = struct {
     }
 
     /// Whether the client may skip the server's certificate for `session`.
-    /// Addresses and other rules sit in `parameters`, where only a verification
-    /// can see them. So the certificate that the session stands for has to pass
-    /// what a new one would have to pass now.
+    /// The addresses and names in `parameters` can only be seen by a
+    /// verification, so the chain that the session stands for goes through one
+    /// that judges nothing else. As with libssl, trust is not judged again:
+    /// BoGo's CertificateVerificationDoesNotFailOnResume tests ask for that.
     fn mayOffer(ssl: *Ssl, session: *const zig_tls.Session) bool {
         // The test harness judges certificates itself.
         if (ssl.verify_mode & c.SSL_VERIFY_PEER == 0 or ssl.ctx.overrides.custom_verify != null) return true;
-        if (!session.peer_verified or session.peer_chain.len == 0) return false;
+        return session.peer_verified and ssl.namesFit(session.peer_chain);
+    }
+
+    fn namesFit(ssl: *Ssl, chain: []const []const u8) bool {
+        if (chain.len == 0) return false;
         const before = ssl.verify_result;
         ssl.busy = true;
         defer {
@@ -258,12 +263,9 @@ pub const Ssl = struct {
             ssl.verify_result = before;
             c.ERR_clear_error();
         }
-        const stack = parseChain(session.peer_chain) catch return false;
+        const stack = parseChain(chain) catch return false;
         defer c.sk_X509_pop_free(stack, c.X509_free);
-        // An application that verifies by itself is asked once per
-        // certificate, as by libssl. It still has to be the right address.
-        if (ssl.ctx.chain_callback != null) return ssl.judgeWith(stack, null, namesOnly) catch false;
-        return (ssl.judge(stack) catch return false) and ssl.verify_result == c.X509_V_OK;
+        return ssl.judgeWith(stack, null, namesOnly) catch false;
     }
 
     fn namesOnly(ok: c_int, store_ctx: ?*c.X509_STORE_CTX) callconv(.c) c_int {
@@ -568,7 +570,8 @@ pub const Ssl = struct {
         if (info.resumed) {
             // The rules may have changed since the session was offered.
             if (role == .client and ssl.verify_mode & c.SSL_VERIFY_PEER != 0 and
-                (!ssl.connection.peer_verified or !std.mem.eql(u8, ssl.connection.verified_identity, ssl.identity())))
+                (!ssl.connection.peer_verified or !std.mem.eql(u8, ssl.connection.verified_identity, ssl.identity()) or
+                    (ssl.ctx.overrides.custom_verify == null and !ssl.namesFit(info.peer_chain))))
             {
                 errors.put(c.SSL_R_CERTIFICATE_VERIFY_FAILED);
                 return false;

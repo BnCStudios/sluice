@@ -228,6 +228,10 @@ const from_client = [_]Case{
     .{ .name = "finished in place of the hello", .from = .client, .kind = .client_hello, .edit = .{ .replace = empty_finished }, .alert = .unexpected_message },
 
     .{ .name = "second hello with another random", .setup = .{ .retry = true }, .from = .client, .kind = .client_hello, .skip = 1, .edit = .{ .flip = random_offset }, .alert = .illegal_parameter },
+    .{ .name = "second hello with another name", .setup = .{ .retry = true }, .from = .client, .kind = .client_hello, .skip = 1, .edit = set(.server_name, "\x00\x04\x00\x00\x01x"), .alert = .illegal_parameter },
+    .{ .name = "second hello without the name", .setup = .{ .retry = true }, .from = .client, .kind = .client_hello, .skip = 1, .edit = remove(.server_name), .alert = .illegal_parameter },
+    .{ .name = "second hello with a new extension", .setup = .{ .retry = true }, .from = .client, .kind = .client_hello, .skip = 1, .edit = set(@fromBackingInt(0x1234), ""), .alert = .illegal_parameter },
+    .{ .name = "second hello without its last extension", .setup = .{ .retry = true }, .from = .client, .kind = .client_hello, .skip = 1, .edit = remove(.psk_key_exchange_modes), .alert = .illegal_parameter },
     .{ .name = "second hello with the old share", .setup = .{ .retry = true }, .from = .client, .kind = .client_hello, .skip = 1, .edit = set(.key_share, "\x00\x05\x00\x17\x00\x01\x04"), .alert = .illegal_parameter },
 
     .{ .name = "missing client certificate", .setup = .{ .mutual = true }, .from = .client, .kind = .certificate, .edit = .drop, .alert = .unexpected_message },
@@ -534,7 +538,7 @@ test "a key may leave the second hello only when it no longer fits" {
     }
 }
 
-test "extensions settled by the first hello may change after a retry" {
+test "an Encrypted ClientHello that the server ignores may change after a retry" {
     const id = try Identity.create(.ed25519, "server");
     defer id.destroy();
     for ([_]types.ExtensionType{ .encrypted_client_hello, @fromBackingInt(0xfe0e) }) |kind| {
@@ -548,8 +552,9 @@ test "extensions settled by the first hello may change after a retry" {
         try p.start();
         p.client.tamper = &tamper;
         const out = p.run();
-        try expectEqual(@as(?Error, null), out.server);
-        try expect(p.server.info().handshake_complete);
+        const may_change = kind == .encrypted_client_hello;
+        try expectEqual(if (may_change) null else @as(?Error, error.IllegalParameter), out.server);
+        try expectEqual(may_change, p.server.info().handshake_complete);
         try expect(p.server.info().used_hello_retry_request);
     }
 }
@@ -579,6 +584,44 @@ test "a session whose suite is no longer offered is not resumed" {
         _ = try p.server.handshake();
         try expectEqual(offered, p.server.hs.?.resumed);
     };
+}
+
+test "a second hello may not swap one extension for another" {
+    const id = try Identity.create(.ed25519, "server");
+    defer id.destroy();
+    const p = try Pair.create(id);
+    defer p.destroy();
+    p.client_config.groups = &.{ .secp256r1, .x25519 };
+    // Same place among the fixed ones and same body, but another name.
+    var gone: Script = .{ .kind = .client_hello, .skip = 1, .edit = remove(.psk_key_exchange_modes) };
+    var added: Script = .{ .kind = .client_hello, .skip = 1, .edit = set(@fromBackingInt(0x1234), "\x01\x01") };
+    var chain: Chain = .{ .first = gone.tamper(false), .second = added.tamper(false) };
+    const tamper = chain.tamper();
+    try p.start();
+    p.client.tamper = &tamper;
+    try expectEqual(@as(?Error, error.IllegalParameter), p.run().server);
+}
+
+test "a second hello may move its extensions and drop status_request_v2" {
+    const id = try Identity.create(.ed25519, "server");
+    defer id.destroy();
+    for ([_]bool{ false, true }) |kept| {
+        const p = try Pair.create(id);
+        defer p.destroy();
+        p.client_config.groups = &.{ .secp256r1, .x25519 };
+        var before: Script = .{ .kind = .client_hello, .edit = set(.status_request_v2, if (kept) "a" else "") };
+        var gone: Script = .{ .kind = .client_hello, .skip = 1, .edit = remove(.psk_key_exchange_modes) };
+        var moved: Script = .{ .kind = .client_hello, .skip = 1, .edit = set(.psk_key_exchange_modes, "\x01\x01") };
+        var other: Script = .{ .kind = .client_hello, .skip = 1, .edit = set(.status_request_v2, "b") };
+        var last: Chain = .{ .first = moved.tamper(false), .second = other.tamper(false) };
+        var rest: Chain = .{ .first = gone.tamper(false), .second = if (kept) last.tamper() else moved.tamper(false) };
+        var chain: Chain = .{ .first = before.tamper(false), .second = rest.tamper() };
+        const tamper = chain.tamper();
+        try p.start();
+        p.client.tamper = &tamper;
+        try expectEqual(if (kept) @as(?Error, error.IllegalParameter) else null, p.run().server);
+        try expectEqual(!kept, p.server.info().handshake_complete);
+    }
 }
 
 test "a TLS 1.2 client honours the certificate types it is asked for" {
@@ -1154,25 +1197,36 @@ test "a client that only wants keys without a key exchange gets a full handshake
     try expectEqual(before, p.client_side.sessions.items.len);
 }
 
-test "the first hello decides, whatever extensions the second one has" {
+test "a second hello may change nothing that the first one settled" {
     const id = try Identity.create(.ed25519, "server");
     defer id.destroy();
-    const p = try Pair.create(id);
-    defer p.destroy();
-    p.client_config.groups = &.{ .secp256r1, .x25519 };
-    p.client_config.alpn = "\x02h2";
-    p.server_side.alpn = "h2";
-    var gone: Script = .{ .kind = .client_hello, .skip = 1, .edit = remove(.application_layer_protocol_negotiation) };
-    var added: Script = .{ .kind = .client_hello, .skip = 1, .edit = set(.server_name, "\x00\x04\x00\x00\x01x") };
-    var chain: Chain = .{ .first = gone.tamper(false), .second = added.tamper(false) };
-    const tamper = chain.tamper();
-    try p.start();
-    p.client.tamper = &tamper;
-    const out = p.run();
-    try expectEqual(@as(?Error, null), out.server);
-    try expectEqual(@as(?Error, null), out.client);
-    try std.testing.expectEqualStrings("example.com", p.server.info().server_name.?);
-    try std.testing.expectEqualStrings("h2", p.client.info().alpn.?);
+    const Change = struct { kind: types.ExtensionType, body: []const u8 };
+    for ([_]Change{
+        .{ .kind = .server_name, .body = "\x00\x04\x00\x00\x01x" },
+        .{ .kind = .application_layer_protocol_negotiation, .body = "\x00\x03\x02h3" },
+        .{ .kind = .signature_algorithms, .body = "\x00\x02\x08\x04" },
+        .{ .kind = .supported_groups, .body = "\x00\x02\x00\x1d" },
+        .{ .kind = .psk_key_exchange_modes, .body = "\x01\x00" },
+        .{ .kind = .supported_versions, .body = "\x04\x03\x04\x03\x03" },
+        .{ .kind = .quic_transport_parameters, .body = "x" },
+    }) |change| for ([_]bool{ false, true }) |removed| {
+        errdefer std.debug.print("{t} {}\n", .{ change.kind, removed });
+        if (removed and change.kind == .quic_transport_parameters) continue;
+        const p = try Pair.create(id);
+        defer p.destroy();
+        p.client_config.groups = &.{ .secp256r1, .x25519 };
+        p.client_config.alpn = "\x02h2";
+        p.server_side.alpn = "h2";
+        var script: Script = .{ .kind = .client_hello, .skip = 1, .edit = if (removed) remove(change.kind) else set(change.kind, change.body) };
+        const tamper = script.tamper(false);
+        try p.start();
+        p.client.tamper = &tamper;
+        const out = p.run();
+        try expect(out.server != null and out.client != null);
+        try expectEqual(@as(usize, 2), script.hits);
+        try expect(!p.server.info().handshake_complete and p.server.info().peer_chain.len == 0);
+        try std.testing.expectEqualStrings("example.com", p.server.info().server_name.?);
+    };
 }
 
 test "known schemes count wherever they stand in the peer's list" {

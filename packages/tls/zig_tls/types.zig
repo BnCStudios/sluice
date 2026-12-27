@@ -63,6 +63,7 @@ pub const ExtensionType = enum(u16) {
     signature_algorithms_cert = 50,
     key_share = 51,
     quic_transport_parameters = 57,
+    status_request_v2 = 17,
     encrypted_client_hello = 0xfe0d,
     renegotiation_info = 0xff01,
     _,

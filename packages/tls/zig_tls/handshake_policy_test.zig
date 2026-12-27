@@ -545,3 +545,69 @@ test "a TLS 1.2 session without a ticket goes by the server's session ID" {
         try expectEqual(@as(usize, 0), if (hello.session_ticket) |t| t.len else 0);
     }
 }
+
+test "a session ID is offered under the rules for tickets" {
+    const id = try Identity.create(.ed25519, "server");
+    defer id.destroy();
+    const Case = struct {
+        change: enum { none, identity, unverified, old, clock_back, no_ems, too_long, empty, wrong_version },
+        offered: bool = false,
+    };
+    for ([_]Case{
+        .{ .change = .none, .offered = true }, .{ .change = .identity },   .{ .change = .unverified },
+        .{ .change = .old },                   .{ .change = .clock_back }, .{ .change = .no_ems },
+        .{ .change = .too_long },              .{ .change = .empty },      .{ .change = .wrong_version },
+    }) |case| {
+        errdefer std.debug.print("{t}\n", .{case.change});
+        const p = try Pair.create(id);
+        defer p.destroy();
+        p.setVersion(if (case.change == .wrong_version) .tls1_3 else .tls1_2);
+        var session = (try p.obtainSession()).*;
+        const long: [33]u8 = @splat('i');
+        session.by_id = true;
+        session.ticket = long[0..10];
+        switch (case.change) {
+            .none, .wrong_version => {},
+            .identity => session.verified_identity = "other.example",
+            .unverified => session.peer_verified = false,
+            .old => session.issued_ms -= @as(i64, session.lifetime_seconds) * 1000,
+            .clock_back => session.issued_ms += 60_000,
+            .no_ems => session.extended_master_secret = false,
+            .too_long => session.ticket = &long,
+            .empty => session.ticket = "",
+        }
+        p.client_config.session = &session;
+        try p.start();
+        _ = try p.client.handshake();
+        const hs = p.client.hs.?;
+        try expectEqual(case.offered, std.mem.eql(u8, hs.sessionId(), long[0..10]));
+        try expectEqual(case.offered, hs.offer != null);
+        try expectEqual(@as(usize, 0), hs.ticket12.len);
+    }
+}
+
+test "only an echo of the offered session ID resumes" {
+    const id = try Identity.create(.ed25519, "server");
+    defer id.destroy();
+    for ([_]bool{ false, true }) |echoed| {
+        const p = try Pair.create(id);
+        defer p.destroy();
+        p.setVersion(.tls1_2);
+        var session = try (try p.obtainSession()).clone(gpa);
+        defer session.free(gpa);
+        gpa.free(session.ticket);
+        session.ticket = try gpa.dupe(u8, "the session");
+        session.by_id = true;
+        p.client_config.session = &session;
+        const namer: SessionNamer = .{ .id = if (echoed) "the session" else "the sessioN" };
+        const naming = namer.tamper();
+        const checks = p.client_side.chain_calls;
+        try p.start();
+        p.server.tamper = &naming;
+        const out = p.run();
+        // This server never resumes, so an echo is a lie: a certificate follows.
+        try expectEqual(if (echoed) @as(?Error, error.UnexpectedMessage) else null, out.client);
+        try expectEqual(!echoed, p.client.info().handshake_complete);
+        try expectEqual(checks + @intFromBool(!echoed), p.client_side.chain_calls);
+    }
+}

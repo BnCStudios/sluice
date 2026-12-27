@@ -693,6 +693,9 @@ fn finish12(c: *Connection, hs: *Handshake, m: Message) Error!void {
     if (hs.resumed) try handshake.sendChangeCipherSpecAndFinished12(c, hs);
     // Reported even without the extended master secret, which the session
     // remembers; `usableSession` then never offers it.
+    // A server that keeps sessions itself names them in its hello. BoGo's
+    // OmitExtensions-ServerHello-TLS12 and EmptyExtensions-ServerHello-TLS12
+    // expect such a session to be reported.
     const by_id = hs.ticket.len == 0;
     const ticket = if (by_id) hs.server_session_id[0..hs.server_session_id_length] else hs.ticket;
     if (ticket.len != 0) if (c.config.hooks.onNewSessionFn) |store| {

@@ -238,9 +238,61 @@ fn ticketLifetime(c: *Connection) u32 {
 
 // TLS 1.3.
 
-/// Everything but the key share and the PSK was settled by the first
-/// ClientHello and is taken from there, so like libssl this lets the client
-/// change what no longer matters.
+/// RFC 8446 section 4.1.2: only these extensions may differ after a retry.
+/// A client encrypts its Encrypted ClientHello again for the second hello, also
+/// when the server knows nothing of it (RFC 9849 section 6.1.5).
+fn mayChange(kind: types.ExtensionType) bool {
+    return switch (kind) {
+        .key_share, .early_data, .cookie, .pre_shared_key, .padding, .encrypted_client_hello => true,
+        else => false,
+    };
+}
+
+fn nextFixed(it: *messages.Extensions.Iterator) ?messages.Extensions.Entry {
+    while (it.next()) |entry| {
+        if (!mayChange(entry.kind)) return entry;
+    }
+    return null;
+}
+
+/// Searches for extensions that moved are bounded, since a hello holds
+/// thousands of them.
+const moved_extensions_max = 100;
+
+/// All other extensions must be the same in both. libssl does not compare
+/// them. Two differences without meaning are let through, because BoGo's
+/// Server-JDK11-NoWorkaround-9 has them: another order, and a second hello
+/// without status_request_v2, which nothing here reads.
+fn sameExtensions(first: messages.Extensions, second: messages.Extensions) bool {
+    var a = first.iterator();
+    var b = second.iterator();
+    var ahead = nextFixed(&b);
+    var matched: usize = 0;
+    var searches: usize = 0;
+    while (nextFixed(&a)) |entry| {
+        const other = if (ahead != null and ahead.?.kind == entry.kind) in_place: {
+            defer ahead = nextFixed(&b);
+            break :in_place ahead.?.body;
+        } else moved: {
+            searches += 1;
+            if (searches > moved_extensions_max) return false;
+            break :moved second.find(entry.kind) orelse {
+                if (entry.kind == .status_request_v2) continue;
+                return false;
+            };
+        };
+        if (!std.mem.eql(u8, entry.body, other)) return false;
+        matched += 1;
+    }
+    // No kind comes twice, so an equal number leaves nothing new.
+    var it = second.iterator();
+    while (nextFixed(&it)) |_| {
+        if (matched == 0) return false;
+        matched -= 1;
+    }
+    return true;
+}
+
 fn checkSecondHello(hs: *const Handshake, second: *const ClientHello) Error!void {
     const first = try ClientHello.parse(hs.first_hello);
     if (first.legacy_version != second.legacy_version or
@@ -248,6 +300,9 @@ fn checkSecondHello(hs: *const Handshake, second: *const ClientHello) Error!void
         !std.mem.eql(u8, first.session_id, second.session_id) or
         !std.mem.eql(u8, first.cipher_suites.bytes, second.cipher_suites.bytes) or
         !std.mem.eql(u8, first.compression_methods, second.compression_methods)) return error.IllegalParameter;
+    if (!sameExtensions(first.extensions, second.extensions)) return error.IllegalParameter;
+    // BoGo's SkipEarlyData-SecondClientHelloEarlyData sends early_data again,
+    // which like libssl we ignore: no early data is accepted.
     if (second.psk != null and first.psk == null) return error.IllegalParameter;
     // Only keys that do not fit the chosen suite may be dropped.
     if (second.psk == null and hs.first_hello_resumed) return error.IllegalParameter;
