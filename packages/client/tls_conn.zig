@@ -633,7 +633,7 @@ pub const TlsClientConnection = if (build_options.enable_tls) struct {
                         budget.noteProgress();
                     },
                     .would_block => {
-                        self.stream.waitReady(self.io, probe != null, true, step_dl, budget.cancel) catch |err| switch (err) {
+                        self.stream.waitReady(self.io, if (probe) |p| p.wantsInput() else false, true, step_dl, budget.cancel) catch |err| switch (err) {
                             error.ReadTimeout => return budget.classifyTimeoutError(is_write_op, error.ReadTimeout),
                             error.Canceled => return err,
                             error.SocketPollFailed => return error.TlsIoFailed,

@@ -566,12 +566,19 @@ const UploadResponse = struct {
     transport: Transport,
     opts: *const RequestOptions,
     early: ?ResponseHead = null,
+    /// A success that came before the end of the upload, which goes on. Some
+    /// servers answer without looking at the body, others while they read it.
+    accepted: ?ResponseHead = null,
+    satisfied: bool = false,
 
     fn readAvailable(self: *UploadResponse) !?ResponseHead {
-        if (self.transport.readAvailableFn == null) return null;
+        if (self.transport.readAvailableFn == null or self.accepted != null) return null;
         const head = (try self.receiver.readHead(self.transport, self.opts.*, true)) orelse return null;
-        if (head.status < 300) return error.IncompleteUpload;
-        return head;
+        if (head.status >= 300) return head;
+        if (self.opts.framing == .strict) return error.IncompleteUpload;
+        self.accepted = head;
+        self.satisfied = true;
+        return null;
     }
 
     fn check(ctx: *anyopaque) anyerror!void {
@@ -601,7 +608,7 @@ fn sendRequest(transport: Transport, opts: RequestOptions, wire_scratch: []u8, r
         try transport.writeAllFn(transport.ctx, head);
         std.crypto.secureZero(u8, wire_scratch[0..head.len]);
         var response: UploadResponse = .{ .receiver = receiver, .transport = transport, .opts = &opts };
-        const probe: ResponseProbe = .{ .ctx = &response, .checkFn = UploadResponse.check };
+        const probe: ResponseProbe = .{ .ctx = &response, .checkFn = UploadResponse.check, .satisfied = &response.satisfied };
         const upload_writer = if (transport.readAvailableFn != null) transport.writeUploadFn else null;
         var remaining = upload.length;
         while (remaining != 0) {
@@ -619,12 +626,13 @@ fn sendRequest(transport: Transport, opts: RequestOptions, wire_scratch: []u8, r
             else
                 transport.writeAllFn(transport.ctx, block);
             sent catch |write_err| {
-                if (response.early) |early| {
+                if (write_err == error.Canceled and response.early == null) return write_err;
+                if (response.early orelse response.accepted) |early| {
                     var early_resp = early;
                     early_resp.early_upload_response = true;
                     return early_resp;
                 }
-                if (write_err == error.Canceled or write_err == error.IncompleteUpload) return write_err;
+                if (write_err == error.IncompleteUpload) return write_err;
                 if (response.readAvailable() catch |read_err| {
                     if (read_err == error.Canceled) return read_err;
                     return write_err;
@@ -637,6 +645,7 @@ fn sendRequest(transport: Transport, opts: RequestOptions, wire_scratch: []u8, r
             };
             remaining -= n;
         }
+        return response.accepted;
     } else {
         const wire = try encodeHttp1Request(req, wire_scratch);
         try transport.checkActive();
@@ -881,7 +890,7 @@ const TcpTransportCtx = struct {
                     switch (self.stream.sendNonBlocking(remaining)) {
                         .bytes => |n| break :blk n,
                         .would_block => {
-                            self.stream.waitReady(self.io, probe != null, true, step, self.cancel) catch |err| return cur_b.classifyTimeoutError(true, err);
+                            self.stream.waitReady(self.io, if (probe) |p| p.wantsInput() else false, true, step, self.cancel) catch |err| return cur_b.classifyTimeoutError(true, err);
                             if (probe) |p| try p.check();
                         },
                         .err => return error.WriteFailed,

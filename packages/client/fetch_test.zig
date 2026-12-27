@@ -1,6 +1,7 @@
 //! URL, loopback HTTP, timeout and trust tests for the one-call client.
 
 const std = @import("std");
+const core_io = @import("core_io");
 const builtin = @import("builtin");
 const build_options = @import("build_options");
 const http_wire = @import("http_wire");
@@ -256,6 +257,77 @@ test "fetch sends a body larger than its buffers and bounds the response" {
 
 /// More than the socket buffers of both ends hold, so an unread upload stalls.
 const unread_body_bytes = 32 * 1024 * 1024;
+
+test "a browser's upload goes on after an early success" {
+    const serve = struct {
+        fn serve(io: Io, stream: net.Stream) anyerror!void {
+            var in: [2048]u8 = undefined;
+            var reader = stream.reader(io, &in);
+            var writer = stream.writer(io, &.{});
+            _ = try readHead(&reader.interface);
+            try writer.interface.writeAll("HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nda");
+            // By now the upload waits for room in the socket buffers.
+            try io.sleep(.fromMilliseconds(100), .awake);
+            try reader.interface.discardAll(unread_body_bytes);
+            try writer.interface.writeAll("ta");
+        }
+    }.serve;
+    const body = try testing.allocator.alloc(u8, unread_body_bytes);
+    defer testing.allocator.free(body);
+    @memset(body, 'u');
+    var url_buf: [96]u8 = undefined;
+    var response: [1024]u8 = undefined;
+    var options = local;
+    options.method = .POST;
+    options.body = body;
+    var peer: Peer = undefined;
+    try peer.start(serve);
+    {
+        defer peer.stop();
+        try testing.expectError(error.IncompleteUpload, root.fetch(testing.io, testing.allocator, peer.url(&url_buf, "http", "/"), options, &response));
+    }
+    options.framing = .browser;
+    try peer.start(serve);
+    const reply = try root.fetch(testing.io, testing.allocator, peer.url(&url_buf, "http", "/"), options, &response);
+    try testing.expectEqualStrings("data", reply.body);
+    try testing.expect(!reply.early_upload_response);
+    try peer.finish();
+}
+
+test "an upload does not wake up for input that its probe leaves unread" {
+    var peer: Peer = undefined;
+    try peer.start(struct {
+        fn serve(io: Io, stream: net.Stream) anyerror!void {
+            var in: [2048]u8 = undefined;
+            var reader = stream.reader(io, &in);
+            var writer = stream.writer(io, &.{});
+            try writer.interface.writeAll("unread");
+            try io.sleep(.fromMilliseconds(100), .awake);
+            try reader.interface.discardAll(unread_body_bytes);
+        }
+    }.serve);
+    const Probe = struct {
+        checks: usize = 0,
+
+        fn check(ctx: *anyopaque) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.checks += 1;
+        }
+    };
+    const body = try testing.allocator.alloc(u8, unread_body_bytes);
+    defer testing.allocator.free(body);
+    @memset(body, 'u');
+    const stream = try peer.server.socket.address.connect(testing.io, .{ .mode = .stream });
+    defer stream.close(testing.io);
+    var tcp_stream: core_io.os_driver.TcpStream = .{ .stream = stream, .peer_addr = .fromPeer(peer.server.socket.address) };
+    var tcp: root.TcpTransport = .{ .io = testing.io, .stream = &tcp_stream };
+    var probe: Probe = .{};
+    const satisfied = true;
+    try tcp.transport().writeUploadFn.?(&tcp, body, .{ .ctx = &probe, .checkFn = Probe.check, .satisfied = &satisfied });
+    try peer.finish();
+    // One for each partial write at most. Spinning for 100 ms makes far more.
+    try testing.expect(probe.checks < 5_000);
+}
 
 test "fetch returns an early rejection while the server leaves the upload unread" {
     var peer: Peer = undefined;

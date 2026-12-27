@@ -138,7 +138,7 @@ const reply = try sluice.fetch(io, gpa, "https://example.com/items?limit=2", .{
 - A server can refuse an upload early, for example with `413`. The call then
   returns that response with `early_upload_response` set and leaves the rest of
   the body unsent. A success before the whole body was sent fails with
-  `IncompleteUpload`.
+  `IncompleteUpload`; with `.framing = .browser` the upload goes on instead.
 - `.content_decoding = .{}` decodes compressed responses; see
   [Compressed responses](#compressed-responses). Without it a body arrives as
   sent.

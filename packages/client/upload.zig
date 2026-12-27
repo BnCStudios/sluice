@@ -10,6 +10,13 @@ pub const Upload = struct {
 pub const ResponseProbe = struct {
     ctx: *anyopaque,
     checkFn: *const fn (*anyopaque) anyerror!void,
+    /// True once the probe reads no more. The writer then waits for room only:
+    /// unread input would end every wait at once.
+    satisfied: ?*const bool = null,
+
+    pub fn wantsInput(self: ResponseProbe) bool {
+        return if (self.satisfied) |flag| !flag.* else true;
+    }
 
     pub fn check(self: ResponseProbe) !void {
         try self.checkFn(self.ctx);

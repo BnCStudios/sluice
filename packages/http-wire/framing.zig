@@ -680,7 +680,7 @@ pub const FramingRules = enum {
     /// lets a client recover: `Content-Length` repeated with one value,
     /// `Transfer-Encoding: chunked` with a `Content-Length`, which is then
     /// ignored, and up to `browser_response_headers_max` fields instead of
-    /// `headers_max`.
+    /// `headers_max`. An upload also goes on after an early success.
     browser,
 };
 

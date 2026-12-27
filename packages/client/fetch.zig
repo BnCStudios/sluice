@@ -249,7 +249,7 @@ pub const FetchOptions = struct {
 ///
 /// A server may answer before it has the whole request body. An early rejection
 /// is returned with `early_upload_response` set and the rest of the body unsent;
-/// an early success fails with `IncompleteUpload`.
+/// an early success fails with `IncompleteUpload`, unless `framing` is `.browser`.
 ///
 /// Fails with `InvalidUrl`, `UnsupportedScheme` or `UrlTooLong` for a refused
 /// URL, `SsrfBlocked` when no resolved address is permitted, `ConnectTimeout`,
