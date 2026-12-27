@@ -173,7 +173,7 @@ pub const Request = struct {
     read_timeout_ms: u32 = 30_000,
     /// Bounds everything from `start` on, also while nobody calls: the connection
     /// then ends the exchange by itself and releases what it held. It cannot while
-    /// it is stuck sending to a server that no longer reads.
+    /// it is stuck sending to a server that no longer reads, or has ended.
     total_timeout_ms: u32 = 60_000,
 
     pub const Body = union(enum) {
@@ -317,7 +317,10 @@ const Block = struct {
 pub const HttpConnection = struct {
     io: Io,
     gpa: Allocator,
+    /// Without `http2.settings`, which may be gone.
     options: Options,
+    /// Most unread bytes of one HTTP/1.1 response.
+    stream_window: u32,
     /// `host` is owned.
     origin: struct { scheme: fetch.Scheme, host: []const u8, port: u16 },
     protocol: Protocol,
@@ -502,7 +505,6 @@ pub const HttpConnection = struct {
         while (true) {
             const seen = self.vacancy.read();
             if (try self.tryStart(exchange, &message, &place)) break;
-            if (now(io) >= total_at) return error.TotalTimeout;
             try self.vacancy.wait(io, seen, total_at);
         }
         self.to_write.notify(io);
@@ -526,6 +528,8 @@ pub const HttpConnection = struct {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         if (!self.acceptsRequests()) return error.RequestNotProcessed;
+        // Here, because waiting for a place or for the mutex may have taken long.
+        if (now(self.io) >= exchange.total_at) return error.TotalTimeout;
         const is_next = self.queue.first == null or self.queue.first == &place.node;
         if (is_next and try self.admit(exchange, message)) {
             self.requests += 1;
@@ -891,6 +895,8 @@ pub const HttpConnection = struct {
                 self.builder.status = parsed.status;
                 for (parsed.headers[0..parsed.header_count]) |header| try self.builder.add(self.gpa, header.name, header.value);
                 exchange.receiveFields(kind);
+                // It was given up, and the connection with it.
+                if (self.current == null) return false;
             }
             if (kind == .response) break parsed;
             std.mem.copyForwards(u8, head_buffer, head_buffer[parsed.body_offset..len]);
@@ -944,7 +950,6 @@ pub const HttpConnection = struct {
 
     /// Adds to the body, as its reader makes room.
     fn deliverHttp1(self: *HttpConnection, bytes: []const u8) !bool {
-        const room = if (self.options.http2) |*http2| http2.streamWindow() else (Http2Options{}).streamWindow();
         var rest = bytes;
         while (true) {
             const seen = self.to_read.read();
@@ -952,7 +957,7 @@ pub const HttpConnection = struct {
                 self.mutex.lockUncancelable(self.io);
                 defer self.mutex.unlock(self.io);
                 const exchange = self.current orelse return false;
-                const n: usize = @intCast(@min(rest.len, room -| exchange.unread, self.buffered_max -| self.unread));
+                const n: usize = @intCast(@min(rest.len, self.stream_window -| exchange.unread, self.buffered_max -| self.unread));
                 try exchange.receiveBytes(rest[0..n]);
                 rest = rest[n..];
                 if (rest.len == 0) return true;
@@ -1002,6 +1007,7 @@ pub fn openAs(io: Io, gpa: Allocator, url_text: []const u8, options: Options, as
         .io = io,
         .gpa = gpa,
         .options = options,
+        .stream_window = (options.http2 orelse Http2Options{}).streamWindow(),
         .origin = .{ .scheme = url.scheme, .host = host, .port = url.port },
         .protocol = .http1,
         .transport = undefined,
@@ -1354,7 +1360,8 @@ pub const Exchange = struct {
     }
 
     /// The fields after the body, once the body has been read to its end. Null
-    /// when there were none, and always over HTTP/1.1.
+    /// when there were none, and always over HTTP/1.1, where the trailers of a
+    /// chunked response are dropped.
     pub fn trailers(self: *Exchange) ?*const Head {
         const owner = self.owner;
         owner.mutex.lockUncancelable(owner.io);

@@ -994,14 +994,19 @@ test "requests_max holds when the server allows more" {
     var open: [2]*Exchange = undefined;
     for (&open) |*exchange| exchange.* = try connection.start(.{ .url = peer.url("/1000000") });
     try waitFor(connection, knowsSettings);
-    try testing.expect(connection.session.?.peer.streams_max > 2);
-    try testing.expectEqual(0, connection.vacancies());
-    try testing.expectError(error.TotalTimeout, connection.start(.{ .url = peer.url("/1"), .total_timeout_ms = 50 }));
+    const allowed = connection.session.?.peer.streams_max;
+    const vacancies = connection.vacancies();
+    const third = connection.start(.{ .url = peer.url("/1"), .total_timeout_ms = 50 });
+    if (third) |exchange| exchange.deinit() else |_| {}
     open[0].deinit();
-    try getBytes(connection, peer.url("/1"), 1);
+    const next = getBytes(connection, peer.url("/1"), 1);
     open[1].deinit();
     connection.close();
     try peer.finish();
+    try testing.expect(allowed > 2);
+    try testing.expectEqual(0, vacancies);
+    try testing.expectError(error.TotalTimeout, third);
+    try next;
 }
 
 /// An `Io` in which wakeups of one word are lost, so that the writing task of a
@@ -1057,13 +1062,13 @@ test "a waiting call ends at the total limit while the writing task cannot act" 
     const connection = try http_connection.openAs(LostWakes.start(), gpa, peer.url("/"), local, .http2);
     // It sleeps without a limit and never hears of the request.
     try LostWakes.hold(connection);
-    const exchange = try connection.start(.{ .url = peer.url("/"), .read_timeout_ms = 60_000, .total_timeout_ms = 50 });
-    const result = exchange.receiveHead();
+    const exchange = try connection.start(.{ .url = peer.url("/"), .read_timeout_ms = 3_000, .total_timeout_ms = 300 });
+    const result = if (exchange.receiveHead()) |_| {} else |err| err;
     LostWakes.release(connection);
-    try testing.expectError(error.TotalTimeout, result);
     exchange.deinit();
     connection.close();
     try peer.finish();
+    try testing.expectError(error.TotalTimeout, result);
 }
 
 test "one wakeup starts all waiting requests in order, and nobody goes ahead of them" {
@@ -1811,14 +1816,16 @@ test "cancellation and the time limit interrupt decoding" {
         });
         _ = try exchange.receiveHead();
         var task = try io.concurrent(Read.run, .{ exchange, if (cancels) 60_000 else 2_000 });
-        if (cancels) {
-            try pause(50);
-            try testing.expectError(error.Canceled, task.cancel(io));
-        } else try testing.expectError(error.TotalTimeout, task.await(io));
-        try testing.expectError(error.ReadFailed, exchange.reader().discardRemaining());
+        const result = if (cancels) blk: {
+            pause(50) catch {};
+            break :blk task.cancel(io);
+        } else task.await(io);
+        const rest = exchange.reader().discardRemaining();
         exchange.deinit();
         connection.close();
         try peer.finish();
+        try testing.expectError(if (cancels) error.Canceled else error.TotalTimeout, result);
+        try testing.expectError(error.ReadFailed, rest);
     }
 }
 
@@ -1880,46 +1887,52 @@ test "time limits, cancellation and abort end one request at any stage" {
     };
     const End = enum { read_limit, total_limit, cancel, abort, abort_request };
     var count: u32 = 0;
-    for (std.enums.values(Stage)) |stage| for (std.enums.values(End)) |end| {
-        const exchange = try connection.start(.{
-            .method = "POST",
-            .url = peer.url("/"),
-            .body = .{ .stream = null },
-            .read_timeout_ms = if (end == .read_limit) 30 else 0,
-            .total_timeout_ms = if (end == .total_limit) 30 else 0,
-        });
-        defer exchange.deinit();
-        var task = try io.concurrent(Call.run, .{ exchange, stage });
-        const expected = switch (end) {
-            .read_limit => if (stage == .write) error.WriteTimeout else error.ReadTimeout,
-            .total_limit => error.TotalTimeout,
-            .cancel => error.Canceled,
-            .abort, .abort_request => error.RequestAborted,
+    {
+        errdefer {
+            connection.close();
+            peer.stop();
+        }
+        for (std.enums.values(Stage)) |stage| for (std.enums.values(End)) |end| {
+            const exchange = try connection.start(.{
+                .method = "POST",
+                .url = peer.url("/"),
+                .body = .{ .stream = null },
+                .read_timeout_ms = if (end == .read_limit) 30 else 0,
+                .total_timeout_ms = if (end == .total_limit) 100 else 0,
+            });
+            defer exchange.deinit();
+            var task = try io.concurrent(Call.run, .{ exchange, stage });
+            const expected = switch (end) {
+                .read_limit => if (stage == .write) error.WriteTimeout else error.ReadTimeout,
+                .total_limit => error.TotalTimeout,
+                .cancel => error.Canceled,
+                .abort, .abort_request => error.RequestAborted,
+            };
+            const got = switch (end) {
+                .read_limit, .total_limit => task.await(io),
+                else => blk: {
+                    try pause(10);
+                    switch (end) {
+                        .cancel => break :blk task.cancel(io),
+                        .abort => exchange.abort(),
+                        else => connection.abortRequest(exchange.ticket),
+                    }
+                    break :blk task.await(io);
+                },
+            };
+            try testing.expectError(expected, got);
+            // It stays that way, for every call.
+            for (std.enums.values(Stage)) |later| if (later != .body) try testing.expectError(expected, Call.run(exchange, later));
+            try testing.expectEqual(.cancel, exchange.resetCode().?);
+            count += 1;
         };
-        const got = switch (end) {
-            .read_limit, .total_limit => task.await(io),
-            else => blk: {
-                try pause(10);
-                switch (end) {
-                    .cancel => break :blk task.cancel(io),
-                    .abort => exchange.abort(),
-                    else => connection.abortRequest(exchange.ticket),
-                }
-                break :blk task.await(io);
-            },
-        };
-        try testing.expectError(expected, got);
-        // It stays that way, for every call.
-        for (std.enums.values(Stage)) |later| if (later != .body) try testing.expectError(expected, Call.run(exchange, later));
-        try testing.expectEqual(.cancel, exchange.resetCode().?);
-        count += 1;
-    };
-    try testing.expect(connection.canServe(peer.url("/"), local));
-    for (0..200) |_| {
-        if (resets.load(.monotonic) == count) break;
-        try pause(10);
+        try testing.expect(connection.canServe(peer.url("/"), local));
+        for (0..200) |_| {
+            if (resets.load(.monotonic) == count) break;
+            try pause(10);
+        }
+        try testing.expectEqual(count, resets.load(.monotonic));
     }
-    try testing.expectEqual(count, resets.load(.monotonic));
     connection.close();
     try peer.finish();
 }
@@ -2096,6 +2109,79 @@ test "a connection can close and go while a request waits to start" {
     LateWaiter.gone.store(true, .release);
     try testing.expectError(error.RequestNotProcessed, task.await(io));
     try peer.finish();
+}
+
+test "a request whose total limit has passed is not sent when a place opens" {
+    const Script = struct {
+        fn run(_: *@This(), wire: *Wire) !void {
+            try wire.open(&.{.{ .id = .max_concurrent_streams, .value = 1 }});
+            _ = try wire.request();
+            while (true) {
+                const got = wire.next() catch return;
+                try testing.expect(got.header.type != .headers);
+            }
+        }
+    };
+    const peer = try Peer(Script).start(.{});
+    const connection = try http_connection.openAs(LateWaiter.start(), gpa, peer.url("/"), local, .http2);
+    const first = try connection.start(.{ .url = peer.url("/") });
+    try waitFor(connection, knowsSettings);
+    // The waiting task is held until its limit has passed and a place is free.
+    @atomicStore(?*const u32, &LateWaiter.word, &connection.vacancy.word.raw, .release);
+    var task = try io.concurrent(HttpConnection.start, .{ connection, http_connection.Request{ .url = peer.url("/"), .total_timeout_ms = 500 } });
+    const queued = waitFor(connection, struct {
+        fn hold(conn: *HttpConnection) bool {
+            return conn.queue.first != null;
+        }
+    }.hold);
+    const slept = pause(600);
+    first.deinit();
+    const vacant = waitFor(connection, struct {
+        fn hold(conn: *HttpConnection) bool {
+            return conn.session.?.streams_open == 0;
+        }
+    }.hold);
+    LateWaiter.gone.store(true, .release);
+    const result = task.await(io);
+    if (result) |exchange| exchange.deinit() else |_| {}
+    // What went out until now comes before the end of the connection.
+    try pause(20);
+    connection.close();
+    try peer.finish();
+    try queued;
+    try slept;
+    try vacant;
+    try testing.expectError(error.TotalTimeout, result);
+}
+
+test "a request whose total limit passes before the first try is not sent" {
+    for ([_]Protocol{ .http2, .http1 }) |protocol| {
+        const Script = struct {
+            protocol: Protocol,
+
+            fn run(self: *@This(), wire: *Wire) !void {
+                if (self.protocol == .http1) return testing.expectError(error.EndOfStream, readHttp1Head(wire));
+                try wire.open(&.{});
+                while (true) {
+                    const got = wire.next() catch return;
+                    try testing.expect(got.header.type != .headers);
+                }
+            }
+        };
+        const peer = try Peer(Script).start(.{ .protocol = protocol });
+        const connection = try peer.connect(local, protocol);
+        connection.mutex.lockUncancelable(io);
+        var task = try io.concurrent(HttpConnection.start, .{ connection, http_connection.Request{ .url = peer.url("/"), .total_timeout_ms = 300 } });
+        const slept = pause(400);
+        connection.mutex.unlock(io);
+        const result = task.await(io);
+        if (result) |exchange| exchange.deinit() else |_| {}
+        try pause(20);
+        connection.close();
+        try peer.finish();
+        try slept;
+        try testing.expectError(error.TotalTimeout, result);
+    }
 }
 
 test "a connection can close before its exchanges" {
@@ -2355,6 +2441,8 @@ test "running out of memory fails the call or the request, and leaks nothing" {
     const Http1 = struct {
         fn run(_: *@This(), wire: *Wire) !void {
             _ = readHttp1Head(wire) catch return;
+            // An answer before the end of the upload would stop it.
+            _ = wire.reader.interface.take(3) catch return;
             wire.writer.interface.writeAll("HTTP/1.1 200 OK\r\nContent-Length: 70000\r\n\r\n" ++ @as([70_000]u8, @splat('b'))) catch return;
             wire.flush() catch return;
             try wire.drain();
@@ -2728,6 +2816,83 @@ test "a slow HTTP/1.1 reader holds one stream window, and giving up ends the con
         connection.close();
         try peer.finish();
     }
+}
+
+test "HTTP/1.1 holds as much of a response as the configured window" {
+    const Script = struct {
+        fn run(_: *@This(), wire: *Wire) !void {
+            _ = try readHttp1Head(wire);
+            const out = &wire.writer.interface;
+            try out.writeAll("HTTP/1.1 200 OK\r\nContent-Length: 200000\r\n\r\n");
+            for (0..2) |_| try out.writeAll(&@as([100_000]u8, @splat('b')));
+            try wire.flush();
+            try wire.drain();
+        }
+    };
+    // The caller's settings may go once the connection is open.
+    var settings = [_]http_connection.Http2Options.Setting{ .{ .id = .enable_push, .value = 0 }, .{ .id = .initial_window_size, .value = 30_000 } };
+    var configured = local;
+    configured.http2 = .{ .settings = &settings };
+    var plain = local;
+    plain.http2 = null;
+    for ([_]Options{ local, plain, configured }, [_]usize{ 200_000, 200_000, 30_000 }) |options, held| {
+        const peer = try Peer(Script).start(.{});
+        const connection = try peer.connect(options, .http1);
+        if (held == 30_000) @memset(&settings, .{ .id = .enable_push, .value = 0 });
+        const exchange = try connection.start(.{ .url = peer.url("/") });
+        try expectUnread(connection, held - 1, held);
+        try testing.expectEqual(200_000, try bodyLen(exchange));
+        exchange.deinit();
+        connection.close();
+        try peer.finish();
+    }
+}
+
+/// Notices when the task that reads HTTP/1.1 frees its buffer for heads, which
+/// it does at its end.
+const HeadBuffer = struct {
+    var freed: std.atomic.Value(bool) = .init(false);
+    const vtable: std.mem.Allocator.VTable = .{ .alloc = alloc, .resize = resize, .remap = remap, .free = free };
+
+    fn alloc(_: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
+        return gpa.rawAlloc(len, alignment, ra);
+    }
+    fn resize(_: *anyopaque, memory: []u8, alignment: std.mem.Alignment, len: usize, ra: usize) bool {
+        return gpa.rawResize(memory, alignment, len, ra);
+    }
+    fn remap(_: *anyopaque, memory: []u8, alignment: std.mem.Alignment, len: usize, ra: usize) ?[*]u8 {
+        return gpa.rawRemap(memory, alignment, len, ra);
+    }
+    fn free(_: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ra: usize) void {
+        if (memory.len == http_wire.header_bytes_max) freed.store(true, .release);
+        gpa.rawFree(memory, alignment, ra);
+    }
+};
+
+test "HTTP/1.1 reads no more after too many interim responses" {
+    const Script = struct {
+        fn run(_: *@This(), wire: *Wire) !void {
+            _ = try readHttp1Head(wire);
+            for (0..http_connection.interim_max + 1) |_| try wire.writer.interface.writeAll("HTTP/1.1 100 Continue\r\n\r\n");
+            try wire.flush();
+            try wire.drain();
+        }
+    };
+    HeadBuffer.freed.store(false, .release);
+    const allocator: std.mem.Allocator = .{ .ptr = undefined, .vtable = &HeadBuffer.vtable };
+    const peer = try Peer(Script).start(.{});
+    const connection = try http_connection.openAs(io, allocator, peer.url("/"), local, .http1);
+    const exchange = try connection.start(.{ .url = peer.url("/") });
+    try testing.expectError(error.TooManyInterimResponses, readAll(exchange));
+    const ended = waitFor(connection, struct {
+        fn hold(_: *HttpConnection) bool {
+            return HeadBuffer.freed.load(.acquire);
+        }
+    }.hold);
+    exchange.deinit();
+    connection.close();
+    try peer.finish();
+    try ended;
 }
 
 test "unread HTTP/1.1 responses stay within the memory limit together" {

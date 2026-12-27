@@ -105,7 +105,11 @@ fn run(init: std.process.Init, args: []const [:0]const u8, out: *std.Io.Writer) 
         const job: Job = .{ .io = io, .gpa = gpa, .connection = connection, .url = url, .upload_len = upload_len, .timeout_ms = timeout_ms };
         const tasks = try gpa.alloc(std.Io.Future(Job.Result), count);
         defer gpa.free(tasks);
-        for (tasks) |*task| task.* = try io.concurrent(Job.run, .{&job});
+        var started: usize = 0;
+        defer for (tasks[0..started]) |*task| {
+            _ = task.cancel(io);
+        };
+        while (started < count) : (started += 1) tasks[started] = try io.concurrent(Job.run, .{&job});
         for (tasks) |*task| {
             const result = task.await(io);
             if (result.err) |err| {

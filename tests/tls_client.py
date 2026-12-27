@@ -243,12 +243,18 @@ class Http2Server:
 
     def __enter__(self):
         self.listener = socket.create_server(("127.0.0.1", 0))
+        self.listener.settimeout(WALL_SECONDS)
         self.port = self.listener.getsockname()[1]
         self.thread = Thread(target=self._run)
         self.thread.start()
         return self
 
     def __exit__(self, *_):
+        try:
+            # Closing alone does not end an `accept` that no client reached.
+            self.listener.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
         self.listener.close()
         self.thread.join(timeout=WALL_SECONDS)
 

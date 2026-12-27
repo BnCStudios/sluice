@@ -177,17 +177,18 @@ const body = exchange.reader().allocRemaining(gpa, .limited(1 << 20)) catch |err
   out in the order given. `.http2 = null` offers HTTP/1.1 only.
 - `Request.Body.stream` sends a body with `write` and `finish`, which can add
   trailers over HTTP/2. HTTP/1.1 needs the length. `receiveInterim` returns 1xx
-  responses and `trailers` the fields after the body. `content_decoding` works as
-  in [Compressed responses](#compressed-responses).
+  responses, and `trailers` the fields after the body, over HTTP/2 only: those of
+  a chunked HTTP/1.1 response are dropped. `content_decoding` works as in
+  [Compressed responses](#compressed-responses).
 - `start` waits while the server's or the client's (`requests_max`) limit of open
   requests is reached, and waiting calls go on in the order in which they came.
   The server states its limit when the connection opens. Until that arrives only
   one request goes out, because the server could refuse more. Requests started in
   that time wait up to one round trip. `total_timeout_ms` counts from `start` and
   ends the request even while nobody calls, except that the connection cannot do
-  that while it is stuck sending to a server that no longer reads; a call on the
-  request ends in time even then. `read_timeout_ms` bounds how long each
-  later call waits without progress. `open` has its own
+  that while it is stuck sending to a server that no longer reads, or has ended;
+  a call on the request ends in time even then. `read_timeout_ms` bounds how long
+  each later call waits without progress. `open` has its own
   `connect_timeout_ms` for name resolution, connect and TLS handshake.
 - An error ends one request, unless the connection itself is lost. Nothing is
   sent again automatically. `RequestNotProcessed`, from `start` or later, means
@@ -203,8 +204,8 @@ const body = exchange.reader().allocRemaining(gpa, .limited(1 << 20)) catch |err
 - `canServe` tells whether a request with given options may reuse the connection:
   the scheme, host, port and security options must be equal. There is no pool,
   redirect, cookie or proxy handling.
-- `drop_invalid_fields` skips invalid response fields as browsers do. By default
-  they fail the response.
+- `drop_invalid_fields` skips invalid HTTP/2 response fields as browsers do. It
+  does not apply to HTTP/1.1. By default they fail the response.
 
 Unread body bytes stay within `buffered_bytes_max`, which is 16 MiB by default,
 over HTTP/1.1 too, and one response holds at most `initial_window_size` (1 MiB)
