@@ -665,7 +665,16 @@ pub const H2StreamSlot = struct {
     trailer_len: u16 = 0,
     trailers_submitted: bool = false,
 
+    pub fn takeBody(self: *H2StreamSlot) BodyStreamState {
+        defer self.body_stream = .none;
+        return self.body_stream;
+    }
+
+    /// Releases the body last, because that runs code of the caller, which may
+    /// have the next request take this slot.
     pub fn reset(self: *H2StreamSlot) void {
+        var body = self.takeBody();
+        defer body.clear();
         if (self.upload) |block| {
             assert(block.occupied);
             std.crypto.secureZero(u8, &block.data);
@@ -723,7 +732,6 @@ pub const H2StreamSlot = struct {
         std.crypto.secureZero(u8, &self.trailer_buf);
         self.trailer_len = 0;
         self.trailers_submitted = false;
-        self.body_stream.clear();
     }
 
     pub fn recordAuthority(self: *H2StreamSlot, value: []const u8, source: enum { pseudo, host }) void {
@@ -1127,6 +1135,7 @@ fn finishPushedBody(st: *H2StreamSlot, session: ?*h2.Session, stream_id: h2.Stre
 
 /// Reads response body octets for the session. `st.body_stream` callbacks may
 /// close the stream or its connection, so `st` is checked after each of them.
+/// An empty `out` asks whether the body ends here.
 pub fn readH2Body(st: *H2StreamSlot, session: ?*h2.Session, stream_id: h2.StreamId, out: []u8) h2.Read {
     if (!st.active or st.stream_id != stream_id) return .failed;
     if (st.resp_off < st.resp_len) {
@@ -1157,6 +1166,7 @@ pub fn readH2Body(st: *H2StreamSlot, session: ?*h2.Session, stream_id: h2.Stream
                 st.body_stream.clear();
                 return .{ .data = .{ .len = 0, .end = .stream } };
             }
+            if (out.len == 0) return .{ .data = .{ .len = 0, .end = .more } };
             if (comptime builtin.os.tag == .windows) {
                 st.body_stream.clear();
                 return .failed;
@@ -1181,16 +1191,29 @@ pub fn readH2Body(st: *H2StreamSlot, session: ?*h2.Session, stream_id: h2.Stream
             return .{ .data = .{ .len = got, .end = .stream } };
         },
         .stream => |body| {
-            const want = @min(out.len, 4096);
+            // Only the callback knows whether more follows. What it provides
+            // while `out` is empty waits in `resp_buf`, which is free by now. It
+            // gets there only if the callback has not made way for another stream.
+            const ahead = out.len == 0;
+            var block: [h2_resp_buf_bytes]u8 = undefined;
+            const buffer = if (ahead) &block else out[0..@min(out.len, 4096)];
             var failed = false;
-            const len = body.nextFn(body.ctx, out[0..want]) catch blk: {
+            const len = body.nextFn(body.ctx, buffer) catch blk: {
                 failed = true;
                 break :blk null;
             } orelse 0;
-            if (len > want) failed = true;
-            if (!failed and len > 0) return .{ .data = .{ .len = len, .end = .more } };
+            if (len > buffer.len) failed = true;
             // The callback may have released this stream and its body already.
-            if (st.active and st.stream_id == stream_id) st.body_stream.clear();
+            const live = st.active and st.stream_id == stream_id;
+            if (!failed and len > 0) {
+                if (!ahead) return .{ .data = .{ .len = len, .end = .more } };
+                if (!live) return .failed;
+                @memcpy(st.resp_buf[0..len], block[0..len]);
+                st.resp_off = 0;
+                st.resp_len = len;
+                return .{ .data = .{ .len = 0, .end = .more } };
+            }
+            if (live) st.body_stream.clear();
             return if (failed) .failed else .{ .data = .{ .len = 0, .end = .stream } };
         },
         .push => |push| return if (push.eof) finishPushedBody(st, session, stream_id, 0) else .blocked,

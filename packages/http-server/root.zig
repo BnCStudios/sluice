@@ -64,6 +64,8 @@ pub const BodySource = union(enum) {
     empty,
     slice: []const u8,
     file_region: struct { fd: std.posix.fd_t, offset: u64, len: u64 },
+    /// The callbacks of a pump's response may close their connection and open
+    /// others. A connection closed that way keeps its slot until they return.
     stream: struct {
         ctx: *anyopaque,
         nextFn: *const fn (ctx: *anyopaque, buf: []u8) anyerror!?u32,
