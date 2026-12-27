@@ -1,5 +1,5 @@
 //! sluice-load: Multi-threaded single-binary direct-TLS 1.3 load testing CLI
-//! supporting HTTP/1.1, HTTP/2 (ALPN `h2` via nghttp2), and HTTP/3 / QUIC v1
+//! supporting HTTP/1.1, HTTP/2 (ALPN `h2`), and HTTP/3 / QUIC v1
 //! over UDP (`--proto h3`), persistent connection reuse (`--keep-alive`),
 //! optional mTLS client certificates, atomic request work-stealing, and
 //! real-time p50/p95/p99 latency reporting via `telemetry.LatencyHistogram`.
@@ -64,91 +64,115 @@ fn parseIpv4(raw: []const u8) ![4]u8 {
     return out;
 }
 
-const H2ClientState = struct {
-    status: u16 = 0,
-    done: bool = false,
+const h2 = http_wire.h2_session;
+
+fn createH2Session() !*h2.Session {
+    return .create(std.heap.smp_allocator, .client, .{
+        .settings = &.{.{ .id = .enable_push, .value = 0 }},
+        .streams_max = 1,
+    });
+}
+
+/// Longest TLS handshake and longest HTTP/2 exchange, however much arrives.
+/// An HTTP/1.1 exchange has the same limit.
+const io_limit_ms = 30_000;
+/// How often a request that the server did not process is sent again, each time
+/// on a new connection, before it counts as an error.
+const h2_retries_max = 3;
+
+const H2Outcome = union(enum) {
+    /// The final status of a response that arrived completely.
+    status: u16,
+    failed,
+    /// The server says that it did not process the request.
+    refused,
+
+    fn code(outcome: H2Outcome) u16 {
+        return switch (outcome) {
+            .status => |status| status,
+            .failed, .refused => 0,
+        };
+    }
 };
 
-fn h2CliOnHeader(
-    _: ?*c.nghttp2_session,
-    frame: [*c]const c.nghttp2_frame,
-    name: [*c]const u8,
-    namelen: usize,
-    value: [*c]const u8,
-    valuelen: usize,
-    _: u8,
-    user_data: ?*anyopaque,
-) callconv(.c) c_int {
-    if (frame.*.hd.type != c.NGHTTP2_HEADERS) return 0;
-    const st: *H2ClientState = @ptrCast(@alignCast(user_data.?));
-    if (std.mem.eql(u8, name[0..namelen], ":status")) {
-        st.status = std.fmt.parseInt(u16, value[0..valuelen], 10) catch 0;
-    }
-    return 0;
-}
-
-fn h2CliOnStreamClose(
-    _: ?*c.nghttp2_session,
-    _: i32,
-    _: u32,
-    user_data: ?*anyopaque,
-) callconv(.c) c_int {
-    const st: *H2ClientState = @ptrCast(@alignCast(user_data.?));
-    st.done = true;
-    return 0;
-}
-
-fn makeH2Nv(name: []const u8, value: []const u8) c.nghttp2_nv {
-    return .{
-        .name = @constCast(name.ptr),
-        .value = @constCast(value.ptr),
-        .namelen = name.len,
-        .valuelen = value.len,
-        .flags = c.NGHTTP2_NV_FLAG_NONE,
+fn runOneH2OnSession(session: *h2.Session, tls_io: *const cli_http1.TlsIo, sni: []const u8, path: []const u8) H2Outcome {
+    const NoBody = struct {
+        pub fn read(_: @This(), _: h2.StreamId, _: []u8) h2.Read {
+            return .failed;
+        }
     };
-}
-
-fn runOneH2OnSession(sess: ?*c.nghttp2_session, ssl: *c.SSL, st: *H2ClientState, sni: []const u8, path: []const u8) u16 {
-    st.status = 0;
-    st.done = false;
-    var hdrs = [_]c.nghttp2_nv{
-        makeH2Nv(":method", "GET"),
-        makeH2Nv(":scheme", "https"),
-        makeH2Nv(":authority", sni),
-        makeH2Nv(":path", path),
+    var response: H2Response = .{
+        .stream = session.request(&.{
+            .{ .name = ":method", .value = "GET" },
+            .{ .name = ":scheme", .value = "https" },
+            .{ .name = ":authority", .value = sni },
+            .{ .name = ":path", .value = path },
+        }, .{}) catch |err| return switch (err) {
+            // The server lowered its limit to 0 since the last request.
+            error.ConcurrencyLimit => .refused,
+            else => .failed,
+        },
     };
-    if (c.nghttp2_submit_request2(sess, null, &hdrs, hdrs.len, null, null) < 0) return 0;
 
     var rx_buf: [8192]u8 = undefined;
-    for (0..32) |_| {
-        while (true) {
-            var out_ptr: [*c]const u8 = null;
-            const n = c.nghttp2_session_mem_send2(sess, &out_ptr);
-            if (n <= 0) break;
-            if (c.SSL_write(ssl, out_ptr, @intCast(n)) <= 0) return st.status;
+    var can_send = true;
+    while (response.outcome == null) {
+        while (can_send) {
+            const bytes = session.output(NoBody{}) catch return .failed;
+            if (bytes.len == 0) break;
+            tls_io.writeAll(bytes) catch {
+                // A GOAWAY sent before the server closed can still be read.
+                can_send = false;
+                break;
+            };
+            session.sent(bytes.len);
+            while (session.takeEvent()) |event| response.note(event);
         }
-        if (st.done) break;
-        const r = c.SSL_read(ssl, &rx_buf, rx_buf.len);
-        if (r <= 0) break;
-        if (c.nghttp2_session_mem_recv2(sess, &rx_buf, @intCast(r)) < 0) break;
+        if (response.outcome != null) break;
+        const n = tls_io.read(&rx_buf) catch return .failed;
+        if (n == 0) return .failed;
+        const now_ns: i64 = @intCast(std.Io.Clock.awake.now(tls_io.io).nanoseconds);
+        response.receive(session, rx_buf[0..n], now_ns) catch return .failed;
+        if (session.hasFailed() and response.outcome == null) return .failed;
     }
-    return st.status;
+    return response.outcome.?;
 }
 
-fn runOneH2(ssl: *c.SSL, sni: []const u8, path: []const u8) u16 {
-    var st = H2ClientState{};
-    var cbs: ?*c.nghttp2_session_callbacks = null;
-    if (c.nghttp2_session_callbacks_new(&cbs) != 0) return 0;
-    defer c.nghttp2_session_callbacks_del(cbs);
-    c.nghttp2_session_callbacks_set_on_header_callback(cbs, h2CliOnHeader);
-    c.nghttp2_session_callbacks_set_on_stream_close_callback(cbs, h2CliOnStreamClose);
+const H2Response = struct {
+    stream: h2.StreamId,
+    status: u16 = 0,
+    outcome: ?H2Outcome = null,
 
-    var sess: ?*c.nghttp2_session = null;
-    if (c.nghttp2_session_client_new(&sess, cbs, &st) != 0) return 0;
-    defer c.nghttp2_session_del(sess);
+    /// Hands all of `bytes` to the session, which can include the start of a
+    /// frame after the response.
+    fn receive(response: *H2Response, session: *h2.Session, bytes: []const u8, now_ns: i64) !void {
+        session.now_ns = now_ns;
+        var input = bytes;
+        while (try session.receive(&input)) |event| response.note(event);
+    }
 
-    _ = c.nghttp2_submit_settings(sess, c.NGHTTP2_FLAG_NONE, null, 0);
-    return runOneH2OnSession(sess, ssl, &st, sni, path);
+    fn note(response: *H2Response, event: h2.Event) void {
+        switch (event) {
+            .field => |field| if (field.stream == response.stream and std.mem.eql(u8, field.name, ":status")) {
+                response.status = std.fmt.parseInt(u16, field.value, 10) catch 0;
+            },
+            .closed => |closed| if (closed.stream == response.stream) {
+                response.outcome = if (closed.code == .no_error and !closed.by_peer)
+                    .{ .status = response.status }
+                else if (closed.code == .refused_stream and closed.by_peer and response.status == 0)
+                    .refused
+                else
+                    .failed;
+            },
+            else => {},
+        }
+    }
+};
+
+fn runOneH2(tls_io: *const cli_http1.TlsIo, sni: []const u8, path: []const u8) H2Outcome {
+    const session = createH2Session() catch return .failed;
+    defer session.release();
+    return runOneH2OnSession(session, tls_io, sni, path);
 }
 
 fn resolveVerifyName(host: []const u8, sni: []const u8, sni_explicit: bool) []const u8 {
@@ -190,6 +214,13 @@ fn buildLoadH3Ctx(
     return h3_ctx;
 }
 
+/// The socket stays non-blocking.
+fn connectTls(io: std.Io, stream: *const core_io.os_driver.TcpStream, ssl: *c.SSL) bool {
+    if (c.SSL_set_fd(ssl, stream.handle()) != 1 or !stream.setNonBlocking()) return false;
+    cli_http1.TlsIo.init(io, stream, ssl, io_limit_ms).connect() catch return false;
+    return true;
+}
+
 const WorkerCtx = struct {
     io: std.Io,
     ip: [4]u8,
@@ -226,8 +257,10 @@ fn workerH3(ctx: WorkerCtx) void {
     }
 }
 
-// Only request a replacement session after claiming and recording a sample.
-fn workerKeepAlive(ctx: WorkerCtx) bool {
+// Only request a replacement session after claiming and recording a sample, or
+// to send a refused HTTP/2 request again. `h2_retries` is how often that was
+// done for a request that is claimed and not recorded yet, or else 0.
+fn workerKeepAlive(ctx: WorkerCtx, h2_retries: *u32) bool {
     var resp_buf: [http_wire.header_bytes_max]u8 = undefined;
 
     var stream = core_io.os_driver.TcpStream.connect(ctx.io, .{ .ip_v4 = ctx.ip, .port = ctx.port }) catch {
@@ -237,7 +270,6 @@ fn workerKeepAlive(ctx: WorkerCtx) bool {
         return false;
     };
     defer stream.close(ctx.io);
-    if (ctx.proto == .h1) stream.setTimeouts(5_000, 5_000);
 
     const ssl = c.SSL_new(ctx.ssl_ctx orelse return false) orelse return false;
     defer c.SSL_free(ssl);
@@ -255,38 +287,35 @@ fn workerKeepAlive(ctx: WorkerCtx) bool {
         _ = c.SSL_set_alpn_protos(ssl, alpn.ptr, alpn.len);
     }
 
-    if (c.SSL_set_fd(ssl, stream.handle()) != 1 or c.SSL_connect(ssl) != 1) {
+    if (!connectTls(ctx.io, &stream, ssl)) {
         while (g_next_req.fetchAdd(1, .acq_rel) < ctx.total_requests) {
             _ = g_errors.fetchAdd(1, .monotonic);
         }
         return false;
     }
     defer _ = c.SSL_shutdown(ssl);
-    if (ctx.proto == .h1 and !stream.setNonBlocking()) return false;
 
     if (build_options.enable_h2 and ctx.proto == .h2) {
-        var st = H2ClientState{};
-        var cbs: ?*c.nghttp2_session_callbacks = null;
-        if (c.nghttp2_session_callbacks_new(&cbs) != 0) return false;
-        defer c.nghttp2_session_callbacks_del(cbs);
-        c.nghttp2_session_callbacks_set_on_header_callback(cbs, h2CliOnHeader);
-        c.nghttp2_session_callbacks_set_on_stream_close_callback(cbs, h2CliOnStreamClose);
+        const session = createH2Session() catch return false;
+        defer session.release();
 
-        var sess: ?*c.nghttp2_session = null;
-        if (c.nghttp2_session_client_new(&sess, cbs, &st) != 0) return false;
-        defer c.nghttp2_session_del(sess);
-        _ = c.nghttp2_submit_settings(sess, c.NGHTTP2_FLAG_NONE, null, 0);
-
-        while (true) {
-            const idx = g_next_req.fetchAdd(1, .acq_rel);
-            if (idx >= ctx.total_requests) break;
+        // A new session accepts at least one request.
+        while (session.acceptsRequests()) {
+            if (h2_retries.* == 0 and g_next_req.fetchAdd(1, .acq_rel) >= ctx.total_requests) return false;
 
             const t0 = std.Io.Clock.awake.now(ctx.io);
-            const status = runOneH2OnSession(sess, ssl, &st, ctx.verify_name, ctx.path);
+            const outcome = runOneH2OnSession(session, &.init(ctx.io, &stream, ssl, io_limit_ms), ctx.verify_name, ctx.path);
             const t1 = std.Io.Clock.awake.now(ctx.io);
+            if (outcome == .refused and h2_retries.* < h2_retries_max) {
+                h2_retries.* += 1;
+                break;
+            }
+            h2_retries.* = 0;
             const dur_ns: u64 = @intCast(@max(1, t0.durationTo(t1).nanoseconds));
-            recordSample(status, dur_ns);
+            recordSample(outcome.code(), dur_ns);
+            if (outcome != .status) break;
         }
+        return true;
     } else {
         while (true) {
             const idx = g_next_req.fetchAdd(1, .acq_rel);
@@ -315,17 +344,22 @@ fn workerMain(ctx: WorkerCtx) void {
         return;
     }
     if (ctx.keep_alive) {
-        while (g_next_req.load(.acquire) < ctx.total_requests) {
-            if (!workerKeepAlive(ctx)) break;
+        var h2_retries: u32 = 0;
+        while (h2_retries != 0 or g_next_req.load(.acquire) < ctx.total_requests) {
+            if (!workerKeepAlive(ctx, &h2_retries)) break;
         }
+        // The connection for another try could not be made.
+        if (h2_retries != 0) _ = g_errors.fetchAdd(1, .monotonic);
         return;
     }
 
     var resp_buf: [http_wire.header_bytes_max]u8 = undefined;
+    var h2_retries: u32 = 0;
 
     while (true) {
-        const idx = g_next_req.fetchAdd(1, .acq_rel);
-        if (idx >= ctx.total_requests) break;
+        const retries = h2_retries;
+        h2_retries = 0;
+        if (retries == 0 and g_next_req.fetchAdd(1, .acq_rel) >= ctx.total_requests) break;
 
         const t0 = std.Io.Clock.awake.now(ctx.io);
         var stream = core_io.os_driver.TcpStream.connect(ctx.io, .{ .ip_v4 = ctx.ip, .port = ctx.port }) catch {
@@ -333,7 +367,6 @@ fn workerMain(ctx: WorkerCtx) void {
             continue;
         };
         defer stream.close(ctx.io);
-        if (ctx.proto == .h1) stream.setTimeouts(5_000, 5_000);
 
         const ssl = c.SSL_new(ctx.ssl_ctx orelse {
             _ = g_errors.fetchAdd(1, .monotonic);
@@ -356,15 +389,21 @@ fn workerMain(ctx: WorkerCtx) void {
             _ = c.SSL_set_alpn_protos(ssl, alpn.ptr, alpn.len);
         }
 
-        if (c.SSL_set_fd(ssl, stream.handle()) != 1 or c.SSL_connect(ssl) != 1) {
+        if (!connectTls(ctx.io, &stream, ssl)) {
             _ = g_errors.fetchAdd(1, .monotonic);
             continue;
         }
 
         var status: u16 = 0;
         if (build_options.enable_h2 and ctx.proto == .h2) {
-            status = runOneH2(ssl, ctx.verify_name, ctx.path);
-        } else if (stream.setNonBlocking()) {
+            const outcome = runOneH2(&.init(ctx.io, &stream, ssl, io_limit_ms), ctx.verify_name, ctx.path);
+            if (outcome == .refused and retries < h2_retries_max) {
+                _ = c.SSL_shutdown(ssl);
+                h2_retries = retries + 1;
+                continue;
+            }
+            status = outcome.code();
+        } else {
             if (cli_http1.get(ctx.io, &stream, ssl, ctx.verify_name, ctx.path, false, null, &resp_buf, .discard)) |result| {
                 status = result.status;
             } else |_| {}
@@ -539,6 +578,95 @@ test "sluice-load suppresses completion when replacement session setup leaves wo
     try std.testing.expectError(error.IncompleteLoadRun, checkCompletion(3, 0));
     try checkCompletion(3, 3);
     try checkCompletion(3, 4);
+}
+
+test "an HTTP/2 connection outlives reads that end inside a frame and many cheap frames" {
+    const session = try createH2Session();
+    defer session.release();
+    const Source = struct {
+        pub fn read(_: @This(), _: h2.StreamId, _: []u8) h2.Read {
+            return .failed;
+        }
+    };
+    const request = [_]h2.Field{
+        .{ .name = ":method", .value = "GET" },     .{ .name = ":scheme", .value = "https" },
+        .{ .name = ":authority", .value = "test" }, .{ .name = ":path", .value = "/" },
+    };
+    const second = std.time.ns_per_s;
+    const settings = "\x00\x00\x00\x04\x00\x00\x00\x00\x00";
+    const ping = "\x00\x00\x08\x06\x00\x00\x00\x00\x0012345678";
+    // 300 cheap frames a second are within the limit for any length of time.
+    for (0..200) |round| {
+        var response: H2Response = .{ .stream = try session.request(&request, .{}) };
+        while (true) {
+            const bytes = try session.output(Source{});
+            if (bytes.len == 0) break;
+            session.sent(bytes.len);
+            while (session.takeEvent()) |event| response.note(event);
+        }
+        const now_ns: i64 = @intCast((round + 1) * second);
+        // After the first response its frame continues.
+        try response.receive(session, if (round == 0) settings else ping[5..], now_ns);
+        for (0..300) |_| try response.receive(session, ping, now_ns);
+        while (true) {
+            const bytes = try session.output(Source{});
+            if (bytes.len == 0) break;
+            session.sent(bytes.len);
+        }
+        try std.testing.expectEqual(null, response.outcome);
+        var head = "\x00\x00\x01\x01\x05\x00\x00\x00\x00\x89".*;
+        std.mem.writeInt(u32, head[5..9], response.stream, .big);
+        try response.receive(session, &(head ++ ping[0..5].*), now_ns);
+        try std.testing.expectEqual(H2Outcome{ .status = 204 }, response.outcome);
+        try std.testing.expect(!session.hasFailed());
+    }
+}
+
+test "a peer that sends a TLS record in small pieces cannot outlast the limit" {
+    if (comptime !build_options.enable_c_cores) return;
+    const io = std.testing.io;
+    var leaf = try pki.x509.issueLeaf(null, "localhost", "DNS:localhost", .server_auth, 1, 3600);
+    defer leaf.deinit();
+    const server_ctx = try tls.ctx.createServerCtx(.{});
+    defer tls.ctx.freeCtx(server_ctx);
+    try std.testing.expectEqual(1, c.SSL_CTX_use_certificate(@ptrCast(@alignCast(server_ctx)), @ptrCast(leaf.cert)));
+    try std.testing.expectEqual(1, c.SSL_CTX_use_PrivateKey(@ptrCast(@alignCast(server_ctx)), @ptrCast(leaf.pkey)));
+    const client_ctx = try buildLoadTlsCtx(io, null, null, null, false);
+    defer tls.ctx.freeCtx(client_ctx);
+
+    const address: std.Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var listener = try address.listen(io, .{});
+    defer listener.deinit(io);
+    const Peer = struct {
+        fn run(server: *std.Io.net.Server, ctx: *anyopaque) !void {
+            const accepted = try server.accept(std.testing.io);
+            defer accepted.close(std.testing.io);
+            const ssl = c.SSL_new(@ptrCast(@alignCast(ctx))) orelse return error.OutOfMemory;
+            defer c.SSL_free(ssl);
+            if (c.SSL_set_fd(ssl, @intCast(accepted.socket.handle)) != 1 or c.SSL_accept(ssl) != 1) return error.HandshakeFailed;
+            // The start of a record of 16 KiB, then an octet every 10 ms.
+            var writer = accepted.writer(std.testing.io, &.{});
+            try writer.interface.writeAll("\x17\x03\x03\x40\x00");
+            for (0..500) |_| {
+                writer.interface.writeAll("x") catch return;
+                try std.testing.io.sleep(.fromMilliseconds(10), .awake);
+            }
+        }
+    };
+    var peer = try io.concurrent(Peer.run, .{ &listener, server_ctx });
+    defer peer.cancel(io) catch {};
+    {
+        var stream = try core_io.os_driver.TcpStream.connect(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = listener.socket.address.getPort() });
+        defer stream.close(io);
+        const ssl = c.SSL_new(@ptrCast(@alignCast(client_ctx))) orelse return error.OutOfMemory;
+        defer c.SSL_free(ssl);
+        try std.testing.expect(c.SSL_set_fd(ssl, stream.handle()) == 1 and stream.setNonBlocking());
+        try cli_http1.TlsIo.init(io, &stream, ssl, 5_000).connect();
+        const start = std.Io.Clock.awake.now(io);
+        try std.testing.expectEqual(.failed, runOneH2(&.init(io, &stream, ssl, 300), "localhost", "/"));
+        const elapsed_ms = @divTrunc(start.durationTo(std.Io.Clock.awake.now(io)).nanoseconds, std.time.ns_per_ms);
+        try std.testing.expect(elapsed_ms >= 300 and elapsed_ms < 3_000);
+    }
 }
 
 test "sluice-load resolveVerifyName uses requested host unless --sni is explicitly supplied" {
