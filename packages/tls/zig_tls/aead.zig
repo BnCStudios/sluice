@@ -22,6 +22,23 @@ comptime {
     }
 }
 
+/// A faster or better hardened AEAD than std's, supplied by the caller. It
+/// sees keys and nonces but decides neither: those stay with the record layer.
+pub const Provider = struct {
+    ptr: *anyopaque,
+    /// Makes a context for one key and one direction. `key` has exactly
+    /// `algorithm.keyLength()` bytes and is wiped after the call.
+    createFn: *const fn (ptr: *anyopaque, algorithm: AeadAlgorithm, key: []const u8) Error!*anyopaque,
+    /// Wipes and frees a context. Runs exactly once for each one created.
+    destroyFn: *const fn (ptr: *anyopaque, context: *anyopaque) void,
+    /// `ciphertext` is as long as `plaintext` and either the same memory or
+    /// apart from it. Any error ends the connection.
+    sealFn: *const fn (ptr: *anyopaque, context: *anyopaque, nonce: *const [nonce_length]u8, additional: []const u8, plaintext: []const u8, ciphertext: []u8, tag: *[tag_length]u8) Error!void,
+    /// Any error counts as `BadRecordMac`. Must not hand out `plaintext` that
+    /// did not verify.
+    openFn: *const fn (ptr: *anyopaque, context: *anyopaque, nonce: *const [nonce_length]u8, additional: []const u8, ciphertext: []const u8, tag: *const [tag_length]u8, plaintext: []u8) Error!void,
+};
+
 /// `key` holds the key in its first `algorithm.keyLength()` bytes.
 /// Fails only on a length mismatch, which is a caller mistake.
 pub fn seal(

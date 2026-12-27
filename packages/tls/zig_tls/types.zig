@@ -302,12 +302,14 @@ pub const limits = struct {
     pub const sealed_record_max: usize = record_header + plaintext + 1 + 8 + aead_tag;
     /// Largest handshake message accepted from a peer, header included.
     pub const handshake_message_max: usize = 128 * 1024;
-    /// Empty records, warning alerts and KeyUpdates in a row before the
-    /// connection fails.
+    /// Empty records and warning alerts in a row before the connection
+    /// fails. KeyUpdates need no limit: each costs its sender a record, and
+    /// replies do not pile up.
     pub const empty_records_max: u8 = 32;
     pub const warning_alerts_max: u8 = 4;
-    pub const key_updates_max: u8 = 32;
-    pub const peer_chain_max: usize = 16;
+    /// The message size bounds a chain long before this for real
+    /// certificates; the count bounds the bookkeeping.
+    pub const peer_chain_max: usize = 64;
 };
 
 /// Every way the engine can fail a connection. `alertFor` gives the alert that
