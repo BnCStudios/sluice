@@ -1540,6 +1540,40 @@ pub fn sendNonBlocking(sock: SocketHandle, data: []const u8) WriteOutcome {
     }
 }
 
+pub const Delivery = struct {
+    /// Wrapping count of segments the peer has acknowledged, selectively or not.
+    delivered: u32,
+    /// Bytes acknowledged without a gap since the connection opened.
+    acked: u64,
+    /// The kernel still holds bytes that the peer has not acknowledged.
+    pending: bool,
+};
+
+/// What the peer of a TCP socket has received so far. Unlike the send queue's
+/// length, the count also advances while one lost segment awaits retransmission.
+/// Null where the platform has no such count or `sock` is not a TCP socket.
+pub fn tcpDelivery(sock: SocketHandle) ?Delivery {
+    if (comptime builtin.os.tag != .linux) return null;
+    if (!isValid(sock)) return null;
+    // Offsets of fixed fields in the kernel's `struct tcp_info`.
+    const unacked = 24;
+    const bytes_acked = 120;
+    const notsent_bytes = 144;
+    const delivered = 192;
+    const linux = std.os.linux;
+    var info: [delivered + 4]u8 align(8) = undefined;
+    var len: linux.socklen_t = info.len;
+    if (linux.errno(linux.getsockopt(sock, linux.IPPROTO.TCP, linux.TCP.INFO, &info, &len)) != .SUCCESS) return null;
+    // Linux before 4.18 returns a shorter struct without the count.
+    if (len < info.len) return null;
+    return .{
+        .delivered = @bitCast(info[delivered..][0..4].*),
+        .acked = @bitCast(info[bytes_acked..][0..8].*),
+        .pending = @as(u32, @bitCast(info[unacked..][0..4].*)) != 0 or
+            @as(u32, @bitCast(info[notsent_bytes..][0..4].*)) != 0,
+    };
+}
+
 pub const ReadyEntry = struct {
     sock: SocketHandle,
     token: usize,

@@ -1453,6 +1453,7 @@ test {
     _ = @import("lifecycle_test.zig");
     _ = @import("server_test.zig");
     _ = @import("ws_tunnel_test.zig");
+    _ = @import("slow_client_test.zig");
 }
 
 test "ingress.run enforces static_root jail and serves per-route static_dir with SPA fallback and HEAD" {
