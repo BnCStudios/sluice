@@ -22,7 +22,6 @@ const tx_buf_bytes = wire.tx_buf_bytes;
 const isBodylessStatus = wire.isBodylessStatus;
 const forbidsContentLengthHeader = wire.forbidsContentLengthHeader;
 const hasExplicitContentLength = wire.hasExplicitContentLength;
-const releaseResponseBodyIfStream = wire.releaseResponseBodyIfStream;
 
 /// Largest response head, counted before compression.
 const response_head_bytes_max = 64 * 1024;
@@ -260,6 +259,8 @@ pub fn Ops(comptime Self: type) type {
 
             h2_sess.respond(@intCast(stream_id), fields[0..nv_count], if (suppress_body) .none else .source) catch {
                 var body = st.takeBody();
+                // An earlier response lost its body here and must not look complete.
+                resetStream(h2_sess, stream_id, .internal_error);
                 slot.releaseBody(&body);
                 return error.H2SubmitFailed;
             };
@@ -273,7 +274,7 @@ pub fn Ops(comptime Self: type) type {
         fn replaceInvalidResponse(self: *Self, conn_id: ConnId, stream_id: i32, resp: *const http_server.Response, flush_now: bool) error{H2SubmitFailed}!u16 {
             // Ownership has transferred. A reentrant release may even close the
             // connection. Report any subsequent failure as already consumed.
-            releaseResponseBodyIfStream(resp);
+            self.releaseResponse(conn_id, resp);
             const fallback = http_server.Response{ .status = 500, .body = .{ .slice = "internal error" } };
             return submitH2ResponseWithStatus(self, conn_id, stream_id, &fallback, flush_now) catch error.H2SubmitFailed;
         }
@@ -287,7 +288,7 @@ pub fn Ops(comptime Self: type) type {
         ) !void {
             assert(stream_id > 0);
             if (resp.body != .empty) {
-                releaseResponseBodyIfStream(resp);
+                self.releaseResponse(conn_id, resp);
                 return error.UnsupportedBodySource;
             }
             if (comptime !use_h2) return error.H2Disabled;
@@ -348,6 +349,8 @@ pub fn Ops(comptime Self: type) type {
 
             h2_sess.respond(@intCast(stream_id), fields[0..nv_count], if (suppress_body) .none else .source) catch {
                 var body = st.takeBody();
+                // An earlier response lost its body here and must not look complete.
+                resetStream(h2_sess, stream_id, .internal_error);
                 slot.releaseBody(&body);
                 return error.H2SubmitFailed;
             };

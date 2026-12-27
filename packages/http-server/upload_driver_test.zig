@@ -166,6 +166,10 @@ const Model = struct {
     pub fn touchRequestIfLive(m: *Model, _: Event, _: i64) bool {
         return m.live;
     }
+    pub fn releaseResponse(_: *Model, _: anytype, response: *const http.Response) void {
+        @import("serve_wire.zig").releaseResponseBodyIfStream(response);
+    }
+
     pub fn isRequestLive(m: *Model, _: Event) bool {
         return m.live;
     }
@@ -1927,6 +1931,10 @@ const Census = struct {
     }
     pub fn dispatchRawWithContext(_: *Census, _: []const u8, _: ?*const @import("tls").PeerCert, _: i64, _: ?*anyopaque, _: []u8) http.Response {
         unreachable;
+    }
+
+    pub fn releaseResponse(_: *Census, _: anytype, response: *const http.Response) void {
+        @import("serve_wire.zig").releaseResponseBodyIfStream(response);
     }
 
     pub fn isRequestLive(c: *Census, ev: Event) bool {

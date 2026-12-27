@@ -73,7 +73,8 @@ fn StrictFilter(comptime alpn: []const u8) type {
 fn Body(comptime Pump: type) type {
     return struct {
         const Self = @This();
-        const Action = enum { none, close, replace, abort_other };
+        const Gives = enum { data, end, failure };
+        const Action = enum { none, close, replace, replace_same, abort_other };
 
         pump: *Pump,
         conn: ConnId,
@@ -81,8 +82,11 @@ fn Body(comptime Pump: type) type {
         on_next: Action = .none,
         /// The call that acts, counted from 1.
         at: u32 = 1,
+        stream: i32 = 0,
+        replaced: ?anyerror!void = null,
         on_release: Action = .none,
-        gives: enum { data, end, failure } = .data,
+        gives: Gives = .data,
+        gives_next: Gives = .data,
         fd: core_io.poller.SocketHandle = core_io.poller.invalid_socket,
         opened: ?anyerror!ConnId = null,
         calls: u32 = 0,
@@ -101,6 +105,15 @@ fn Body(comptime Pump: type) type {
                     self.opened = self.pump.openConnWithFdAndPeer(self.fd, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 1 }, 20);
                 },
                 .replace => try self.pump.respondRaw(self.conn, "own"),
+                // Another body with the same callbacks, which has nothing to send.
+                .replace_same => {
+                    self.on_next = .none;
+                    self.gives_next = self.gives;
+                    self.gives = .end;
+                    self.at = self.calls + 1;
+                    self.replaced = self.pump.respondStream(self.conn, self.stream, &self.response());
+                    self.gives = self.gives_next;
+                },
                 .abort_other => self.pump.abortPushResponse(self.conn, self.other),
             }
         }
@@ -221,6 +234,112 @@ test "an HTTP/1.1 body callback may answer in another way" {
         try t.expectEqual(1, body.calls);
         try t.expectEqual(0, server.pump.body_stream_errors);
         try t.expectEqual(0, misuses);
+    }
+}
+
+test "a callback that installs another body with its own context answers only for the old one" {
+    const Own = Body(Http1.Pump);
+    for (std.enums.values(Own.Gives)) |gives| {
+        errdefer std.debug.print("HTTP/1.1, gives {t}\n", .{gives});
+        var server: Http1 = try .init();
+        defer server.deinit();
+        try server.request("GET");
+        var body: Own = .{ .pump = server.pump, .conn = server.conn, .on_next = .replace_same, .gives = gives };
+        try server.pump.respond(server.conn, &body.response());
+        try body.replaced.?;
+        var out: [16384]u8 = undefined;
+        // The new body is empty and ends once.
+        const got = server.drain(&out);
+        try t.expect(std.mem.endsWith(u8, got, "\r\n\r\n0\r\n\r\n"));
+        try t.expectEqual(1, std.mem.count(u8, got, "0\r\n\r\n"));
+        try t.expectEqual(null, std.mem.indexOfScalar(u8, got, 'S'));
+        try t.expectEqual(2, body.calls);
+        try t.expectEqual(2, body.released);
+        try t.expectEqual(0, server.pump.body_stream_errors);
+        try t.expectEqual(0, misuses);
+    }
+    if (comptime !build_options.enable_h2) return;
+    const Server = Http2(1);
+    const Body2 = Body(Server.Pump);
+    for (std.enums.values(Body2.Gives)) |gives| {
+        errdefer std.debug.print("HTTP/2, gives {t}\n", .{gives});
+        var server: Server = try .init(65535);
+        defer server.deinit();
+        const id = try server.request();
+        var body: Body2 = .{ .pump = server.pump, .conn = server.conn, .stream = id, .on_next = .replace_same, .gives = gives };
+        try server.pump.respondStream(server.conn, id, &body.response());
+        try server.run();
+        // A stream has one response, so the old one must not look complete.
+        try t.expectError(error.H2SubmitFailed, body.replaced.?);
+        try t.expect(!server.client.exchange(id).ended);
+        try t.expectEqual(.internal_error, server.client.exchange(id).closed.?);
+        try t.expectEqual(0, server.client.exchange(id).body.items.len);
+        try t.expectEqual(2, body.released);
+        try t.expectEqual(1, server.pump.activeCount());
+    }
+}
+
+test "a second HTTP/2 response fails and leaves the first one incomplete" {
+    if (comptime !build_options.enable_h2) return;
+    const Server = Http2(1);
+    for ([_]bool{ false, true }) |push| {
+        var server: Server = try .init(1000);
+        defer server.deinit();
+        const id = try server.request();
+        var body: Body(Server.Pump) = .{ .pump = server.pump, .conn = server.conn };
+        try server.pump.respondStream(server.conn, id, &body.response());
+        try server.run();
+        try t.expectEqual(1000, server.client.exchange(id).body.items.len);
+        if (push) {
+            try t.expectError(error.H2SubmitFailed, server.pump.beginPushH2Response(server.conn, id, &.{ .status = 200 }, false));
+        } else try t.expectError(error.H2SubmitFailed, server.pump.respondStream(server.conn, id, &.{ .status = 200, .body = .{ .slice = "own" } }));
+        try server.client.session.enlargeWindow(@intCast(id), 1000);
+        try server.run();
+        try t.expect(!server.client.exchange(id).ended);
+        try t.expectEqual(.internal_error, server.client.exchange(id).closed.?);
+        try t.expectEqual(1, body.released);
+        try t.expectEqual(1, server.pump.activeCount());
+    }
+}
+
+test "the release of a rejected response may close the connection" {
+    for (std.enums.values(enum { interim, malformed, keep_alive })) |how| {
+        errdefer std.debug.print("HTTP/1.1, {t}\n", .{how});
+        var server: Http1 = try .init();
+        defer server.deinit();
+        server.pump.setHttp1KeepAlive(how == .keep_alive);
+        try server.request("GET");
+        var body: Body(Http1.Pump) = .{ .pump = server.pump, .conn = server.conn, .on_release = .close };
+        var response = body.response();
+        if (how == .interim) response.status = 103 else {
+            response.headers[0] = .{ .name = "bad name", .value = "x" };
+            response.header_count = 1;
+        }
+        try t.expectError(error.UnknownConn, server.pump.respond(server.conn, &response));
+        try t.expectEqual(0, body.calls);
+        try body.expectClosed();
+        try server.expectClean();
+    }
+    if (comptime !build_options.enable_h2) return;
+    const Server = Http2(1);
+    for (std.enums.values(enum { interim, malformed, push })) |how| {
+        errdefer std.debug.print("HTTP/2, {t}\n", .{how});
+        var server: Server = try .init(1000);
+        defer server.deinit();
+        const id = try server.request();
+        var body: Body(Server.Pump) = .{ .pump = server.pump, .conn = server.conn, .on_release = .close };
+        var response = body.response();
+        if (how == .interim) response.status = 103;
+        if (how == .malformed) {
+            response.headers[0] = .{ .name = "bad name", .value = "x" };
+            response.header_count = 1;
+        }
+        if (how == .push) {
+            try t.expectError(error.UnsupportedBodySource, server.pump.beginPushH2Response(server.conn, id, &response, false));
+        } else try t.expectError(error.H2SubmitFailed, server.pump.respondStream(server.conn, id, &response));
+        try t.expectEqual(0, body.calls);
+        try body.expectClosed();
+        try server.expectClean();
     }
 }
 

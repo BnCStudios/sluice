@@ -1128,7 +1128,9 @@ pub const Session = struct {
 
     /// Allows for what the peer may still send on a stream that we are resetting.
     /// The sum never exceeds the window of the connection, so resets cannot
-    /// save up an allowance.
+    /// save up an allowance. One sum for all streams is as strict as one for each:
+    /// a peer that sends more on one than its window permitted only uses up what
+    /// the others had left.
     fn expectLateData(session: *Session, stream: *const Stream) void {
         // The peer uses a larger window as soon as it has our settings.
         const larger = if (session.settings_acked) 0 else (session.local_settings.window orelse 0) -| session.local_window;

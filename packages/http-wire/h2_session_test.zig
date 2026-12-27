@@ -1121,6 +1121,40 @@ test "data that raced with our reset is not held against the peer, and more is" 
     }
 }
 
+test "all reset streams together give no more allowance than their windows had left" {
+    var pair: Pair = try .server(.{
+        .settings = &.{.{ .id = .initial_window_size, .value = 500 }},
+        .auto_credit = false,
+        .idle_frames = .{ .burst = 20, .per_second = 0 },
+    });
+    defer pair.deinit();
+    const session = pair.subject.session;
+    try session.enlargeWindow(0, 1_000_000);
+    const block: [500]u8 = @splat('x');
+    try pair.wire.head(1, &post, false);
+    try pair.wire.head(3, &post, false);
+    try pair.run();
+    // The peer uses up one window and nothing of the other.
+    try pair.wire.add(.data, 0, 3, &block);
+    try pair.run();
+    try session.reset(1, .cancel);
+    try session.reset(3, .cancel);
+    try pair.run();
+    try testing.expectEqual(500, session.late_data);
+    const tokens = session.idle_frames.tokens;
+    // It breaks its window on the one stream, with what it had left on the other.
+    for (0..5) |_| try pair.wire.add(.data, 0, 3, block[0..100]);
+    try pair.run();
+    try testing.expectEqual(0, session.late_data);
+    try testing.expectEqual(tokens, session.idle_frames.tokens);
+    // From then on every frame counts, on either.
+    for ([_]u31{ 1, 3 }) |id| try pair.wire.add(.data, 0, id, block[0..100]);
+    try pair.run();
+    try testing.expectEqual(tokens - 2, session.idle_frames.tokens);
+    // All of it still used the window of the connection.
+    try testing.expectEqual(1200, session.receive_window.used);
+}
+
 test "data after our reset still counts against the window of the connection" {
     for ([_]u32{ 0, 1 }) |over| {
         var pair: Pair = try .server(.{ .auto_credit = false });

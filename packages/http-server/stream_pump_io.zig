@@ -29,7 +29,6 @@ const inline_body_bytes = 8192;
 const isHeadRequestBytes = wire.isHeadRequestBytes;
 const isBodylessStatus = wire.isBodylessStatus;
 const formatResponseHead = wire.formatResponseHead;
-const releaseResponseBodyIfStream = wire.releaseResponseBodyIfStream;
 const normalizeDechunkedRequest = wire.normalizeDechunkedRequest;
 
 const PollResult = struct {
@@ -288,7 +287,7 @@ pub fn Ops(comptime Self: type) type {
                 return status;
             }
             const head = formatResponseHead(resp, &head_buf) catch {
-                releaseResponseBodyIfStream(resp);
+                slot.releaseResponse(resp);
                 const err_500_wire = if (is_head_req)
                     "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 14\r\nConnection: close\r\n\r\n"
                 else
@@ -300,7 +299,7 @@ pub fn Ops(comptime Self: type) type {
             var previous = slot.takeBody();
             defer slot.releaseBody(&previous);
             if (resp.status >= 100 and resp.status < 200) {
-                releaseResponseBodyIfStream(resp);
+                slot.releaseResponse(resp);
                 const err_500_wire = if (is_head_req)
                     "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 14\r\nConnection: close\r\n\r\n"
                 else
@@ -1075,11 +1074,12 @@ pub fn Ops(comptime Self: type) type {
                 },
                 .stream => |st| {
                     var payload: [4096]u8 = undefined;
+                    const taken = slot.bodies_taken;
                     slot.hold();
                     const next = st.nextFn(st.ctx, &payload);
                     slot.unhold();
                     // The callback may have closed the connection or ended this response.
-                    if (!slot.active or slot.body_stream != .stream or slot.body_stream.stream.ctx != st.ctx) return;
+                    if (!slot.active or slot.bodies_taken != taken) return;
                     const maybe_n = next catch {
                         abortBodyStream(self, slot);
                         return;

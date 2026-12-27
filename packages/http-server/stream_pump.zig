@@ -104,6 +104,9 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
             /// get this slot meanwhile. So after such a call `active` tells whether
             /// the connection is still there.
             holds: u32 = 0,
+            /// Changes when a body ends or makes way, so that the result of an old
+            /// callback is not taken for that of a new body.
+            bodies_taken: u32 = 0,
             mode: ConnMode = .http1,
             conn_id: ConnId = 0,
             fd: core_io.poller.SocketHandle = core_io.poller.invalid_socket,
@@ -194,6 +197,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
             }
 
             pub fn takeBody(self: *ConnSlot) BodyStreamState {
+                self.bodies_taken +%= 1;
                 defer self.body_stream = .none;
                 return self.body_stream;
             }
@@ -414,6 +418,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
             for (&self.slots) |*slot| {
                 slot.active = false;
                 slot.holds = 0;
+                slot.bodies_taken = 0;
                 slot.mode = .http1;
                 slot.conn_id = 0;
                 slot.fd = core_io.poller.invalid_socket;
@@ -1481,6 +1486,13 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
         pub fn finishPushResponseWithTrailers(self: *Self, conn_id: ConnId, stream_id: i32, raw_trailers: []const u8) !void {
             if (stream_id > 0) return h2_ops.finishPushResponseWithTrailersH2(self, conn_id, stream_id, raw_trailers);
             return io_ops.finishPushResponseWithTrailersHttp1(self, conn_id, raw_trailers);
+        }
+
+        /// Releases the body of a response that is not sent. The connection may be
+        /// gone already.
+        pub fn releaseResponse(self: *Self, conn_id: ConnId, resp: *const http_server.Response) void {
+            const idx = self.findSlotIndex(conn_id) orelse return wire.releaseResponseBodyIfStream(resp);
+            self.slots[idx].releaseResponse(resp);
         }
 
         pub fn abortPushResponse(self: *Self, conn_id: ConnId, stream_id: i32) void {

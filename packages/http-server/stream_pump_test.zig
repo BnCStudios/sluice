@@ -4003,6 +4003,7 @@ fn checkSlowWindow(stall: enum { none, reading, window }) !void {
     };
     const received = &client.exchange(id).body.items;
     const deadline = std.Io.Clock.awake.now(io).nanoseconds + 20 * std.time.ns_per_s;
+    var delivered: ?u64 = null;
     while (received.len < stop or (stall == .none and !client.exchange(id).ended)) {
         if (received.len == allowed) {
             try t.expect(slot.findH2Stream(id).?.resp_off < slot.findH2Stream(id).?.resp_len);
@@ -4029,7 +4030,6 @@ fn checkSlowWindow(stall: enum { none, reading, window }) !void {
             else => {},
         };
         var buf: [16 * 1024]u8 = undefined;
-        const before = core_io.poller.tcpDelivery(slot.fd);
         const len = switch (socket.recvNonBlocking(&buf)) {
             .bytes => |n| n,
             .would_block => 0,
@@ -4040,9 +4040,12 @@ fn checkSlowWindow(stall: enum { none, reading, window }) !void {
             if (std.Io.Clock.awake.now(io).nanoseconds > deadline) return error.DownloadStuck;
             try io.sleep(.fromMilliseconds(1), .awake);
         }
-        // Time passes only when the client takes a delivery.
-        const after = core_io.poller.tcpDelivery(slot.fd);
-        if (before != null and after != null and before.?.pending and after.?.delivered != before.?.delivered) now_ns += round_ns;
+        // Time passes only when the client takes a delivery, whenever that was
+        // since the last look.
+        if (core_io.poller.tcpDelivery(slot.fd)) |now| {
+            if (delivered != null and now.delivered != delivered.?) now_ns += round_ns;
+            delivered = now.delivered;
+        }
     }
     try t.expectEqualSlices(u8, body[0..received.len], received.*);
     if (stall == .none) {
