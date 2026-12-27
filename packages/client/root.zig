@@ -27,6 +27,7 @@ pub const happy_eyeballs_delay_ms = policy.happy_eyeballs_delay_ms;
 pub const IpAddr = policy.IpAddr;
 pub const Endpoint = policy.Endpoint;
 pub const SsrfPolicy = policy.SsrfPolicy;
+pub const AddressCheck = policy.AddressCheck;
 pub const isSsrfBlocked = policy.isSsrfBlocked;
 pub const isSsrfBlockedWithPolicy = policy.isSsrfBlockedWithPolicy;
 pub const interleaveHappyEyeballs = policy.interleaveHappyEyeballs;

@@ -323,6 +323,48 @@ test "fetch dials a permitted address that follows more refused ones than it dia
     try testing.expectError(error.SsrfBlocked, root.fetch(io, testing.allocator, url, .{}, &response));
 }
 
+const Rule = struct {
+    refused: ?[4]u8 = null,
+    seen: usize = 0,
+
+    fn check(ctx: ?*anyopaque, address: net.IpAddress) anyerror!void {
+        const self: *Rule = @ptrCast(@alignCast(ctx.?));
+        self.seen += 1;
+        if (address != .ip4) return error.UnexpectedAddress;
+        if (self.refused) |refused| if (std.mem.eql(u8, &refused, &address.ip4.bytes)) return error.RefusedByRule;
+    }
+};
+
+test "an address check refuses a literal and a name with one bad address before dialing" {
+    const Resolver = struct {
+        fn lookup(_: ?*anyopaque, _: net.HostName, results: *Io.Queue(net.HostName.LookupResult), options: net.HostName.LookupOptions) net.HostName.LookupError!void {
+            defer results.close(testing.io);
+            for ([_][4]u8{ .{ 127, 0, 0, 1 }, .{ 127, 0, 0, 2 } }) |bytes| {
+                results.putOneUncancelable(testing.io, .{ .address = .{ .ip4 = .{ .bytes = bytes, .port = options.port } } }) catch unreachable;
+            }
+        }
+    };
+    var vtable = testing.io.vtable.*;
+    vtable.netLookup = Resolver.lookup;
+    const io: Io = .{ .userdata = testing.io.userdata, .vtable = &vtable };
+
+    var rule: Rule = .{ .refused = .{ 127, 0, 0, 2 } };
+    var options = local;
+    options.address_check = .{ .ctx = &rule, .check = Rule.check };
+    var response: [1024]u8 = undefined;
+    // Nothing listens on port 9: a dial would fail with another error.
+    try testing.expectError(error.RefusedByRule, root.fetch(io, testing.allocator, "http://127.0.0.2:9/", options, &response));
+    try testing.expectEqual(1, rule.seen);
+    // The first address is fine, the second is not.
+    try testing.expectError(error.RefusedByRule, root.fetch(io, testing.allocator, "http://two.test:9/", options, &response));
+    try testing.expectEqual(3, rule.seen);
+    rule.refused = null;
+    try testing.expectError(error.ConnectionRefused, root.fetch(io, testing.allocator, "http://two.test:9/", options, &response));
+    // It cannot permit what the policy refuses.
+    options.ssrf_policy = .{};
+    try testing.expectError(error.SsrfBlocked, root.fetch(io, testing.allocator, "http://127.0.0.1:9/", options, &response));
+}
+
 test "fetch enforces connect, read and total timeouts on a stalled server" {
     const Case = struct { scheme: enum { http, https }, options: root.FetchOptions, expected: anyerror };
     var empty_roots = testRoots();

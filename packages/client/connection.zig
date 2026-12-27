@@ -20,6 +20,7 @@ pub const Options = struct {
     trust: fetch.Trust = .system,
     ssrf_policy: policy.SsrfPolicy = .{},
     enforce_ssrf: bool = true,
+    address_check: ?policy.AddressCheck = null,
     /// Application protocols to offer an `https` server, best first, such as
     /// `&.{ "h2", "http/1.1" }`. The names must outlive the connection.
     alpn_protocols: []const []const u8 = &.{},
@@ -126,8 +127,11 @@ pub const Connection = struct {
     }
 
     fn dial(io: Io, url: fetch.Url, options: Options) !net.Stream {
-        var candidates: fetch.Addresses = .{ .allowed = if (options.enforce_ssrf) options.ssrf_policy else null };
-        if (url.address()) |literal| candidates.add(literal) else try candidates.lookup(io, url);
+        var candidates: fetch.Addresses = .{
+            .allowed = if (options.enforce_ssrf) options.ssrf_policy else null,
+            .check = options.address_check,
+        };
+        if (url.address()) |literal| try candidates.add(literal) else try candidates.lookup(io, url);
         if (candidates.len == 0) return error.SsrfBlocked;
         return candidates.connect(io);
     }

@@ -23,6 +23,15 @@ pub const SsrfPolicy = struct {
     allow_rfc1918: bool = false,
 };
 
+/// Lets the caller decide which addresses may be reached. `check` runs for an
+/// IP literal and for each address of a resolved name, before anything is dialed.
+/// An error refuses the whole call and is returned from it, so one bad address
+/// among several refuses the name. `SsrfPolicy` applies in addition.
+pub const AddressCheck = struct {
+    ctx: ?*anyopaque = null,
+    check: *const fn (ctx: ?*anyopaque, address: std.Io.net.IpAddress) anyerror!void,
+};
+
 /// Post-DNS SSRF guard: returns true if the resolved IP must be blocked for
 /// untrusted outbound requests (loopback, private RFC 1918, CGNAT, link-local /
 /// cloud metadata 169.254.169.254, multicast, IPv6 ULA/loopback/link-local,

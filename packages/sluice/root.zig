@@ -86,6 +86,7 @@ pub const LoopbackMtlsHarness = pki.x509.LoopbackMtlsHarness;
 pub const CircuitBreaker = client.CircuitBreaker;
 pub const ConnectionPool = client.ConnectionPool;
 pub const SsrfPolicy = client.SsrfPolicy;
+pub const AddressCheck = client.AddressCheck;
 pub const Transport = client.Transport;
 pub const Upload = client.Upload;
 pub const ResponseSink = client.ResponseSink;

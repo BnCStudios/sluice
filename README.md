@@ -122,6 +122,9 @@ const reply = try sluice.fetch(io, gpa, "https://example.com/items?limit=2", .{
   server's own key only, never an intermediate's or root's.
 - Every resolved address is checked. Loopback and private networks fail with
   `SsrfBlocked` unless `ssrf_policy` allows them.
+- `address_check` adds a rule of the caller: a function that sees each address
+  before it is dialed. Its error refuses the whole call, also when other
+  addresses of the name are fine.
 - `.framing = .browser` accepts responses that browsers accept and that the
   default refuses: `Content-Length` repeated with one value or sent next to
   `Transfer-Encoding: chunked`, bytes after the end of the response, and 128

@@ -218,6 +218,7 @@ pub const FetchOptions = struct {
     /// explicit opt-in here or `enforce_ssrf = false`.
     ssrf_policy: policy.SsrfPolicy = .{},
     enforce_ssrf: bool = true,
+    address_check: ?policy.AddressCheck = null,
     /// `.browser` accepts responses with sloppy framing, as browsers do.
     framing: http_wire.FramingRules = .strict,
     /// Bounds name resolution, TCP connect and TLS handshake together. Zero
@@ -367,6 +368,7 @@ const Exchange = struct {
             .trust = self.options.trust,
             .ssrf_policy = self.options.ssrf_policy,
             .enforce_ssrf = self.options.enforce_ssrf,
+            .address_check = self.options.address_check,
             .alpn_protocols = &.{"http/1.1"},
             .min_tls_version = self.options.min_tls_version,
             .spki_pins = self.options.spki_pins,
@@ -524,11 +526,14 @@ const Exchange = struct {
 pub const Addresses = struct {
     /// Null permits every address.
     allowed: ?policy.SsrfPolicy,
+    check: ?policy.AddressCheck = null,
     items: [addresses_max]net.IpAddress = undefined,
     len: usize = 0,
 
-    /// Keeps the first `addresses_max` permitted addresses.
-    pub fn add(self: *Addresses, address: net.IpAddress) void {
+    /// Keeps the first `addresses_max` permitted addresses. Fails only with an
+    /// error of `check`.
+    pub fn add(self: *Addresses, address: net.IpAddress) anyerror!void {
+        if (self.check) |rule| try rule.check(rule.ctx, address);
         if (self.allowed) |ssrf_policy| {
             const ip: policy.IpAddr = switch (address) {
                 .ip4 => |a| .{ .v4 = a.bytes },
@@ -551,7 +556,7 @@ pub const Addresses = struct {
         while (queue.getOne(io)) |result| switch (result) {
             .address => |address| {
                 resolved = true;
-                self.add(address);
+                try self.add(address);
             },
             .canonical_name => {},
         } else |err| switch (err) {
