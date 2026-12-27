@@ -169,6 +169,7 @@ defer exchange.deinit();
 const head = try exchange.receiveHead(); // head.status, head.get("content-type")
 const body = exchange.reader().allocRemaining(gpa, .limited(1 << 20)) catch |err|
     return if (err == error.ReadFailed) exchange.cause().? else err;
+defer gpa.free(body);
 ```
 
 - `Options.http2` sets the SETTINGS values and their order, the first

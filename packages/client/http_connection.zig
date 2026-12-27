@@ -1378,12 +1378,13 @@ pub const Exchange = struct {
     pub fn write(self: *Exchange, bytes: []const u8) !void {
         if (self.request.body != .stream) return error.NoStreamedBody;
         var rest = bytes;
-        while (rest.len != 0) {
+        while (true) {
             const n = try self.await(struct {
                 bytes: []const u8,
 
                 fn ready(part: @This(), exchange: *Exchange) !?usize {
                     try exchange.checkUpload();
+                    if (part.bytes.len == 0) return 0;
                     const upload = &exchange.upload;
                     if (upload.left) |left| if (part.bytes.len > left) return error.BodyLengthMismatch;
                     const n = upload.put(part.bytes);
@@ -1394,6 +1395,7 @@ pub const Exchange = struct {
                 }
             }{ .bytes = rest }, error.WriteTimeout);
             rest = rest[n..];
+            if (rest.len == 0) return;
         }
     }
 
@@ -1423,6 +1425,7 @@ pub const Exchange = struct {
 
         owner.mutex.lockUncancelable(owner.io);
         defer owner.mutex.unlock(owner.io);
+        try self.checkTotal(now(owner.io));
         self.checkUpload() catch |err| {
             // The server had the whole body and has answered already.
             if (err != error.UploadStopped or !self.request_sent) return err;
@@ -1501,14 +1504,14 @@ pub const Exchange = struct {
         while (true) {
             const seen = self.signal.read();
             io.checkCancel() catch |err| return self.giveUp(err);
-            const time = now(io);
-            if (time >= self.total_at) return self.giveUp(error.TotalTimeout);
-            {
+            const time = blk: {
                 owner.mutex.lockUncancelable(io);
                 defer owner.mutex.unlock(io);
-                if (self.abandoned) return self.err.?;
+                const time = now(io);
+                try self.checkTotal(time);
                 if (try condition.ready(self)) |value| return value;
-            }
+                break :blk time;
+            };
             if (time >= until) return self.giveUp(timeout);
             self.signal.wait(io, seen, until) catch |err| return self.giveUp(err);
         }
@@ -1599,6 +1602,15 @@ pub const Exchange = struct {
     }
 
     // With the mutex held.
+
+    /// Every call that can fail comes here before it does anything, because the
+    /// connection cannot always end an expired exchange by itself.
+    fn checkTotal(self: *Exchange, time: i64) anyerror!void {
+        if (self.abandoned) return self.err.?;
+        if (time < self.total_at) return;
+        self.abandon(error.TotalTimeout);
+        return self.err.?;
+    }
 
     fn checkUpload(self: *const Exchange) !void {
         if (self.abandoned) return self.err.?;

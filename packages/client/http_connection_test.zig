@@ -1071,6 +1071,36 @@ test "a waiting call ends at the total limit while the writing task cannot act" 
     try testing.expectError(error.TotalTimeout, result);
 }
 
+test "an upload past its total limit cannot go on or end while the writing task cannot act" {
+    const Call = enum { finish, empty, part };
+    for (std.enums.values(Call)) |call| {
+        errdefer std.debug.print("{t}\n", .{call});
+        var resets: std.atomic.Value(u32) = .init(0);
+        const peer = try Peer(Silent).start(.{ .resets = &resets });
+        const connection = try http_connection.openAs(LostWakes.start(), gpa, peer.url("/"), local, .http2);
+        try LostWakes.hold(connection);
+        const exchange = try connection.start(.{ .method = "POST", .url = peer.url("/"), .body = .{ .stream = null }, .total_timeout_ms = 1_000 });
+        const before = exchange.write("");
+        const slept = pause(1_100);
+        const result = switch (call) {
+            .finish => exchange.finish(&.{}),
+            .empty => exchange.write(""),
+            .part => exchange.write("part"),
+        };
+        const ended = exchange.upload.ended;
+        const code = exchange.resetCode();
+        LostWakes.release(connection);
+        exchange.deinit();
+        connection.close();
+        try peer.finish();
+        try slept;
+        try before;
+        try testing.expectError(error.TotalTimeout, result);
+        try testing.expect(!ended);
+        try testing.expectEqual(.cancel, code.?);
+    }
+}
+
 test "one wakeup starts all waiting requests in order, and nobody goes ahead of them" {
     const Script = struct {
         gates: *[2]Io.Event,
