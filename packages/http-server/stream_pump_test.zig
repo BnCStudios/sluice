@@ -3656,3 +3656,109 @@ fn checkFullUpload(
     try t.expectEqual(0, app.aborts);
     try t.expectEqual(204, app.status.?);
 }
+
+// Real sockets on a virtual clock. The clock advances only after the client has
+// read a little and the server has seen a delivery, whatever the host's speed.
+fn checkSlowReader(stall_after: ?usize) !void {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const io = std.testing.io;
+    const round_ns = std.time.ns_per_s;
+    const idle_ns = 2 * round_ns;
+    const body = try std.testing.allocator.alloc(u8, 3 * 1024 * 1024);
+    defer std.testing.allocator.free(body);
+    for (body, 0..) |*b, i| b.* = @truncate(i % 251);
+
+    var listener = try core_io.os_driver.TcpListener.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 }, 8);
+    defer listener.close(io);
+    // Loopback's 64 KiB segments would hold back deliveries until the client has read that much.
+    try std.posix.setsockopt(listener.handle(), std.posix.IPPROTO.TCP, std.posix.TCP.MAXSEG, &std.mem.toBytes(@as(c_int, 1400)));
+    const pump = try std.testing.allocator.create(HttpPump(1, 8));
+    defer std.testing.allocator.destroy(pump);
+    try pump.initInPlace(io, .{ .idle_timeout_ns = idle_ns });
+    defer pump.deinit();
+    pump.setHttp1KeepAlive(true);
+    var client = try sendLiveRequest(listener.bound_addr, "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    defer client.close(io);
+    try std.posix.setsockopt(client.handle(), std.posix.SOL.SOCKET, std.posix.SO.RCVBUF, &std.mem.toBytes(@as(c_int, 32 * 1024)));
+
+    var now_ns: i64 = 0;
+    const slot = &pump.slots[0];
+    request: for (0..100) |_| {
+        pump.stepPoll(io, &listener, 20, now_ns);
+        while (pump.pollEvent()) |ev| {
+            if (ev != .http_request) continue;
+            // Fixes the queue's size, and so how long the tail takes to drain.
+            try std.posix.setsockopt(slot.fd, std.posix.SOL.SOCKET, std.posix.SO.SNDBUF, &std.mem.toBytes(@as(c_int, 200 * 1024)));
+            try pump.respond(ev.http_request.conn_id, &.{ .status = 200, .body = .{ .slice = body } });
+            break :request;
+        }
+    } else return error.RequestTimeout;
+
+    var received: usize = 0;
+    var saw_head = false;
+    var buf: [16 * 1024]u8 = undefined;
+    var written_ns: ?i64 = null;
+    while (received < (stall_after orelse body.len)) {
+        for (0..8) |_| pump.stepPoll(io, &listener, 0, now_ns);
+        if (!slot.active) return error.DrainingClientClosed;
+        if (written_ns == null and !slot.hasPendingTx()) written_ns = now_ns;
+
+        const deadline = std.Io.Clock.awake.now(io).nanoseconds + 5 * std.time.ns_per_s;
+        const target = @min(received + buf.len, body.len);
+        const before = core_io.poller.tcpDelivery(slot.fd) orelse return error.SkipZigTest;
+        while (received < target or
+            (before.pending and core_io.poller.tcpDelivery(slot.fd).?.delivered == before.delivered))
+        {
+            switch (client.recvNonBlocking(&buf)) {
+                .bytes => |n| {
+                    var data: []const u8 = buf[0..n];
+                    if (!saw_head) {
+                        data = data[(std.mem.indexOf(u8, data, "\r\n\r\n") orelse return error.SplitHead) + 4 ..];
+                        saw_head = true;
+                    }
+                    if (received + data.len > body.len) return error.ExtraBytes;
+                    try std.testing.expectEqualSlices(u8, body[received..][0..data.len], data);
+                    received += data.len;
+                },
+                .would_block => {
+                    if (std.Io.Clock.awake.now(io).nanoseconds > deadline) return error.DownloadStuck;
+                    try io.sleep(.fromMilliseconds(1), .awake);
+                },
+                .eof => return error.DrainingClientClosed,
+                .err => return error.ReadFailed,
+            }
+        }
+        // Once the client's kernel holds the rest, the server is idle.
+        if (before.pending) now_ns += round_ns;
+    }
+    if (stall_after == null) {
+        try std.testing.expectEqual(body.len, received);
+        // Without a tail this long the idle timeout was never at risk.
+        try std.testing.expect(now_ns - written_ns.? > idle_ns);
+    } else {
+        try std.testing.expect(slot.hasPendingTx());
+    }
+
+    // The peer's kernel may still take a little more into its receive buffer.
+    const step_ns = idle_ns / 50;
+    var moved_ns = slot.send_progress.moved_ns;
+    for (0..500) |_| {
+        now_ns += step_ns;
+        pump.stepPoll(io, &listener, 0, now_ns);
+        if (!slot.active) break;
+        moved_ns = slot.send_progress.moved_ns;
+        try io.sleep(.fromMilliseconds(5), .awake);
+    } else return error.QuietPeerKeptOpen;
+    // A fully delivered response does not restart the wait, so it may end sooner.
+    if (stall_after != null) try std.testing.expect(now_ns - moved_ns >= idle_ns);
+    try std.testing.expect(now_ns - moved_ns < idle_ns + step_ns);
+    try std.testing.expectEqual(CloseReason.idle_timeout, pump.pollEvent().?.closed.reason);
+}
+
+test "HttpPump stays open while a multi-megabyte response drains slower than the idle timeout" {
+    try checkSlowReader(null);
+}
+
+test "HttpPump closes a stalled download one idle timeout after its last delivery" {
+    try checkSlowReader(1024 * 1024);
+}

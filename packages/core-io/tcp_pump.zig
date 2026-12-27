@@ -18,6 +18,7 @@ pub const tcp_chunk_bytes_max: u32 = 4096;
 pub const tx_buf_bytes: u32 = 16 * 1024;
 
 pub const TcpPumpConfig = struct {
+    /// On Linux, a peer still receiving queued output is not idle.
     idle_timeout_ns: i64 = 5_000_000_000,
     /// Absolute connection lifetime ceiling in nanoseconds (`0` disables, default).
     /// When positive, evicts slow-drip peers even when bytes keep arriving within `idle_timeout_ns`.
@@ -69,6 +70,7 @@ pub fn TcpPump(comptime max_conns: u32, comptime max_events: u32) type {
             close_reason: CloseReason = .app_closed,
             opened_ns: i64 = 0,
             last_activity_ns: i64 = 0,
+            send_progress: core_io.SendProgress = .{},
             tx_buf: [tx_buf_bytes]u8 = @splat(0),
             tx_off: u32 = 0,
             tx_len: u32 = 0,
@@ -108,6 +110,7 @@ pub fn TcpPump(comptime max_conns: u32, comptime max_events: u32) type {
                 slot.close_reason = .app_closed;
                 slot.opened_ns = 0;
                 slot.last_activity_ns = 0;
+                slot.send_progress = .{};
                 slot.tx_off = 0;
                 slot.tx_len = 0;
             }
@@ -379,7 +382,14 @@ pub fn TcpPump(comptime max_conns: u32, comptime max_events: u32) type {
                 const idx: usize = (start + offset) % max_conns;
                 const slot = &self.slots[idx];
                 if (!slot.active) continue;
-                if ((now_ns -| slot.last_activity_ns) >= self.cfg.idle_timeout_ns) {
+                const quiet_ns = now_ns -| slot.last_activity_ns;
+                const sample_ns = @divTrunc(self.cfg.idle_timeout_ns, core_io.SendProgress.samples_per_idle);
+                const expired = quiet_ns >= self.cfg.idle_timeout_ns;
+                const gap_ns = if (expired) 0 else sample_ns;
+                const draining = quiet_ns >= sample_ns and slot.send_progress.sample(slot.fd, now_ns, gap_ns) and
+                    (slot.send_progress.pending or slot.hasPendingTx());
+                if (draining) slot.last_activity_ns = now_ns;
+                if (expired and !draining) {
                     const reason = if (slot.close_after_flush) slot.close_reason else .idle_timeout;
                     self.releaseSlot(slot, true, reason);
                     self.rr_cursor = @intCast((idx + 1) % max_conns);
@@ -525,6 +535,7 @@ pub fn TcpPump(comptime max_conns: u32, comptime max_events: u32) type {
                                     made_progress = true;
                                     slot.tx_off += @intCast(wn);
                                     slot.last_activity_ns = now_ns;
+                                    slot.send_progress.wrote(wn, now_ns);
                                     if (slot.tx_off == slot.tx_len) {
                                         slot.tx_off = 0;
                                         slot.tx_len = 0;
@@ -1339,4 +1350,57 @@ test "TcpPump.initInPlace initializes 1024-connection pump on a normal thread st
     }.entry, .{&worker_err});
     t.join();
     if (worker_err) |e| return e;
+}
+
+test "TcpPump keeps a draining peer past the idle timeout and closes it one timeout after it stops" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const io = std.testing.io;
+    const idle_ns = 1000;
+    var listener = try os_driver.TcpListener.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 }, 8);
+    defer listener.close(io);
+    var pump = TcpPump(1, 4).init(.{ .idle_timeout_ns = idle_ns });
+    defer pump.deinit();
+    var peer = try connectTestPeer(io, listener.bound_addr);
+    defer peer.close(io);
+    try setTestSocketOption(peer.handle(), .small_rx);
+    try std.testing.expect(peer.setNonBlocking());
+    pump.stepPoll(io, &listener, 1000, 0);
+    const cid = pump.pollEvent().?.connected.conn_id;
+    const slot = &pump.slots[0];
+
+    const chunk: [tx_buf_bytes]u8 = @splat(0xA5);
+    while (!slot.hasPendingTx()) {
+        try pump.send(cid, &chunk);
+        pump.stepPoll(io, &listener, 0, 0);
+    }
+
+    // Only `tick` runs, so nothing is written while the peer drains the queue.
+    var now_ns: i64 = 0;
+    var buf: [16 * 1024]u8 = undefined;
+    for (0..4) |_| {
+        const before = (poller.tcpDelivery(slot.fd) orelse return error.SkipZigTest).delivered;
+        const start = std.Io.Clock.awake.now(io).nanoseconds;
+        while (poller.tcpDelivery(slot.fd).?.delivered == before) {
+            if (std.Io.Clock.awake.now(io).nanoseconds - start > 5 * std.time.ns_per_s) return error.QueueStuck;
+            switch (poller.recvNonBlocking(peer.handle(), &buf)) {
+                .bytes => {},
+                .would_block => try io.sleep(.fromMilliseconds(1), .awake),
+                else => return error.ReadFailed,
+            }
+        }
+        now_ns += idle_ns;
+        try std.testing.expectEqual(0, pump.tick(now_ns));
+    }
+
+    // The peer's kernel may still take a little more into its receive buffer.
+    const step_ns = idle_ns / 50;
+    var moved_ns = slot.send_progress.moved_ns;
+    for (0..500) |_| {
+        now_ns += step_ns;
+        if (pump.tick(now_ns) == 1) break;
+        moved_ns = slot.send_progress.moved_ns;
+        try io.sleep(.fromMilliseconds(5), .awake);
+    } else return error.StalledPeerKeptOpen;
+    try std.testing.expect(now_ns - moved_ns >= idle_ns and now_ns - moved_ns < idle_ns + step_ns);
+    try std.testing.expectEqual(CloseReason.idle_timeout, pump.pollEvent().?.closed.reason);
 }

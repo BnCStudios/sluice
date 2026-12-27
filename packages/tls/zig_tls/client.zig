@@ -19,6 +19,7 @@ const Handshake = handshake.Handshake;
 const Message = handshake.Message;
 const NamedGroup = types.NamedGroup;
 const Session = session_file.Session;
+const SignatureScheme = types.SignatureScheme;
 
 /// Larger tickets are not offered, so that every ClientHello can be encoded.
 const ticket_offer_max = 32 * 1024;
@@ -454,9 +455,16 @@ fn chooseClientScheme(c: *Connection, hs: *Handshake, peer: codec.List16) void {
     hs.certificate_scheme = handshake.chooseScheme(c, credential, c.version.?, hs.peer_schemes[0..hs.peer_schemes_count]);
 }
 
+/// Keeps each known scheme once, wherever it stands in the list.
 pub fn storePeerSchemes(hs: *Handshake, list: codec.List16) void {
-    hs.peer_schemes_count = @min(list.count(), hs.peer_schemes.len);
-    for (hs.peer_schemes[0..hs.peer_schemes_count], 0..) |*scheme, i| scheme.* = @fromBackingInt(list.at(i));
+    hs.peer_schemes_count = 0;
+    for (0..list.count()) |i| {
+        const scheme: SignatureScheme = @fromBackingInt(list.at(i));
+        if (handshake.authenticationOf(scheme) == null) continue;
+        if (std.mem.findScalar(SignatureScheme, hs.peer_schemes[0..hs.peer_schemes_count], scheme) != null) continue;
+        hs.peer_schemes[hs.peer_schemes_count] = scheme;
+        hs.peer_schemes_count += 1;
+    }
 }
 
 fn receiveCertificateRequest13(c: *Connection, hs: *Handshake, m: Message) Error!void {

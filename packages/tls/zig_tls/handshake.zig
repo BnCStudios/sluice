@@ -66,6 +66,8 @@ pub const Message = struct {
     }
 };
 
+/// How many schemes `authenticationOf` knows.
+const known_schemes = std.enums.values(SignatureScheme).len;
 pub const shares_max = 4;
 const sent_extensions_max = 24;
 
@@ -127,7 +129,7 @@ pub const Handshake = struct {
     /// The first ClientHello had a key we would have taken, so the second one
     /// has no reason to leave it out.
     first_hello_resumed: bool = false,
-    peer_schemes: [64]SignatureScheme = undefined,
+    peer_schemes: [known_schemes]SignatureScheme = undefined,
     peer_schemes_count: usize = 0,
     skip_early_data: usize = 0,
     ticket_plaintext: []u8 = &.{},

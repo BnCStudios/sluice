@@ -81,6 +81,9 @@ pub const Job = struct {
     streaming: bool = false,
     clock: enum { legacy, queued, dispatched } = .legacy,
     deadline: i64,
+    // What the client may be holding up: only bytes it was already sent, or also
+    // more from the origin that waits for room.
+    client_wait: enum { none, delivery, room } = .none,
     // Progress refreshes the inactivity timer only. The absolute admission
     // deadline also covers pending jobs, nonblocking connects and reuse.
     total_deadline: i64,
@@ -93,6 +96,23 @@ pub const Job = struct {
 
     fn effectiveDeadline(self: *const Job) i64 {
         return @min(self.deadline, self.total_deadline);
+    }
+
+    // While the client holds up the response, inactivity is measured from the
+    // last bytes it took. A client that stopped reading still expires.
+    fn expired(self: *Job, now: i64, handoff: anytype) bool {
+        if (self.client_wait != .none and now < self.total_deadline) {
+            const HandoffT = if (@typeInfo(@TypeOf(handoff)) == .pointer) std.meta.Child(@TypeOf(handoff)) else @TypeOf(handoff);
+            if (comptime @hasDecl(HandoffT, "clientMovedNs")) {
+                const idle_ns = if (self.response_status == 101) tunnel_idle_timeout_ns else self.timeouts.idle_ns;
+                // Regular samples date a stall by when it began, not by when it is noticed.
+                const gap_ns = if (now >= self.deadline) 0 else @divTrunc(idle_ns, core_io.SendProgress.samples_per_idle);
+                if (handoff.clientMovedNs(self, now, gap_ns)) |moved| {
+                    self.deadline = @max(self.deadline, moved +| idle_ns);
+                }
+            }
+        }
+        return now >= self.effectiveDeadline();
     }
 
     fn dispatch(self: *Job, now: i64) void {
@@ -452,6 +472,24 @@ const UpstreamConn = struct {
         }
         if (!wake.read and !wake.write) return null;
         return wake;
+    }
+
+    fn clientWait(self: *const UpstreamConn, job: *const Job, now: i64, handoff: anytype) @FieldType(Job, "client_wait") {
+        // What a tunnel last sent may still be on its way when both sides fall silent.
+        if (self.phase == .tunneling) return .delivery;
+        if (!self.stream_started or handoff.canPush(job)) return .none;
+        // Other streams can fill the connection too, so look for bytes of this one.
+        if (self.h2c) |client| return if (client.rxPending().len > 0) .room else .delivery;
+        if (self.raw_off < self.raw_len or self.dec_off < self.dec_len) return .room;
+        // Unread bytes only matter to a job that is about to expire.
+        if (job.deadline -| now > @divTrunc(job.timeouts.idle_ns, 4)) return .delivery;
+        const fd = self.fd orelse return .delivery;
+        return switch (core_io.poller.peekNonBlocking(fd)) {
+            .bytes => .room,
+            // The end of the stream completes a response only without other framing.
+            .eof => if (self.frame.mode == .eof) .room else .delivery,
+            .would_block, .err => .delivery,
+        };
     }
 
     // Only skip a read when no buffered work can make progress on this tick.
@@ -1655,6 +1693,7 @@ pub const Scheduler = struct {
             const job = &entry.*.?;
             job.ev = ev;
             job.retried = false;
+            job.client_wait = .none;
             job.loan_declined = false;
             job.streaming = route.streaming;
             job.generation = generation;
@@ -1852,7 +1891,7 @@ pub const Scheduler = struct {
                 const job = &lane.pending[i].?;
                 if (!handoff.live(job.ev)) {
                     lane.abandon(i, handoff, .canceled);
-                } else if (now >= job.effectiveDeadline()) {
+                } else if (job.expired(now, handoff)) {
                     lane.abandon(i, handoff, .{ .failed = 504 });
                 }
             }
@@ -1907,6 +1946,7 @@ pub const Scheduler = struct {
                     lane.abandon(i, handoff, .{ .failed = upstreamStatus(err) });
                     continue;
                 };
+                job.client_wait = if (done) .none else conn.clientWait(job, now, handoff);
                 if (done) {
                     const HandoffT = if (@typeInfo(@TypeOf(handoff)) == .pointer) std.meta.Child(@TypeOf(handoff)) else @TypeOf(handoff);
                     if (conn.frame.mode == .tunnel) {
@@ -3396,6 +3436,179 @@ test "Scheduler refreshes inactivity deadline during active streaming and aborts
     try std.testing.expect(!sched.busy());
 }
 
+test "a blocked response waits for room only with origin bytes or a valid end to read" {
+    const t = std.testing;
+    const Blocked = struct {
+        fn canPush(_: @This(), _: *const Job) bool {
+            return false;
+        }
+    };
+    var listener = try core_io.os_driver.TcpListener.bind(t.io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 }, 1);
+    defer listener.close(t.io);
+    var stream = try core_io.os_driver.TcpStream.connect(t.io, listener.bound_addr);
+    defer stream.close(t.io);
+    var origin = try listener.accept(t.io);
+    var open = true;
+    defer if (open) origin.close(t.io);
+
+    var job: Job = undefined;
+    job.timeouts = .{ .connect_ns = 100, .idle_ns = 100, .explicit_idle = false };
+    job.deadline = 100;
+    var conn = UpstreamConn{ .fd = stream.handle(), .phase = .reading, .stream_started = true };
+    conn.frame.mode = .fixed;
+    try t.expectEqual(.delivery, conn.clientWait(&job, 90, Blocked{}));
+    try origin.writeAll(t.io, "x");
+    try waitForPeek(stream.handle(), .bytes);
+    try t.expectEqual(.delivery, conn.clientWait(&job, 10, Blocked{}));
+    try t.expectEqual(.room, conn.clientWait(&job, 90, Blocked{}));
+    var byte: [1]u8 = undefined;
+    try t.expectEqual(1, try stream.read(t.io, &byte));
+    origin.close(t.io);
+    open = false;
+    try waitForPeek(stream.handle(), .eof);
+    try t.expectEqual(.delivery, conn.clientWait(&job, 90, Blocked{}));
+    conn.frame.mode = .eof;
+    try t.expectEqual(.room, conn.clientWait(&job, 90, Blocked{}));
+}
+
+fn waitForPeek(fd: core_io.poller.SocketHandle, want: std.meta.Tag(core_io.poller.ReadOutcome)) !void {
+    for (0..1000) |_| {
+        if (core_io.poller.peekNonBlocking(fd) == want) return;
+        try std.testing.io.sleep(.fromMilliseconds(1), .awake);
+    }
+    return error.OriginSilent;
+}
+
+test "Scheduler measures a blocked response from the client's last progress and still ends a stalled one" {
+    const Driver = struct {
+        reads: usize = 0,
+
+        fn start(_: *@This(), _: *Lane, conn: *UpstreamConn, index: usize, now: i64) !void {
+            conn.resetTransfer(index, now);
+            conn.phase = .reading;
+        }
+        fn prepareRead(_: *@This(), _: *Lane, _: *UpstreamConn, _: *const Job) !bool {
+            return true;
+        }
+        fn send(_: *@This(), _: *Lane, _: *UpstreamConn, data: []const u8) SendOutcome {
+            return .{ .bytes = data.len };
+        }
+        fn recv(self: *@This(), _: *Lane, _: *UpstreamConn, dst: []u8) RecvOutcome {
+            const reply = "HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\naaa";
+            defer self.reads += 1;
+            if (self.reads > 0) return .would_block;
+            @memcpy(dst[0..reply.len], reply);
+            return .{ .bytes = reply.len };
+        }
+    };
+    const Handoff = struct {
+        room: bool = false,
+        moved: ?i64 = null,
+        asked: i64 = 0,
+        gap: i64 = 0,
+        wait: @FieldType(Job, "client_wait") = .none,
+        aborted: bool = false,
+
+        fn live(_: *@This(), _: Event) bool {
+            return true;
+        }
+        fn beginStream(_: *@This(), _: *const Job, _: ResponseHead) !void {}
+        fn readRequestBody(_: *@This(), _: *const Job, _: []u8) http.stream_pump.RequestBodyRead {
+            return .eof;
+        }
+        fn canPush(self: *@This(), _: *const Job) bool {
+            return self.room;
+        }
+        pub fn clientMovedNs(self: *@This(), job: *const Job, now: i64, min_gap: i64) ?i64 {
+            self.gap = min_gap;
+            self.wait = job.client_wait;
+            self.asked = now;
+            return self.moved;
+        }
+        fn pushBody(self: *@This(), _: *const Job, data: []const u8) !usize {
+            return if (self.room) data.len else 0;
+        }
+        fn finishStream(_: *@This(), _: *const Job) void {}
+        fn abortStream(self: *@This(), _: *const Job) void {
+            self.aborted = true;
+        }
+        fn complete(_: *@This(), _: *const Job, _: Result) void {}
+    };
+    const t = std.testing;
+    const s = try t.allocator.create(Scheduler);
+    defer t.allocator.destroy(s);
+    s.* = .{ .timeout_ns = 100, .connect_timeout_ns = 100 };
+    var route = http.proxy.ProxyRoute{ .upstream_port = 8099 };
+    try route.upstream_host.set("127.0.0.1");
+    try route.path_prefix.set("/");
+    const gen: [34]u8 = @splat(0);
+    const raw = "GET / HTTP/1.1\r\nHost: test\r\n\r\n";
+    const ev = Event{ .conn_id = 1, .slot_idx = 0, .raw_len = raw.len, .now_ns = 0 };
+    const admission: Admission = .{ .started = .{ .nanoseconds = 0 }, .epoch_ns = 0 };
+
+    const Case = enum { draining, never_drains, flow_blocked, origin_silent, other_stream, total_deadline };
+    for (std.enums.values(Case)) |case| {
+        var driver = Driver{};
+        var h = Handoff{};
+        defer s.deinit(&h);
+        route.timeout_ms = null;
+        try s.submit(&route, gen, ev, .GET, raw, null, false, admission);
+        for (&s.lanes) |*lane| {
+            var live = lane.occupied.iterator(.{});
+            while (live.next()) |i| {
+                if (case == .total_deadline) lane.pending[i].?.total_deadline = 150;
+            }
+        }
+        s.tickWith(10, gen, &driver, &h);
+        switch (case) {
+            .draining, .total_deadline => {
+                // The client took bytes at 90, so the wait restarts there.
+                h.moved = 90;
+                s.tickWith(110, gen, &driver, &h);
+                try t.expect(!h.aborted);
+                h.moved = 140;
+                s.tickWith(if (case == .draining) 190 else 150, gen, &driver, &h);
+                try t.expectEqual(case == .total_deadline, h.aborted);
+                if (case == .total_deadline) continue;
+                s.tickWith(239, gen, &driver, &h);
+                try t.expect(!h.aborted);
+                s.tickWith(240, gen, &driver, &h);
+            },
+            .never_drains => {
+                h.moved = 10;
+                s.tickWith(30, gen, &driver, &h);
+                try t.expectEqual(30, h.asked);
+                try t.expectEqual(.room, h.wait);
+                try t.expectEqual(100 / core_io.SendProgress.samples_per_idle, h.gap);
+                s.tickWith(109, gen, &driver, &h);
+                try t.expect(!h.aborted);
+                s.tickWith(110, gen, &driver, &h);
+                try t.expectEqual(0, h.gap);
+            },
+            .flow_blocked => s.tickWith(110, gen, &driver, &h),
+            .origin_silent => {
+                // The client is ready, so its progress cannot excuse the origin.
+                h.room = true;
+                s.tickWith(20, gen, &driver, &h);
+                h.moved = 119;
+                s.tickWith(120, gen, &driver, &h);
+            },
+            .other_stream => {
+                // The client took all of this response. Another one fills the connection.
+                h.room = true;
+                s.tickWith(20, gen, &driver, &h);
+                h.room = false;
+                s.tickWith(30, gen, &driver, &h);
+                s.tickWith(119, gen, &driver, &h);
+                try t.expectEqual(.delivery, h.wait);
+                try t.expect(!h.aborted);
+                s.tickWith(120, gen, &driver, &h);
+            },
+        }
+        try t.expect(h.aborted);
+    }
+}
+
 test "route body ceiling checks declared and buffered bytes before dialing and cannot loosen on rematch" {
     const t = std.testing;
     const s = try t.allocator.create(Scheduler);
@@ -4128,6 +4341,7 @@ test "origin_queue upgrades allow_websocket routes on valid 101, relays bidirect
         client_in_off: usize = 0,
         client_in_len: usize = 0,
         client_eof: bool = false,
+        moved_ns: ?i64 = null,
 
         pub fn live(self: *@This(), _: Event) bool {
             return self.live_flag;
@@ -4157,6 +4371,9 @@ test "origin_queue upgrades allow_websocket routes on valid 101, relays bidirect
         }
         pub fn canWriteTunnel(_: *@This(), _: *const Job) bool {
             return true;
+        }
+        pub fn clientMovedNs(self: *@This(), _: *const Job, _: i64, _: i64) ?i64 {
+            return self.moved_ns;
         }
         pub fn writeTunnelBytes(self: *@This(), _: *const Job, data: []const u8) !usize {
             const avail = self.down_bytes.len - self.down_len;
@@ -4238,10 +4455,15 @@ test "origin_queue upgrades allow_websocket routes on valid 101, relays bidirect
         const cli_n = try pair.endpoint(.b).read(&from_cli);
         try std.testing.expectEqualStrings("FROM-CLI-1", from_cli[0..cli_n]);
 
+        // Both sides are silent, but the client was still receiving a while ago.
+        handoff.moved_ns = 1_000 + tunnel_idle_timeout_ns;
+        sched.tickWith(2_000 + tunnel_idle_timeout_ns, gen, &driver, &handoff);
+        try std.testing.expect(!handoff.tunnel_aborted);
+
         // Upstream sends more bytes then closes cleanly.
         _ = try pair.endpoint(.b).write("-MORE");
         pair.endpoint(.b).shutdownWrite();
-        sched.tickWith(3_000, gen, &driver, &handoff);
+        sched.tickWith(3_000 + tunnel_idle_timeout_ns, gen, &driver, &handoff);
         try std.testing.expect(handoff.tunnel_finished);
         try std.testing.expectEqualStrings("COALESCED-UP-MORE", handoff.down_bytes[0..handoff.down_len]);
         try std.testing.expect(!sched.busy());

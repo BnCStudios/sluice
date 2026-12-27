@@ -45,15 +45,12 @@ pub const Extensions = struct {
     /// names no alert for a duplicate, so `duplicate` follows AWS-LC, which
     /// has two.
     pub fn parse(bytes: []const u8, duplicate: Error) Error!Extensions {
-        // One bit per code point keeps a hello full of extensions linear.
-        var seen: [65536 / 8]u8 = @splat(0);
+        var seen: codec.Set16 = .{};
         var r = Reader.init(bytes);
         while (!r.empty()) {
             const kind = try r.int(u16);
             _ = try r.vector(u16);
-            const bit = @as(u8, 1) << @as(u3, @truncate(kind));
-            if (seen[kind >> 3] & bit != 0) return duplicate;
-            seen[kind >> 3] |= bit;
+            if (!seen.insert(kind)) return duplicate;
         }
         return .{ .bytes = bytes };
     }
@@ -129,24 +126,15 @@ pub const KeyShare = struct { group: types.NamedGroup, public: []const u8 };
 pub const KeyShares = struct {
     bytes: []const u8,
 
-    /// Far more groups than are registered.
-    const entries_max = 64;
-
     fn read(r: *Reader) Error!KeyShares {
         const bytes = try r.vector(u16);
         var list = Reader.init(bytes);
-        while (!list.empty()) _ = try keyShare(&list);
-        // Quadratic, so the number of entries is bounded.
-        var outer = Reader.init(bytes);
-        var seen: usize = 0;
-        while (!outer.empty()) : (seen += 1) {
-            if (seen == entries_max) return error.IllegalParameter;
-            const share = try keyShare(&outer);
-            var later = outer;
-            while (!later.empty()) {
-                if ((try keyShare(&later)).group == share.group) return error.IllegalParameter;
-            }
+        var seen: codec.Set16 = .{};
+        var duplicate = false;
+        while (!list.empty()) {
+            if (!seen.insert(@backingInt((try keyShare(&list)).group))) duplicate = true;
         }
+        if (duplicate) return error.IllegalParameter;
         return .{ .bytes = bytes };
     }
 
