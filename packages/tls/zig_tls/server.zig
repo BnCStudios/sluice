@@ -595,8 +595,13 @@ fn serve12(c: *Connection, hs: *Handshake, m: Message, hello: *const ClientHello
     const group = chooseGroup(c, .tls1_2, groups) orelse return error.HandshakeFailure;
     const credential = hs.selection.credential orelse return error.HandshakeFailure;
     if (credential.chain.len == 0) return error.HandshakeFailure;
+    // The suite first, like libssl: it decides which reason a failure gets.
+    const authentication: types.Tls12Authentication = switch (credential.key_type) {
+        .rsa, .rsa_pss => .rsa,
+        .ecdsa_p256, .ecdsa_p384, .ecdsa_p521, .ed25519 => .ecdsa,
+    };
+    const suite = chooseSuite(c, hello, cfg.tls12_suites, authentication) orelse return error.HandshakeFailure;
     const scheme = handshake.chooseScheme(c, credential, .tls1_2, hs.peer_schemes[0..hs.peer_schemes_count]) orelse return error.NoCommonSignatureScheme;
-    const suite = chooseSuite(c, hello, cfg.tls12_suites, handshake.authenticationOf(scheme)) orelse return error.HandshakeFailure;
     hs.suite = suite;
     c.suite = suite;
     c.group = group;

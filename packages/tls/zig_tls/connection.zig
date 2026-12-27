@@ -105,6 +105,8 @@ pub const Connection = struct {
     empty_records: u8 = 0,
     warning_alerts: u8 = 0,
     key_updates: u16 = 0,
+    /// What the next `handshake` has to say about CRYPTO data already refused.
+    crypto_fault: ?Error = null,
     /// A KeyUpdate of ours that is still in `out`, untouched. It also answers
     /// every request that arrives before it leaves, which bounds the replies.
     key_update_queued: enum { none, plain, requesting } = .none,
@@ -262,6 +264,7 @@ pub const Connection = struct {
     }
 
     fn advance(c: *Connection) Error!Status {
+        if (c.crypto_fault) |err| return err;
         while (c.hs) |hs| {
             if (c.output().len != 0) return .want_write;
             if (hs.state == .client_start) {
@@ -403,8 +406,9 @@ pub const Connection = struct {
         if (level != c.read_level) return error.UnexpectedMessage;
         if (data.len == 0) return;
         if (data.len > c.cryptoMax(level) -| c.pendingHandshake().len) return error.MessageTooLong;
+        if (c.crypto_fault != null) return;
         c.checkIncoming(data) catch |err| {
-            c.fail(err) catch {};
+            c.crypto_fault = err;
             return;
         };
         c.appendHandshake(data) catch |err| return c.fail(err);
@@ -668,7 +672,7 @@ pub const Connection = struct {
             .server12_wait_client_key_exchange => kind == .client_key_exchange,
             .client12_wait_change_cipher_spec, .server12_wait_change_cipher_spec => false,
         };
-        if (!expected) return error.UnexpectedMessage;
+        if (!expected) return unexpected(length);
         const most = switch (kind) {
             .certificate, .certificate_request, .new_session_ticket => c.largeMessageMax(),
             else => limits.handshake_message_max,
@@ -676,12 +680,17 @@ pub const Connection = struct {
         if (length > most) return error.MessageTooLong;
     }
 
+    /// A size that no message of any kind may have says more than the kind.
+    fn unexpected(length: usize) Error {
+        return if (length > limits.handshake_message_max) error.MessageTooLong else error.UnexpectedMessage;
+    }
+
     /// The same once the handshake is over.
     fn checkLateHeader(c: *const Connection, kind: types.HandshakeType, length: usize) Error!void {
         const from_server = c.config.role == .client;
         if (c.version == .tls1_2) {
-            if (!from_server) return if (kind == .client_hello) error.NoRenegotiation else error.UnexpectedMessage;
-            if (kind != .hello_request) return error.UnexpectedMessage;
+            if (!from_server) return if (kind == .client_hello) error.NoRenegotiation else unexpected(length);
+            if (kind != .hello_request) return unexpected(length);
             if (length != 0) return error.DecodeError;
             return;
         }
@@ -689,7 +698,7 @@ pub const Connection = struct {
             if (length > c.largeMessageMax()) return error.MessageTooLong;
             return;
         }
-        if (kind != .key_update or c.config.quic != null) return error.UnexpectedMessage;
+        if (kind != .key_update or c.config.quic != null) return unexpected(length);
         if (length != 1) return error.DecodeError;
     }
 
@@ -751,7 +760,7 @@ pub const Connection = struct {
             // alert with. All that anyone gains by forging one is to end a
             // connection it could cut anyway.
             const body = bytes[limits.record_header..];
-            if (body.len != 2) return error.DecodeError;
+            if (body.len != 2) return error.BadAlert;
             c.alert_received = @fromBackingInt(body[1]);
             return error.PeerAlert;
         }

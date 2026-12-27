@@ -46,6 +46,8 @@ const End = struct {
         const end = of(ssl);
         // Both sides get the key for sending first.
         if (std.mem.allEqual(u8, &end.write_secrets[level], 0)) return 0;
+        // A server's flight is out before the answer can come.
+        if (Ssl.from(ssl).role == .server and end.flushes == 0) return 0;
         return keep(&end.read_secrets, level, secret, length);
     }
 

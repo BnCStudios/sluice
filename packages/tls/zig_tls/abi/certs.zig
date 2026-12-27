@@ -294,7 +294,10 @@ pub const Certs = struct {
         // that is still better than nothing.
         var wider = offer;
         wider.peer_groups = null;
-        return certs.anyFit(wider) orelse certs.own();
+        if (certs.anyFit(wider)) |kind| return kind;
+        // The handshake fails, for want of a scheme if there is a suite.
+        wider.any_scheme = offer.tls12_suites != null;
+        return (if (wider.any_scheme) certs.anyFit(wider) else null) orelse certs.own();
     }
 
     fn anyFit(certs: *const Certs, offer: Offer) ?Kind {
@@ -323,7 +326,7 @@ pub const Certs = struct {
                 if (!contains16(groups, @backingInt(group))) continue;
             };
             if (!algorithm.fits(key, offer.tls12_suites == null)) continue;
-            if (contains16(offer.peer_schemes, @backingInt(scheme))) return algorithm.kind;
+            if (offer.any_scheme or contains16(offer.peer_schemes, @backingInt(scheme))) return algorithm.kind;
         }
         return null;
     }
@@ -352,6 +355,8 @@ pub const Offer = struct {
     /// certificate too (RFC 8422 section 5.1). Null when the client sent none,
     /// which is no limit, and in TLS 1.3, where the scheme names the curve.
     peer_groups: ?[]const u8 = null,
+    /// Leaves `peer_schemes` out of account.
+    any_scheme: bool = false,
     /// Null stands for `signing_order`.
     our_schemes: ?[]const SignatureScheme = null,
     /// Null in TLS 1.3, whose suites do not depend on the certificate.
@@ -637,6 +642,8 @@ test "the server picks a certificate that suits the client" {
     try std.testing.expectEqual(.rsa, certs.chooseForClient(.{ .peer_schemes = all, .peer_groups = "\x00\x1d\x00\x18", .tls12_suites = both }));
     try std.testing.expectEqual(.ecc, certs.chooseForClient(.{ .peer_schemes = all, .peer_groups = "\x00\x1d\x00\x17", .tls12_suites = both }));
     try std.testing.expectEqual(.ecc, certs.chooseForClient(.{ .peer_schemes = "\x04\x03", .peer_groups = "\x00\x1d", .tls12_suites = both }));
+    // The client can only do ECDSA suites but verifies only RSA.
+    try std.testing.expectEqual(.ecc, certs.chooseForClient(.{ .peer_schemes = "\x08\x04", .tls12_suites = .{ .ours = &.{ ecdsa_suite, rsa_suite }, .theirs = &.{ecdsa_suite} } }));
     // Nothing in common: the one set last.
     try std.testing.expectEqual(.rsa, certs.chooseForClient(.{ .peer_schemes = "\x08\x07" }));
 }

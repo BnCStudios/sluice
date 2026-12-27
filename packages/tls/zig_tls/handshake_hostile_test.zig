@@ -1445,7 +1445,7 @@ test "a failed connection repeats its first error whatever is called" {
 test "a cleartext alert that answers the server hello is read strictly" {
     const id = try Identity.create(.ed25519, "server");
     defer id.destroy();
-    for ([_][]const u8{ "\x15\x03\x03\x00\x02\x02\x28", "\x15\x03\x03\x00\x01\x02", "\x15\x03\x03\x00\x03\x02\x28\x00" }, [_]Error{ error.PeerAlert, error.DecodeError, error.DecodeError }) |bytes, want| {
+    for ([_][]const u8{ "\x15\x03\x03\x00\x02\x02\x28", "\x15\x03\x03\x00\x01\x02", "\x15\x03\x03\x00\x03\x02\x28\x00" }, [_]Error{ error.PeerAlert, error.BadAlert, error.BadAlert }) |bytes, want| {
         const p = try Pair.create(id);
         defer p.destroy();
         try stopAt(p, .hello_sent);

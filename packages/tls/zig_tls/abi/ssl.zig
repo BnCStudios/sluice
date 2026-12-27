@@ -466,12 +466,15 @@ pub const Ssl = struct {
         defer ssl.busy = false;
         const status = try ssl.connection.handshake();
         if (ssl.connection.askedForNoCertificate()) ssl.asked_for_none = true;
-        if (ssl.unflushed) {
-            ssl.unflushed = false;
-            const flushFlight = ssl.quic_method.?.flush_flight orelse return error.InternalError;
-            if (flushFlight(ssl.handle()) != 1) return callbackFailed();
-        }
+        try ssl.flushFlight();
         return status;
+    }
+
+    fn flushFlight(ssl: *Ssl) Error!void {
+        if (!ssl.unflushed) return;
+        ssl.unflushed = false;
+        const callback = ssl.quic_method.?.flush_flight orelse return error.InternalError;
+        if (callback(ssl.handle()) != 1) return callbackFailed();
     }
 
     // QUIC.
@@ -1323,6 +1326,8 @@ fn installSecretHook(ptr: *anyopaque, level: types.EncryptionLevel, direction: t
         .write => ssl.quic_method.?.set_write_secret,
     }) orelse return error.InternalError;
     const cipher = suites.find(suite) orelse return error.InternalError;
+    // A server's flight goes out before it can expect an answer.
+    if (ssl.role == .server and direction == .read) try ssl.flushFlight();
     if (install(ssl.handle(), @backingInt(level), @ptrCast(cipher), secret.ptr, secret.len) != 1) return callbackFailed();
     // The callback above is the last chance to set the parameters: the
     // message with them is the first one under this key.

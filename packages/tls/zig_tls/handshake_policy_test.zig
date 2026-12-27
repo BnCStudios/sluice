@@ -56,7 +56,7 @@ test "each state refuses a message by its header before it buffers the body" {
         .{ .version = .tls1_2, .from = .server, .kind = .new_session_ticket, .max = large },
         .{ .version = .tls1_2, .from = .server, .kind = .finished },
     };
-    const Header = enum { longest, too_long, unexpected };
+    const Header = enum { longest, too_long, unexpected, unexpected_and_long };
     for (targets) |target| for (std.enums.values(Header)) |which| {
         errdefer std.debug.print("{t} {t} {t} {t}\n", .{ target.version, target.from, target.kind, which });
         const p = try Pair.create(id);
@@ -68,6 +68,7 @@ test "each state refuses a message by its header before it buffers the body" {
             .longest => headerOf(target.kind, target.max),
             .too_long => headerOf(target.kind, target.max + 1),
             .unexpected => headerOf(.message_hash, 1000),
+            .unexpected_and_long => headerOf(.message_hash, large),
         };
         // Nothing but the header is ever sent.
         var script: Script = .{ .kind = target.kind, .edit = .{ .replace = &bytes } };
@@ -81,7 +82,7 @@ test "each state refuses a message by its header before it buffers the body" {
         // Later messages of the same flight end up in the body of the longest.
         const want: ?Error = switch (which) {
             .longest => null,
-            .too_long => error.MessageTooLong,
+            .too_long, .unexpected_and_long => error.MessageTooLong,
             .unexpected => error.UnexpectedMessage,
         };
         if (which == .longest) {
