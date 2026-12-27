@@ -288,11 +288,12 @@ for group in groups:
         # It goes on until it is stopped here, so any other end is a crash. One
         # that still writes its trace has at least begun with it.
         time.sleep(0.1)
+        early = server.poll() is not None
         server.terminate()
         ended = server.wait(20)
         with open(server_log, errors="replace") as f:
             f.seek(log_start)
-            if ended != -signal.SIGTERM or CRASH.search(f.read()):
+            if early or ended != -signal.SIGTERM or CRASH.search(f.read()):
                 sys.exit(f"the server died with {ended}, see {server_log}")
     finally:
         server.kill()

@@ -318,6 +318,7 @@ class Tlsfuzzer(Case):
     def test_server_dies(self):
         self.fuzz(True)
         self.fuzz(False, peer="os.abort()", end="time.sleep(1)", shows=["the server died with -6"])
+        self.fuzz(False, peer="os.kill(os.getpid(), 15)", end="time.sleep(1)", shows=["the server died with -15"])
         self.fuzz(False, peer="os.write(2, b'thread 1 panic: oh'); time.sleep(60)", shows=["the server died with -15"])
 
     def test_last_exception_counts(self):
@@ -375,7 +376,7 @@ class Interop(Case):
     def test_crashes(self):
         self.interop(True, "client(['sh', '-c', 'exit 1'])")
         self.interop(False, "client(['sh', '-c', 'kill -ABRT $$'])", ["the client crashed with -6"])
-        for end, status in ("exec sleep 60", None), ("kill -ABRT $$", -6), ("exit 0", 0), ("echo thread 1 panic: oh; exec sleep 60", -15):
+        for end, status in ("exec sleep 60", None), ("kill -ABRT $$", -6), ("kill $$", -15), ("exit 0", 0), ("echo thread 1 panic: oh; exec sleep 60", -15):
             self.interop(status is None, f"with Server(['sh', '-c', 'echo on 1; {end}'], rb'on (1)'): time.sleep(1)",
                          [] if status is None else [f"the server ended with {status}:"])
 

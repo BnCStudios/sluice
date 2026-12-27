@@ -103,6 +103,7 @@ class Server:
         # A server goes on until it is stopped here, so any other end is a
         # crash. One that still writes its trace has at least begun with it.
         time.sleep(0.1)
+        early = self.process.poll() is not None
         self.process.terminate()
         try:
             ended = self.process.wait(20)
@@ -110,7 +111,7 @@ class Server:
             self.process.kill()
         self.reader.join(5)
         text = self.output.decode(errors="replace")
-        if kind is None and (ended != -signal.SIGTERM or CRASH.search(text)):
+        if kind is None and (early or ended != -signal.SIGTERM or CRASH.search(text)):
             raise AssertionError(f"the server ended with {ended}: {text}")
 
 
