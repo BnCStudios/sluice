@@ -1,7 +1,7 @@
 //! Test-only driver for `tests/tls_client.py`, built by `zig build tls-client-test`.
 //!
 //! `tls-client-fixture fetch|open|echo|duplex|requests [--ca PEM] [--pin HEX]... [--tls13] [--alpn A,B]
-//! [--upload LEN] [--count N] [--http1] [--timeout MS] URL`
+//! [--upload LEN] [--count N] [--http1] [--unread] [--timeout MS] URL`
 //!
 //! `fetch` runs one `client.fetch`; `--upload` posts LEN bytes from stdin. `open` drives a `client.Connection` the way
 //! another protocol would: it offers the `--alpn` list and, unless the server
@@ -9,9 +9,10 @@
 //! line the server sends. `duplex` numbers the lines it sends in one task while
 //! another task reads. Both stop at the line `end`. `requests` runs `--count`
 //! requests at once on one `HttpConnection` with a configuration of its own, and
-//! prints a line for each; `--upload` streams LEN bytes with each. Without `--ca` the
-//! system trust store applies. Loopback is allowed. Prints `ok ...` and the
-//! response body, or `error NAME` with exit status 1.
+//! prints a line for each; `--upload` streams LEN bytes with each, and `--unread`
+//! reads no body until the connection has failed. Without `--ca` the system
+//! trust store applies. Loopback is allowed. Prints `ok ...` and the response
+//! body, or `error NAME` with exit status 1.
 
 const std = @import("std");
 const client = @import("client");
@@ -42,6 +43,7 @@ fn run(init: std.process.Init, args: []const [:0]const u8, out: *std.Io.Writer) 
     var count: usize = 1;
     var timeout_ms: u32 = 20_000;
     var http1 = false;
+    var unread = false;
     var i: usize = 2;
     while (i < args.len - 1) : (i += 1) {
         if (std.mem.eql(u8, args[i], "--tls13")) {
@@ -50,6 +52,10 @@ fn run(init: std.process.Init, args: []const [:0]const u8, out: *std.Io.Writer) 
         }
         if (std.mem.eql(u8, args[i], "--http1")) {
             http1 = true;
+            continue;
+        }
+        if (std.mem.eql(u8, args[i], "--unread")) {
+            unread = true;
             continue;
         }
         const value = args[i + 1];
@@ -102,7 +108,7 @@ fn run(init: std.process.Init, args: []const [:0]const u8, out: *std.Io.Writer) 
         });
         defer connection.close();
         try out.print("ok protocol={t}\n", .{connection.protocol});
-        const job: Job = .{ .io = io, .gpa = gpa, .connection = connection, .url = url, .upload_len = upload_len, .timeout_ms = timeout_ms };
+        const job: Job = .{ .io = io, .gpa = gpa, .connection = connection, .url = url, .upload_len = upload_len, .timeout_ms = timeout_ms, .unread = unread };
         const tasks = try gpa.alloc(std.Io.Future(Job.Result), count);
         defer gpa.free(tasks);
         var started: usize = 0;
@@ -198,6 +204,7 @@ const Job = struct {
     url: []const u8,
     upload_len: ?u64,
     timeout_ms: u32,
+    unread: bool,
 
     const Result = struct {
         err: ?anyerror = null,
@@ -230,6 +237,10 @@ const Job = struct {
             _ = task.cancel(job.io) catch {};
         };
         const head = try request.receiveHead();
+        if (job.unread) {
+            var left = job.timeout_ms / 10;
+            while (left != 0 and job.connection.failureCause() == null) : (left -= 1) try job.io.sleep(.fromMilliseconds(10), .awake);
+        }
         var result: Result = .{ .status = head.status, .decoded = request.decodedCodings() != null };
         var hash: std.crypto.hash.sha2.Sha256 = .init(.{});
         while (true) {

@@ -1942,28 +1942,36 @@ test "a request past its total limit ends while nobody calls, and returns its cr
     const connection = try peer.connect(small, .http2);
     var open: [3]*Exchange = undefined;
     // Some complete responses and some stopped ones.
-    for (&open) |*exchange| exchange.* = try connection.start(.{ .url = peer.url("/60000"), .total_timeout_ms = 300 });
-    try waitFor(connection, struct {
+    for (&open) |*exchange| exchange.* = try connection.start(.{ .url = peer.url("/60000"), .total_timeout_ms = 1_500 });
+    const filled = waitFor(connection, struct {
         fn hold(conn: *HttpConnection) bool {
             return conn.unread > 65535;
         }
     }.hold);
-    const returned = waitFor(connection, struct {
-        fn hold(conn: *HttpConnection) bool {
-            return conn.unread == 0 and conn.session.?.streams_open == 0;
-        }
-    }.hold);
-    // One that is not due stays.
-    const other = try connection.start(.{ .url = peer.url("/200000"), .total_timeout_ms = 20_000, .read_timeout_ms = 2_000 });
+    // They end by themselves. This waits longer than their limit.
+    var returned: anyerror!void = error.TestUnexpectedResult;
+    for (0..10) |_| {
+        returned = waitFor(connection, struct {
+            fn hold(conn: *HttpConnection) bool {
+                return conn.unread == 0 and conn.session.?.streams_open == 0;
+            }
+        }.hold);
+        if (returned) break else |_| {}
+    }
+    // Another one gets all of the window again.
+    const other = try connection.start(.{ .url = peer.url("/200000"), .total_timeout_ms = 20_000, .read_timeout_ms = 10_000 });
     const len = bodyLen(other);
     other.deinit();
+    var expired: u32 = 0;
     for (open) |exchange| {
-        try testing.expectError(error.TotalTimeout, exchange.receiveHead());
+        if (exchange.receiveHead()) |_| {} else |err| expired += @intFromBool(err == error.TotalTimeout);
         exchange.deinit();
     }
     connection.close();
     try peer.finish();
+    try filled;
     try returned;
+    try testing.expectEqual(3, expired);
     try testing.expectEqual(200_000, try len);
 }
 

@@ -317,7 +317,9 @@ def http2(work, client, expect):
         ("PING flood", lambda s: frame(6, 0, 0, bytes(8)) * 30_000, "error=Http2ProtocolError"),
     ):
         with Http2Server(work, script) as server:
-            expect(f"HTTP/2 {label}", client("requests", server.port, "--timeout", "2000"), "ok protocol=http2", line)
+            # A client that reads grants more window, and then nothing is over it.
+            options = ("--unread",) if label == "data over the window" else ()
+            expect(f"HTTP/2 {label}", client("requests", server.port, "--timeout", "2000", *options), "ok protocol=http2", line)
     # The server's choice rules, and no choice means HTTP/1.1.
     for options in (), ("--http1",):
         with SServer(work, "p256", "-alpn", "http/1.1") as server:
