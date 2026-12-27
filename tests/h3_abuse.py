@@ -257,6 +257,49 @@ async def errors(target):
         client.transmit()
         await client.until(lambda: stream in client.resets and ended(client), 3, "reset")
         assert client.resets == {stream: REQUEST_CANCELLED}, client.resets
+    await early_resets(target)
+
+
+async def early_resets(target):
+    """Resets that arrive before any octet of a request."""
+    config, port = target
+    # The request is over, so the connection does not wait for its deadline.
+    for stop_too in (False, True):
+        async with connect("127.0.0.1", port, configuration=config, create_protocol=Raw) as client:
+            stream = client._quic.get_next_available_stream_id()
+            if stop_too:
+                client._quic._get_or_create_stream_for_send(stream)
+                client._quic.stop_stream(stream, REQUEST_CANCELLED)
+                client.transmit()
+                await client.ping()
+            client._quic.reset_stream(stream, REQUEST_CANCELLED)
+            started = time.monotonic()
+            client.transmit()
+            await client.until(lambda: stream in client.resets and ended(client), 3, "early reset")
+            # ngtcp2 answers a STOP_SENDING with the peer's own code.
+            assert client.resets == {stream: REQUEST_CANCELLED}, client.resets
+            print(f"early reset: closed after {time.monotonic() - started:.2f} s")
+    # Neither STOP_SENDING nor an untyped unidirectional stream ends anything.
+    async with connect("127.0.0.1", port, configuration=config, create_protocol=Raw) as client:
+        uni = client._quic.get_next_available_stream_id(is_unidirectional=True)
+        client._quic.reset_stream(uni, REQUEST_CANCELLED)
+        client.transmit()
+        await client.ping()
+        await asyncio.sleep(0.2)
+        assert GOAWAY not in client.streams.get(3, b"") and client.closed is None, client.streams
+        client.write(client._quic.get_next_available_stream_id(), GET, True)
+        await client.until(lambda: client.streams.get(0, b"").endswith(b"\x00\x02ok") and ended(client), 3, "uni reset")
+    async with connect("127.0.0.1", port, configuration=config, create_protocol=Raw) as client:
+        stream = client._quic.get_next_available_stream_id()
+        client._quic._get_or_create_stream_for_send(stream)
+        client._quic.stop_stream(stream, REQUEST_CANCELLED)
+        client.transmit()
+        await client.ping()
+        await asyncio.sleep(0.2)
+        assert GOAWAY not in client.streams.get(3, b"") and client.closed is None, client.streams
+        # The request is still handled, though its answer has nowhere to go.
+        client.write(stream, GET, True)
+        await client.until(lambda: ended(client), 3, "request after STOP_SENDING")
 
 
 async def limits(target):

@@ -9,7 +9,6 @@ const std = @import("std");
 const hpack = @import("hpack.zig");
 const huffman = @import("huffman.zig");
 const prefix_coding = @import("prefix_coding.zig");
-const assert = std.debug.assert;
 
 pub const Field = hpack.Field;
 
@@ -177,18 +176,7 @@ pub fn encodeField(field: Field, out: []u8) usize {
     return len + prefix_coding.encodeString(7, 0, field.value, out[len..]);
 }
 
-/// Longest encoding of a field line within the limits of `decodeField`.
-pub fn lineLenMax(name_max: usize, field_max: usize) usize {
-    return 2 * prefix_coding.intLenMax(u32) + name_max * name_expansion_max + field_max;
-}
-
-/// Huffman codes have at most 30 bits, so a coded name is less than four times
-/// as long as its text.
-const name_expansion_max = 4;
-
 pub const DecodeError = error{
-    /// The input ends inside the item. Nothing was consumed.
-    Truncated,
     InvalidInteger,
     InvalidHuffman,
     /// The static table has no such entry.
@@ -199,78 +187,152 @@ pub const DecodeError = error{
     FieldTooLarge,
 };
 
-/// Reads the Encoded Field Section Prefix and returns its length. Without
-/// dynamic references the Base has no effect and may have any valid value
-/// (RFC 9204 Section 4.5.1.2).
-pub fn decodeSectionPrefix(in: []const u8) DecodeError!usize {
-    const insert_count = try prefix_coding.decodeInt(u62, 8, in);
-    if (insert_count.value != 0) return error.DynamicReference;
-    const rest = in[insert_count.len..];
-    if (rest.len == 0) return error.Truncated;
-    // A negative delta would put the Base below zero.
-    if (rest[0] & 0x80 != 0) return error.DynamicReference;
-    return insert_count.len + (try prefix_coding.decodeInt(u62, 7, rest)).len;
-}
+/// Decodes one field section that arrives in pieces: the prefix and then its
+/// lines. The result does not depend on how the input is cut. After an error
+/// the decoder must not be used again.
+pub const SectionDecoder = struct {
+    step: Step = .insert_count,
+    prefix_integer: prefix_coding.IntDecoder(u62) = .{},
+    integer: prefix_coding.IntDecoder(u32) = .{},
+    never_index: bool = false,
+    is_huffman: bool = false,
+    /// Encoded octets of the current string still to come.
+    remaining: u32 = 0,
+    /// Progress of the current string. Plain text only uses the length.
+    text: huffman.Decoder = .{},
+    /// Null when the name is a literal, which then starts the scratch buffer.
+    static_name: ?[]const u8 = null,
+    name_len: usize = 0,
 
-pub const DecodedField = struct {
-    field: Field,
-    /// Bytes the field line used.
-    len: usize,
+    const Step = enum { insert_count, base, start, indexed, name_index, name_len, name, value_len, value };
+
+    /// Octets of a Huffman string to decode before its length is checked again.
+    const piece_max = 64;
+
+    /// Decodes up to the next field and advances `in` past what it used.
+    /// Returns null when the piece is used up, perhaps inside a line.
+    ///
+    /// A name may have `name_max` octets, and name and value together as many
+    /// as `scratch` holds. Text over a limit is refused as soon as its
+    /// announced or its decoded length shows it. `scratch` must be the same
+    /// buffer until a field is returned, whose text is there or static.
+    pub fn next(decoder: *SectionDecoder, in: *[]const u8, scratch: []u8, name_max: usize) DecodeError!?Field {
+        while (in.len > 0) {
+            const first = in.*[0];
+            switch (decoder.step) {
+                .insert_count => {
+                    const count = try takeInt(&decoder.prefix_integer, 8, in) orelse return null;
+                    if (count != 0) return error.DynamicReference;
+                    decoder.step = .base;
+                },
+                .base => {
+                    // Without dynamic references the Base has no effect and may
+                    // have any valid value (RFC 9204 Section 4.5.1.2). A
+                    // negative delta would put it below zero.
+                    if (decoder.prefix_integer.shift == null and first & 0x80 != 0) return error.DynamicReference;
+                    _ = try takeInt(&decoder.prefix_integer, 7, in) orelse return null;
+                    decoder.step = .start;
+                },
+                .start => {
+                    if (first & 0x80 != 0) {
+                        if (first & 0x40 == 0) return error.DynamicReference;
+                        decoder.step = .indexed;
+                        continue;
+                    }
+                    // Both post-base forms name dynamic entries.
+                    if (first & 0x60 == 0) return error.DynamicReference;
+                    if (first & 0x40 != 0) {
+                        if (first & 0x10 == 0) return error.DynamicReference;
+                        decoder.never_index = first & 0x20 != 0;
+                        decoder.step = .name_index;
+                    } else {
+                        decoder.never_index = first & 0x10 != 0;
+                        decoder.static_name = null;
+                        decoder.step = .name_len;
+                    }
+                },
+                .indexed => {
+                    const field = try lookup(try takeInt(&decoder.integer, 6, in) orelse return null);
+                    if (field.name.len > name_max or field.name.len + field.value.len > scratch.len) return error.FieldTooLarge;
+                    decoder.step = .start;
+                    return field;
+                },
+                .name_index => {
+                    const name = (try lookup(try takeInt(&decoder.integer, 4, in) orelse return null)).name;
+                    if (name.len > @min(name_max, scratch.len)) return error.FieldTooLarge;
+                    decoder.static_name = name;
+                    decoder.name_len = name.len;
+                    decoder.step = .value_len;
+                },
+                .name_len, .value_len => |step| {
+                    const prefix: u4 = if (step == .name_len) 3 else 7;
+                    if (decoder.integer.shift == null) decoder.is_huffman = first & @as(u8, 1) << @intCast(prefix) != 0;
+                    decoder.remaining = try takeInt(&decoder.integer, prefix, in) orelse return null;
+                    const limit = decoder.textMax(step == .name_len, scratch.len, name_max);
+                    if (decoder.remaining > if (decoder.is_huffman) huffman.encodedLenMax(limit) else limit) return error.FieldTooLarge;
+                    decoder.text = .{};
+                    decoder.step = if (step == .name_len) .name else .value;
+                    // An empty string has no octets to wait for.
+                    if (decoder.remaining == 0) if (try decoder.finishString(scratch)) |field| return field;
+                },
+                .name, .value => |step| {
+                    const limit = decoder.textMax(step == .name, scratch.len, name_max);
+                    const start = if (step == .value and decoder.static_name == null) decoder.name_len else 0;
+                    const out = scratch[start..][0..limit];
+                    var piece = in.*[0..@min(in.len, decoder.remaining)];
+                    if (decoder.is_huffman) {
+                        piece = piece[0..@min(piece.len, piece_max)];
+                        const result = decoder.text.feed(piece, out);
+                        // The limit was passed before whatever is wrong behind it.
+                        if (decoder.text.len > limit) return error.FieldTooLarge;
+                        try result;
+                    } else {
+                        @memcpy(out[decoder.text.len..][0..piece.len], piece);
+                        decoder.text.len += piece.len;
+                    }
+                    in.* = in.*[piece.len..];
+                    decoder.remaining -= @intCast(piece.len);
+                    if (decoder.remaining == 0) if (try decoder.finishString(scratch)) |field| return field;
+                },
+            }
+        }
+        return null;
+    }
+
+    /// Whether the section may end here: behind the prefix and between lines.
+    pub fn complete(decoder: *const SectionDecoder) bool {
+        return decoder.step == .start;
+    }
+
+    fn textMax(decoder: *const SectionDecoder, is_name: bool, field_max: usize, name_max: usize) usize {
+        return if (is_name) @min(name_max, field_max) else field_max - decoder.name_len;
+    }
+
+    /// Ends the current string; after the value, the field is complete.
+    fn finishString(decoder: *SectionDecoder, scratch: []const u8) DecodeError!?Field {
+        if (decoder.is_huffman) try decoder.text.finish();
+        if (decoder.step == .name) {
+            decoder.name_len = decoder.text.len;
+            decoder.step = .value_len;
+            return null;
+        }
+        decoder.step = .start;
+        const name = decoder.static_name orelse scratch[0..decoder.name_len];
+        const start = if (decoder.static_name == null) name.len else 0;
+        return .{ .name = name, .value = scratch[start..][0..decoder.text.len], .never_index = decoder.never_index };
+    }
+
+    fn takeInt(integer: anytype, prefix: u4, in: *[]const u8) error{InvalidInteger}!?@TypeOf(integer.value) {
+        while (in.len > 0) {
+            const octet = in.*[0];
+            in.* = in.*[1..];
+            const value = try integer.feed(prefix, octet) orelse continue;
+            integer.* = .{};
+            return value;
+        }
+        return null;
+    }
 };
-
-/// Decodes the first field line of `in`. The field's text is in `in`, in
-/// `scratch` or static. Its name may have `name_max` octets, and name and value
-/// together as many as `scratch` holds. Limits apply to the announced lengths,
-/// before the text has to arrive.
-pub fn decodeField(in: []const u8, scratch: []u8, name_max: usize) DecodeError!DecodedField {
-    return decodeFieldInner(in, scratch, name_max) catch |err| switch (err) {
-        error.StringTooLong, error.NoSpaceLeft => error.FieldTooLarge,
-        else => |other| other,
-    };
-}
-
-fn decodeFieldInner(in: []const u8, scratch: []u8, name_max: usize) (DecodeError || prefix_coding.StringError || huffman.DecodeError)!DecodedField {
-    if (in.len == 0) return error.Truncated;
-    const first = in[0];
-    if (first & 0x80 != 0) {
-        if (first & 0x40 == 0) return error.DynamicReference;
-        const index = try prefix_coding.decodeInt(u32, 6, in);
-        return .{ .field = try lookup(index.value), .len = index.len };
-    }
-    // Both post-base forms name dynamic entries.
-    if (first & 0x60 == 0) return error.DynamicReference;
-
-    var len: usize = 0;
-    var static_name: []const u8 = undefined;
-    var literal_name: ?prefix_coding.StringLiteral = null;
-    if (first & 0x40 != 0) {
-        if (first & 0x10 == 0) return error.DynamicReference;
-        const index = try prefix_coding.decodeInt(u32, 4, in);
-        static_name = (try lookup(index.value)).name;
-        len = index.len;
-    } else {
-        const literal = try prefix_coding.decodeString(3, in, name_max * name_expansion_max);
-        len = literal.len;
-        literal_name = literal;
-    }
-    const value_literal = try prefix_coding.decodeString(7, in[len..], scratch.len);
-    len += value_literal.len;
-
-    // Text is decoded only once the whole line is there.
-    var free = scratch;
-    const name = if (literal_name) |literal| name: {
-        const name = try literal.text(free[0..@min(name_max, free.len)]);
-        if (name.len > name_max) return error.FieldTooLarge;
-        if (literal.is_huffman) free = free[name.len..];
-        break :name name;
-    } else static_name;
-    const value = try value_literal.text(free);
-    if (name.len + value.len > scratch.len) return error.FieldTooLarge;
-    return .{
-        .field = .{ .name = name, .value = value, .never_index = first & @as(u8, if (literal_name == null) 0x20 else 0x10) != 0 },
-        .len = len,
-    };
-}
 
 fn lookup(index: u32) error{InvalidIndex}!Field {
     return if (index < static_table.len) static_table[index] else error.InvalidIndex;

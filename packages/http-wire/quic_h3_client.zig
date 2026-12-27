@@ -279,7 +279,7 @@ fn exchange(io: std.Io, server_port: u16, path: []const u8, options: H3ClientOpt
                 fields[count] = .{ .name = "origin", .value = origin };
                 count += 1;
             }
-            cli_peer.sendRequest(req_stream_id, fields[0..count]) catch return error.H3SubmitFailed;
+            try submitRequest(&cli_peer, req_stream_id, fields[0..count]);
             req_sent = true;
         }
         try flushPeerToUdp(io, &cli_peer, &cli_sock, srv_addr, ts);
@@ -296,6 +296,14 @@ fn exchange(io: std.Io, server_port: u16, path: []const u8, options: H3ClientOpt
     }
     if (wire.h3CloseReason(&cli_peer) != null) return error.QuicReadFailed;
     return finishResponse(&cli_peer);
+}
+
+/// A GOAWAY that arrived first refuses the request just as one after it does.
+fn submitRequest(peer: *PeerCtx, stream_id: i64, fields: []const wire.Field) error{ H3ResponseFailed, H3SubmitFailed }!void {
+    peer.sendRequest(stream_id, fields) catch |err| switch (err) {
+        error.ConnectionClosing => return error.H3ResponseFailed,
+        else => return error.H3SubmitFailed,
+    };
 }
 
 /// Delivery is best effort; only cancelation is reported.
@@ -373,4 +381,30 @@ test "HTTP/3 distinguishes deadline, missing response, and empty content" {
     try std.testing.expectEqual(0, response.body.len);
     peer.resp_body_overflow = true;
     try std.testing.expectError(error.H3ResponseTooLarge, finishResponse(&peer));
+}
+
+test "a GOAWAY before the request reports like one after it" {
+    if (comptime !build_options.enable_quic) return error.SkipZigTest;
+    const fields = [_]wire.Field{
+        .{ .name = ":method", .value = "GET" },
+        .{ .name = ":scheme", .value = "https" },
+        .{ .name = ":authority", .value = "localhost" },
+        .{ .name = ":path", .value = "/" },
+    };
+    for ([_]bool{ false, true }) |sent_first| {
+        var peer = PeerCtx{ .is_server = false };
+        try peer.initH3();
+        defer peer.deinitH3();
+        if (sent_first) try submitRequest(&peer, 0, &fields);
+        // SETTINGS, then GOAWAY with ID 0.
+        var incoming = peer.h3.?.receive(0, 3, "\x00\x04\x00\x07\x01\x00", false);
+        while (try incoming.next()) |event| try wire.clientEvent(&peer, event);
+        if (!sent_first) {
+            try std.testing.expectError(error.H3ResponseFailed, submitRequest(&peer, 0, &fields));
+        } else try std.testing.expectError(error.H3ResponseFailed, finishResponse(&peer));
+    }
+    var peer = PeerCtx{ .is_server = false };
+    try peer.initH3();
+    defer peer.deinitH3();
+    try std.testing.expectError(error.H3SubmitFailed, submitRequest(&peer, 0, &.{.{ .name = "Upper", .value = "" }}));
 }

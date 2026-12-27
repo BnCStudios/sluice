@@ -119,9 +119,8 @@ pub const Connection = struct {
     options: Options,
     requests: []Request,
     peer_uni: []PeerUni,
-    /// One decoded field.
-    scratch: []u8,
-    carries: []u8,
+    /// The text buffers of all requests.
+    texts: []u8,
     /// Our control, encoder and decoder streams, once `bind` has named them.
     critical: ?[3]Critical = null,
     control: ControlReader = .{},
@@ -153,11 +152,9 @@ pub const Connection = struct {
         errdefer gpa.free(requests);
         const peer_uni = try gpa.alloc(PeerUni, options.peer_uni_streams_max);
         errdefer gpa.free(peer_uni);
-        const scratch = try gpa.alloc(u8, options.field_bytes_max);
-        errdefer gpa.free(scratch);
-        const line_max = qpack.lineLenMax(options.name_bytes_max, options.field_bytes_max);
-        const carries = try gpa.alloc(u8, line_max * requests.len);
-        for (requests, 0..) |*request, index| request.* = .{ .carry = carries[index * line_max ..][0..line_max] };
+        const text_max: usize = options.field_bytes_max;
+        const texts = try gpa.alloc(u8, text_max * requests.len);
+        for (requests, 0..) |*request, index| request.* = .{ .text = texts[index * text_max ..][0..text_max] };
         @memset(peer_uni, .{});
         conn.* = .{
             .gpa = gpa,
@@ -165,8 +162,7 @@ pub const Connection = struct {
             .options = options,
             .requests = requests,
             .peer_uni = peer_uni,
-            .scratch = scratch,
-            .carries = carries,
+            .texts = texts,
             .idle_tokens = options.idle_input.burst,
         };
         return conn;
@@ -177,8 +173,7 @@ pub const Connection = struct {
         for (conn.requests) |*request| request.out.release(gpa);
         gpa.free(conn.requests);
         gpa.free(conn.peer_uni);
-        gpa.free(conn.scratch);
-        gpa.free(conn.carries);
+        gpa.free(conn.texts);
         gpa.destroy(conn);
     }
 
@@ -214,10 +209,15 @@ pub const Connection = struct {
     }
 
     /// The peer reset its sending side. Returns whether that cut a message that
-    /// was still arriving.
+    /// was still arriving. For a server that includes a request of which nothing
+    /// has arrived. The transport reports a reset once, before `streamClosed`.
     pub fn peerReset(conn: *Connection, stream: StreamId) ConnectionError!bool {
         if (conn.isCritical(stream)) return conn.fail(.closed_critical_stream);
-        const request = conn.findRequest(stream) orelse return false;
+        const request = conn.findRequest(stream) orelse {
+            if (conn.role == .client or stream % 4 != 0) return false;
+            if (conn.openRequest(stream)) |request| request.read = .discard;
+            return true;
+        };
         if (request.read == .ended or request.read == .discard) return false;
         request.read = .discard;
         return true;
@@ -228,7 +228,7 @@ pub const Connection = struct {
         if (conn.isCritical(stream)) return conn.fail(.closed_critical_stream);
         if (conn.findRequest(stream)) |request| {
             request.out.release(conn.gpa);
-            request.* = .{ .carry = request.carry };
+            request.* = .{ .text = request.text };
         }
         if (conn.findPeerUni(stream)) |uni| uni.* = .{};
     }
@@ -249,6 +249,17 @@ pub const Connection = struct {
     fn findRequest(conn: *Connection, stream: StreamId) ?*Request {
         for (conn.requests) |*request| if (request.id == stream) return request;
         return null;
+    }
+
+    /// Takes a slot for a new request, unless it is refused.
+    fn openRequest(conn: *Connection, stream: StreamId) ?*Request {
+        if (conn.own_goaway) |limit| if (stream >= limit) return null;
+        const request = for (conn.requests) |*request| {
+            if (request.id == null) break request;
+        } else return null;
+        request.* = .{ .text = request.text, .id = stream, .message = .{ .kind = .{ .request = .{} }, .drop_trailer_length = true } };
+        conn.next_request = @max(conn.next_request, stream +| 4);
+        return request;
     }
 
     fn findPeerUni(conn: *Connection, stream: StreamId) ?*PeerUni {
@@ -296,8 +307,8 @@ pub const Connection = struct {
         const method = for (fields) |field| {
             if (std.mem.eql(u8, field.name, ":method")) break field_rules.Message.methodOf(field.value);
         } else .other;
-        request.* = .{ .carry = request.carry, .id = stream, .message = .{ .kind = .{ .response = method }, .drop_trailer_length = true } };
-        errdefer request.* = .{ .carry = request.carry };
+        request.* = .{ .text = request.text, .id = stream, .message = .{ .kind = .{ .response = method }, .drop_trailer_length = true } };
+        errdefer request.* = .{ .text = request.text };
         try conn.pushSection(&request.out, fields);
         request.out.ended = end;
         conn.next_request = @max(conn.next_request, stream +| 4);
@@ -550,16 +561,9 @@ pub const Incoming = struct {
         const request = conn.findRequest(incoming.stream) orelse request: {
             // A client hears only from streams that it opened. This one is gone.
             if (conn.role == .client) return null;
-            const slot = for (conn.requests) |*request| {
-                if (request.id == null) break request;
-            } else null;
-            const refused = if (conn.own_goaway) |limit| incoming.stream >= limit else false;
-            if (refused or slot == null) return incoming.finishWith(.{
+            break :request conn.openRequest(incoming.stream) orelse return incoming.finishWith(.{
                 .stream_error = .{ .stream = incoming.stream, .code = .request_rejected },
             });
-            slot.?.* = .{ .carry = slot.?.carry, .id = incoming.stream, .message = .{ .kind = .{ .request = .{} }, .drop_trailer_length = true } };
-            conn.next_request = @max(conn.next_request, incoming.stream +| 4);
-            break :request slot.?;
         };
         while (true) switch (request.read) {
             .discard, .ended => return null,
@@ -585,7 +589,7 @@ pub const Incoming = struct {
                 try conn.discardOctets(bytes.len);
             },
             .section => |*section| {
-                if (section.left == 0 and request.carry_len == 0) return try incoming.endSection(request);
+                if (section.left == 0) return try incoming.endSection(request);
                 if (try incoming.nextField(request, section)) |event| return event;
                 if (incoming.in.len > 0 or request.read != .section or section.left == 0) continue;
                 if (incoming.fin) return conn.fail(.frame_error);
@@ -660,39 +664,12 @@ pub const Incoming = struct {
         return null;
     }
 
-    /// Decodes at most one item of the field section. A line that the input
-    /// cuts is completed in the carry buffer.
+    /// Decodes up to the next field of the section, or as far as the input goes.
     fn nextField(incoming: *Incoming, request: *Request, section: *SectionReader) ConnectionError!?Event {
         const conn = incoming.conn;
         const available = incoming.in[0..@min(incoming.in.len, section.left)];
-        const carried = request.carry_len;
-        const line = if (carried == 0) available else line: {
-            const len = @min(available.len, request.carry.len - carried);
-            @memcpy(request.carry[carried..][0..len], available[0..len]);
-            break :line request.carry[0 .. carried + len];
-        };
-        const added = line.len - carried;
-
-        var field: ?Field = null;
-        const line_len = decoded: {
-            if (section.has_prefix) {
-                if (qpack.decodeField(line, conn.scratch, conn.options.name_bytes_max)) |decoded| {
-                    field = decoded.field;
-                    break :decoded decoded.len;
-                } else |err| break :decoded err;
-            }
-            break :decoded qpack.decodeSectionPrefix(line);
-        } catch |err| switch (err) {
-            error.Truncated => {
-                if (added == section.left) return conn.fail(.qpack_decompression_failed);
-                // `lineLenMax` covers every line that is within the limits.
-                if (line.len >= request.carry.len) return incoming.refuseSection(request);
-                if (carried == 0) @memcpy(request.carry[0..line.len], line);
-                request.carry_len = line.len;
-                section.left -= @intCast(added);
-                incoming.in = incoming.in[added..];
-                return null;
-            },
+        var rest = available;
+        const decoded = section.decoder.next(&rest, request.text, conn.options.name_bytes_max) catch |err| switch (err) {
             error.FieldTooLarge => return incoming.refuseSection(request),
             error.DynamicReference,
             error.InvalidIndex,
@@ -700,13 +677,14 @@ pub const Incoming = struct {
             error.InvalidHuffman,
             => return conn.fail(.qpack_decompression_failed),
         };
-        const consumed = line_len - carried;
-        request.carry_len = 0;
-        section.left -= @intCast(consumed);
-        incoming.in = incoming.in[consumed..];
-        section.has_prefix = true;
+        const used = available.len - rest.len;
+        section.left -= @intCast(used);
+        incoming.in = incoming.in[used..];
 
-        const received = field orelse return null;
+        const received = decoded orelse {
+            if (section.left == 0 and !section.decoder.complete()) return conn.fail(.qpack_decompression_failed);
+            return null;
+        };
         section.fields += 1;
         section.size += received.size();
         if (section.fields > conn.options.fields_max or section.size > conn.options.section_bytes_max)
@@ -747,7 +725,7 @@ pub const Incoming = struct {
 const SectionReader = struct {
     /// Payload octets still to come.
     left: u32,
-    has_prefix: bool = false,
+    decoder: qpack.SectionDecoder = .{},
     fields: u32 = 0,
     size: usize = 0,
 };
@@ -768,9 +746,8 @@ const Request = struct {
         discard,
         ended,
     } = .header,
-    /// Start of a field line that the input cut.
-    carry: []u8,
-    carry_len: usize = 0,
+    /// Text of the field that is being decoded.
+    text: []u8,
     out: Outgoing = .{},
 
     /// After a successful CONNECT only DATA frames may follow (RFC 9114

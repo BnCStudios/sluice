@@ -1,6 +1,9 @@
 const std = @import("std");
+const field_rules = @import("field_rules.zig");
 const frame = @import("h3_frame.zig");
 const h3 = @import("h3_session.zig");
+const huffman = @import("huffman.zig");
+const prefix_coding = @import("prefix_coding.zig");
 const qpack = @import("qpack.zig");
 const testing = std.testing;
 const gpa = testing.allocator;
@@ -560,7 +563,6 @@ test "a reset cuts only a message that is still arriving" {
         defer conn.destroy();
         var log: Log = .{};
         defer log.deinit();
-        try testing.expect(!try conn.peerReset(0));
         try log.feed(conn, 0, wire.bytes(), fin, 100);
         try testing.expectEqual(!fin, try conn.peerReset(0));
         try testing.expect(!try conn.peerReset(0));
@@ -571,7 +573,146 @@ test "a reset cuts only a message that is still arriving" {
     }
 }
 
+test "a reset before any octet of a request ends that request" {
+    var wire: Wire = .{};
+    _ = wire.headers(&get_fields);
+    const conn = try Connection.create(gpa, .server, .{ .request_streams_max = 2 });
+    defer conn.destroy();
+    conn.bind(server_control, server_encoder, server_decoder);
+    var log: Log = .{};
+    defer log.deinit();
+    // Reset once, and once more.
+    try testing.expect(try conn.peerReset(4));
+    try testing.expect(!try conn.peerReset(4));
+    try testing.expect(conn.requestOpen());
+    try testing.expectEqual(8, conn.next_request);
+    // Late input is ignored, and the other request goes on.
+    try log.feed(conn, 4, wire.bytes(), true, 100);
+    try log.feed(conn, 0, wire.bytes(), true, 100);
+    try testing.expect(std.mem.endsWith(u8, log.text.items, "0 head end\n0 end\n"));
+    try testing.expect(std.mem.find(u8, log.text.items, "4 ") == null);
+    // Without a free slot, or above GOAWAY, there is still a stream to reset.
+    try testing.expect(try conn.peerReset(8));
+    try testing.expectEqual(8, conn.next_request);
+    try conn.streamClosed(4);
+    try conn.sendGoaway(conn.next_request);
+    try testing.expect(try conn.peerReset(8));
+    // After the outcome nothing is cut, and the slots are free again.
+    try conn.sendResponse(0, &ok_fields, true);
+    try testing.expect(!try conn.peerReset(0));
+    try conn.streamClosed(0);
+    try testing.expect(!conn.requestOpen());
+}
+
+test "neither STOP_SENDING nor a unidirectional reset stands in for a request" {
+    var wire: Wire = .{};
+    _ = wire.headers(&get_fields);
+    const conn = try Connection.create(gpa, .server, .{});
+    defer conn.destroy();
+    conn.bind(server_control, server_encoder, server_decoder);
+    var log: Log = .{};
+    defer log.deinit();
+    // Before the type of the stream, and inside it.
+    try testing.expect(!try conn.peerReset(2));
+    try log.feed(conn, 6, "\x40", false, 1);
+    try testing.expect(!try conn.peerReset(6));
+    try conn.streamClosed(6);
+    try conn.writeShut(0);
+    try testing.expect(!conn.requestOpen());
+    try testing.expectEqual(0, conn.next_request);
+    try log.feed(conn, 0, wire.bytes(), true, 100);
+    try testing.expect(std.mem.endsWith(u8, log.text.items, "0 head end\n0 end\n"));
+    // A client hears of resets only for requests that it sent.
+    const client = try Connection.create(gpa, .client, .{});
+    defer client.destroy();
+    try testing.expect(!try client.peerReset(0));
+}
+
 // Limits.
+
+/// Appends a literal field line whose value is Huffman coded in any case.
+fn huffmanLine(section: *std.ArrayList(u8), name: u8, value: []const u8) !void {
+    var head: [8]u8 = .{ 0x21, name } ++ @as([6]u8, undefined);
+    const len = prefix_coding.encodeInt(u32, 7, 0x80, @intCast(huffman.encodedLen(value)), head[2..]);
+    try section.appendSlice(gpa, head[0 .. 2 + len]);
+    _ = huffman.encode(value, try section.addManyAsSlice(gpa, huffman.encodedLen(value)));
+}
+
+test "a Huffman value counts as decoded, in whatever pieces it comes" {
+    const text: [16 * 1024]u8 = @splat(0x80);
+    // The name takes one octet of the 16 KiB.
+    for ([_]usize{ 10_000, text.len - 1, text.len }) |value_len| {
+        var section: std.ArrayList(u8) = .empty;
+        defer section.deinit(gpa);
+        try section.appendSlice(gpa, &qpack.section_prefix);
+        for (get_fields) |field| {
+            var line: [64]u8 = undefined;
+            try section.appendSlice(gpa, line[0..qpack.encodeField(field, &line)]);
+        }
+        try huffmanLine(&section, 'a', text[0..value_len]);
+        try testing.expect(section.items.len > 2 * value_len);
+        var input: std.ArrayList(u8) = .empty;
+        defer input.deinit(gpa);
+        var head: [16]u8 = undefined;
+        try input.appendSlice(gpa, head[0..frame.encodeFrameHeader(.{ .type = .headers, .len = @intCast(section.items.len) }, &head)]);
+        try input.appendSlice(gpa, section.items);
+        for ([_]usize{ 1, 1200, 1 << 20 }) |step| {
+            const conn = try Connection.create(gpa, .server, .{});
+            defer conn.destroy();
+            var log: Log = .{};
+            defer log.deinit();
+            try log.feed(conn, 0, input.items, true, step);
+            if (value_len == text.len) {
+                try testing.expect(std.mem.endsWith(u8, log.text.items, "0 section too large\n"));
+            } else {
+                try testing.expect(std.mem.endsWith(u8, log.text.items, "\x80\n0 head end\n0 end\n"));
+                try testing.expectEqual(value_len, std.mem.countScalar(u8, log.text.items, 0x80));
+            }
+        }
+    }
+}
+
+test "text behind a limit is not examined" {
+    // Six values of 16,000 octets that take 10,000 each. Four fit in 64 KiB.
+    const zeros: [16_000]u8 = @splat('0');
+    var section: std.ArrayList(u8) = .empty;
+    defer section.deinit(gpa);
+    try section.appendSlice(gpa, &qpack.section_prefix);
+    for (0..6) |_| try huffmanLine(&section, 'a', &zeros);
+    var input: std.ArrayList(u8) = .empty;
+    defer input.deinit(gpa);
+    var head: [16]u8 = undefined;
+    try input.appendSlice(gpa, head[0..frame.encodeFrameHeader(.{ .type = .headers, .len = @intCast(section.items.len) }, &head)]);
+    try input.appendSlice(gpa, section.items);
+    for ([_]usize{ 1, 1200, 1 << 20 }) |step| {
+        const conn = try Connection.create(gpa, .server, .{});
+        defer conn.destroy();
+        var log: Log = .{};
+        defer log.deinit();
+        const before = field_rules.octets_examined;
+        try log.feed(conn, 0, input.items, false, step);
+        const examined = field_rules.octets_examined - before;
+        try testing.expect(std.mem.endsWith(u8, log.text.items, "0 section too large\n"));
+        try testing.expectEqual(4 * (1 + zeros.len), examined);
+    }
+}
+
+test "static text obeys the name limit" {
+    // "x-frame-options: deny", as an index and with its name spelled out.
+    for ([_][]const u8{ "\xff\x22", "\x27\x08x-frame-options\x04deny" }) |line| {
+        for ([_]u32{ 10, 14, 15 }) |name_max| {
+            var wire: [64]u8 = undefined;
+            wire[0..4].* = .{ 1, @intCast(2 + line.len), 0, 0 };
+            @memcpy(wire[4..][0..line.len], line);
+            const conn = try Connection.create(gpa, .server, .{ .name_bytes_max = name_max });
+            defer conn.destroy();
+            var log: Log = .{};
+            defer log.deinit();
+            try log.feed(conn, 0, wire[0 .. 4 + line.len], false, 1);
+            try testing.expectEqual(name_max < 15, std.mem.startsWith(u8, log.text.items, "0 section too large\n"));
+        }
+    }
+}
 
 test "field sections over a limit are refused, and can be answered" {
     const pad: [20_000]u8 = @splat('v');
@@ -832,10 +973,10 @@ const Pair = struct {
         const client = try Connection.create(gpa, .client, options);
         errdefer client.destroy();
         const server = try Connection.create(gpa, .server, options);
+        errdefer server.destroy();
         client.bind(client_control, client_encoder, client_decoder);
         server.bind(server_control, server_encoder, server_decoder);
         var pair: Pair = .{ .client = client, .server = server };
-        errdefer pair.deinit();
         var log: Log = .{};
         defer log.deinit();
         try pair.move(client, server, &log);
@@ -1182,7 +1323,7 @@ test "mutated streams give the same events however they are cut, in every mode" 
     }
     // The generator must keep reaching all of these.
     for (outcomes.values) |count| try testing.expect(count > 300);
-    try testing.expectEqual(0xa808cdb19b0174cd, hash.final());
+    try testing.expectEqual(0xd4b000fd416c17bc, hash.final());
 }
 
 test "fuzz: any octets on any stream" {

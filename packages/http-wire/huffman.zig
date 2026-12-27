@@ -90,6 +90,11 @@ pub fn decodedLenMax(encoded_len: usize) usize {
     return encoded_len / 5 * 8 + encoded_len % 5 * 8 / 5;
 }
 
+/// Largest number of octets that `text_len` octets of text can take.
+pub fn encodedLenMax(text_len: usize) usize {
+    return (text_len * bits_max + 7) / 8;
+}
+
 /// Decodes a complete string and returns the written part of `out`.
 pub fn decode(in: []const u8, out: []u8) DecodeError![]u8 {
     var decoder: Decoder = .{};
