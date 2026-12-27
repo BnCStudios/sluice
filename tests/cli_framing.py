@@ -104,7 +104,7 @@ def h2_frame(kind, flags, stream, payload=b""):
 
 
 def serve_h2(context, listener, *endings):
-    """Answers each request with status 200 and the frames of its ending."""
+    """Answers each request with the frames of its ending."""
     raw, _ = listener.accept()
     with raw:
         raw.settimeout(5)
@@ -121,38 +121,74 @@ def serve_h2(context, listener, *endings):
                     if head[3] == 1:
                         break
                 assert int.from_bytes(head[5:], "big") == stream, head
-                conn.sendall(h2_frame(1, 4, stream, b"\x88") + ending(stream))
+                conn.sendall(ending(stream))
+            if endings[-1] is stall:
+                conn.settimeout(8)
+                while conn.recv(4096):  # until the client gives up
+                    pass
+
+
+def ok(stream, end=True):
+    return h2_frame(1, 4, stream, b"\x88") + (h2_frame(0, 1, stream) if end else b"")
+
+
+def goaway(last):
+    return h2_frame(7, 0, 0, last.to_bytes(4, "big") + bytes(4))
+
+
+def ok_and_goaway(stream):
+    return ok(stream) + goaway(stream)
+
+
+def reset(stream):
+    return ok(stream, end=False) + h2_frame(3, 0, stream, b"\0\0\0\2")
+
+
+def cut(stream):
+    return ok(stream, end=False)
+
+
+def stall(stream):
+    return ok(stream, end=False)
+
+
+def late_goaway(stream):
+    """The request crossed with the GOAWAY, so it was not processed."""
+    return goaway(stream - 2 if stream > 1 else 0)
+
+
+def refuse(stream):
+    return h2_frame(3, 0, stream, b"\0\0\0\7")
 
 
 def exercise_h2(context, ca, load):
-    """A response counts once it is complete, and a connection that is over is
-    replaced without losing a request."""
-    def end(stream):
-        return h2_frame(0, 1, stream)
-
-    def end_and_goaway(stream):
-        return end(stream) + h2_frame(7, 0, 0, stream.to_bytes(4, "big") + bytes(4))
-
-    def reset(stream):
-        return h2_frame(3, 0, stream, b"\0\0\0\2")
-
-    def cut(stream):
-        return b""
-
     context.set_alpn_protocols(["h2"])
-    connections = (end, end_and_goaway), (reset,), (cut,), (end,)
-    with socket.create_server(("127.0.0.1", 0)) as listener:
-        listener.settimeout(5)
-        args = [load, "--port", str(listener.getsockname()[1]), "--cacert", ca, "--proto", "h2", "-n", "5", "-c", "1", "-k"]
-        with subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as proc:
-            try:
-                for endings in connections:
-                    serve_h2(context, listener, *endings)
-                output = proc.communicate(timeout=5)[0].decode()
-            finally:
-                if proc.poll() is None:
-                    proc.kill()
-    assert proc.returncode == 0 and "2xx=3 " in output and "errors=2\n" in output, output
+    for keep_alive, connections, ok_count, errors in (
+        # A response counts once it is complete, and a connection that is over
+        # is replaced without losing a request.
+        (True, ((ok, ok_and_goaway), (reset,), (cut,), (ok,)), 3, 2),
+        # A server that stops in the middle costs one request and a few seconds.
+        (True, ((stall,), (ok,)), 1, 1),
+        # A request that the server did not process is sent again,
+        (True, ((ok, late_goaway), (refuse,), (ok,)), 2, 0),
+        (False, ((refuse,), (ok,), (ok,)), 2, 0),
+        # but not for ever.
+        (True, ((late_goaway,),) * 4 + ((refuse,),) * 4 + ((ok,),), 1, 2),
+        (False, ((refuse,),) * 4 + ((ok,),), 1, 1),
+    ):
+        with socket.create_server(("127.0.0.1", 0)) as listener:
+            listener.settimeout(10)
+            count = ok_count + errors
+            args = [load, "--port", str(listener.getsockname()[1]), "--cacert", ca, "--proto", "h2", "-n", str(count), "-c", "1"]
+            with subprocess.Popen(args + ["-k"] * keep_alive, stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as proc:
+                try:
+                    for endings in connections:
+                        serve_h2(context, listener, *endings)
+                    output = proc.communicate(timeout=5)[0].decode()
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
+        assert proc.returncode == 0 and f"2xx={ok_count} " in output and f"errors={errors}\n" in output, (connections, output)
 
 
 def main(client, load, h2=None):

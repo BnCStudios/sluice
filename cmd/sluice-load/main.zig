@@ -73,45 +73,72 @@ fn createH2Session() !*h2.Session {
     });
 }
 
-/// Returns the status of a response that arrived completely, or else 0.
-fn runOneH2OnSession(io: std.Io, session: *h2.Session, ssl: *c.SSL, sni: []const u8, path: []const u8) u16 {
+/// Socket wait limits, for HTTP/1.1 also the longest wait for progress.
+const io_timeout_ms = 5_000;
+/// Longest HTTP/2 exchange, however much arrives. HTTP/1.1 has the same limit.
+const h2_exchange_ns_max = 30 * std.time.ns_per_s;
+/// How often a request that the server did not process is sent again, each time
+/// on a new connection, before it counts as an error.
+const h2_retries_max = 3;
+
+const H2Outcome = union(enum) {
+    /// The final status of a response that arrived completely.
+    status: u16,
+    failed,
+    /// The server says that it did not process the request.
+    refused,
+
+    fn code(outcome: H2Outcome) u16 {
+        return switch (outcome) {
+            .status => |status| status,
+            .failed, .refused => 0,
+        };
+    }
+};
+
+fn runOneH2OnSession(io: std.Io, session: *h2.Session, ssl: *c.SSL, sni: []const u8, path: []const u8) H2Outcome {
     const NoBody = struct {
         pub fn read(_: @This(), _: h2.StreamId, _: []u8) h2.Read {
             return .failed;
         }
     };
+    const deadline = std.Io.Clock.awake.now(io).nanoseconds + h2_exchange_ns_max;
     var response: H2Response = .{ .stream = session.request(&.{
         .{ .name = ":method", .value = "GET" },
         .{ .name = ":scheme", .value = "https" },
         .{ .name = ":authority", .value = sni },
         .{ .name = ":path", .value = path },
-    }, .{}) catch return 0 };
+    }, .{}) catch return .failed };
 
     var rx_buf: [8192]u8 = undefined;
-    while (!response.over) {
-        while (true) {
-            const bytes = session.output(NoBody{}) catch return 0;
+    var can_send = true;
+    while (response.outcome == null) {
+        while (can_send) {
+            const bytes = session.output(NoBody{}) catch return .failed;
             if (bytes.len == 0) break;
             const n = c.SSL_write(ssl, bytes.ptr, @intCast(bytes.len));
-            if (n <= 0) return 0;
+            if (n <= 0) {
+                // A GOAWAY sent before the server closed can still be read.
+                can_send = false;
+                break;
+            }
             session.sent(@intCast(n));
             while (session.takeEvent()) |event| response.note(event);
         }
-        if (response.over or session.hasFailed()) break;
+        if (response.outcome != null) break;
         const n = c.SSL_read(ssl, &rx_buf, rx_buf.len);
-        if (n <= 0) return 0;
-        const now_ns: i64 = @intCast(std.Io.Clock.awake.now(io).nanoseconds);
-        response.receive(session, rx_buf[0..@intCast(n)], now_ns) catch return 0;
+        const now_ns = std.Io.Clock.awake.now(io).nanoseconds;
+        if (n <= 0 or now_ns >= deadline) return .failed;
+        response.receive(session, rx_buf[0..@intCast(n)], @intCast(now_ns)) catch return .failed;
+        if (session.hasFailed() and response.outcome == null) return .failed;
     }
-    return if (response.complete) response.status else 0;
+    return response.outcome.?;
 }
 
 const H2Response = struct {
     stream: h2.StreamId,
     status: u16 = 0,
-    over: bool = false,
-    /// It ended normally, so its status counts.
-    complete: bool = false,
+    outcome: ?H2Outcome = null,
 
     /// Hands all of `bytes` to the session, which can include the start of a
     /// frame after the response.
@@ -127,16 +154,20 @@ const H2Response = struct {
                 response.status = std.fmt.parseInt(u16, field.value, 10) catch 0;
             },
             .closed => |closed| if (closed.stream == response.stream) {
-                response.over = true;
-                response.complete = closed.code == .no_error and !closed.by_peer;
+                response.outcome = if (closed.code == .no_error and !closed.by_peer)
+                    .{ .status = response.status }
+                else if (closed.code == .refused_stream and closed.by_peer and response.status == 0)
+                    .refused
+                else
+                    .failed;
             },
             else => {},
         }
     }
 };
 
-fn runOneH2(io: std.Io, ssl: *c.SSL, sni: []const u8, path: []const u8) u16 {
-    const session = createH2Session() catch return 0;
+fn runOneH2(io: std.Io, ssl: *c.SSL, sni: []const u8, path: []const u8) H2Outcome {
+    const session = createH2Session() catch return .failed;
     defer session.release();
     return runOneH2OnSession(io, session, ssl, sni, path);
 }
@@ -216,8 +247,10 @@ fn workerH3(ctx: WorkerCtx) void {
     }
 }
 
-// Only request a replacement session after claiming and recording a sample.
-fn workerKeepAlive(ctx: WorkerCtx) bool {
+// Only request a replacement session after claiming and recording a sample, or
+// to send a refused HTTP/2 request again. `h2_retries` is how often that was
+// done for a request that is claimed and not recorded yet, or else 0.
+fn workerKeepAlive(ctx: WorkerCtx, h2_retries: *u32) bool {
     var resp_buf: [http_wire.header_bytes_max]u8 = undefined;
 
     var stream = core_io.os_driver.TcpStream.connect(ctx.io, .{ .ip_v4 = ctx.ip, .port = ctx.port }) catch {
@@ -227,7 +260,7 @@ fn workerKeepAlive(ctx: WorkerCtx) bool {
         return false;
     };
     defer stream.close(ctx.io);
-    if (ctx.proto == .h1) stream.setTimeouts(5_000, 5_000);
+    stream.setTimeouts(io_timeout_ms, io_timeout_ms);
 
     const ssl = c.SSL_new(ctx.ssl_ctx orelse return false) orelse return false;
     defer c.SSL_free(ssl);
@@ -260,15 +293,19 @@ fn workerKeepAlive(ctx: WorkerCtx) bool {
 
         // A new session accepts at least one request.
         while (session.acceptsRequests()) {
-            const idx = g_next_req.fetchAdd(1, .acq_rel);
-            if (idx >= ctx.total_requests) return false;
+            if (h2_retries.* == 0 and g_next_req.fetchAdd(1, .acq_rel) >= ctx.total_requests) return false;
 
             const t0 = std.Io.Clock.awake.now(ctx.io);
-            const status = runOneH2OnSession(ctx.io, session, ssl, ctx.verify_name, ctx.path);
+            const outcome = runOneH2OnSession(ctx.io, session, ssl, ctx.verify_name, ctx.path);
             const t1 = std.Io.Clock.awake.now(ctx.io);
+            if (outcome == .refused and h2_retries.* < h2_retries_max) {
+                h2_retries.* += 1;
+                break;
+            }
+            h2_retries.* = 0;
             const dur_ns: u64 = @intCast(@max(1, t0.durationTo(t1).nanoseconds));
-            recordSample(status, dur_ns);
-            if (status == 0) break;
+            recordSample(outcome.code(), dur_ns);
+            if (outcome != .status) break;
         }
         return true;
     } else {
@@ -299,17 +336,22 @@ fn workerMain(ctx: WorkerCtx) void {
         return;
     }
     if (ctx.keep_alive) {
-        while (g_next_req.load(.acquire) < ctx.total_requests) {
-            if (!workerKeepAlive(ctx)) break;
+        var h2_retries: u32 = 0;
+        while (h2_retries != 0 or g_next_req.load(.acquire) < ctx.total_requests) {
+            if (!workerKeepAlive(ctx, &h2_retries)) break;
         }
+        // The connection for another try could not be made.
+        if (h2_retries != 0) _ = g_errors.fetchAdd(1, .monotonic);
         return;
     }
 
     var resp_buf: [http_wire.header_bytes_max]u8 = undefined;
+    var h2_retries: u32 = 0;
 
     while (true) {
-        const idx = g_next_req.fetchAdd(1, .acq_rel);
-        if (idx >= ctx.total_requests) break;
+        const retries = h2_retries;
+        h2_retries = 0;
+        if (retries == 0 and g_next_req.fetchAdd(1, .acq_rel) >= ctx.total_requests) break;
 
         const t0 = std.Io.Clock.awake.now(ctx.io);
         var stream = core_io.os_driver.TcpStream.connect(ctx.io, .{ .ip_v4 = ctx.ip, .port = ctx.port }) catch {
@@ -317,7 +359,7 @@ fn workerMain(ctx: WorkerCtx) void {
             continue;
         };
         defer stream.close(ctx.io);
-        if (ctx.proto == .h1) stream.setTimeouts(5_000, 5_000);
+        stream.setTimeouts(io_timeout_ms, io_timeout_ms);
 
         const ssl = c.SSL_new(ctx.ssl_ctx orelse {
             _ = g_errors.fetchAdd(1, .monotonic);
@@ -347,7 +389,13 @@ fn workerMain(ctx: WorkerCtx) void {
 
         var status: u16 = 0;
         if (build_options.enable_h2 and ctx.proto == .h2) {
-            status = runOneH2(ctx.io, ssl, ctx.verify_name, ctx.path);
+            const outcome = runOneH2(ctx.io, ssl, ctx.verify_name, ctx.path);
+            if (outcome == .refused and retries < h2_retries_max) {
+                _ = c.SSL_shutdown(ssl);
+                h2_retries = retries + 1;
+                continue;
+            }
+            status = outcome.code();
         } else if (stream.setNonBlocking()) {
             if (cli_http1.get(ctx.io, &stream, ssl, ctx.verify_name, ctx.path, false, null, &resp_buf, .discard)) |result| {
                 status = result.status;
@@ -558,11 +606,11 @@ test "an HTTP/2 connection outlives reads that end inside a frame and many cheap
             if (bytes.len == 0) break;
             session.sent(bytes.len);
         }
-        try std.testing.expect(!response.over);
+        try std.testing.expectEqual(null, response.outcome);
         var head = "\x00\x00\x01\x01\x05\x00\x00\x00\x00\x89".*;
         std.mem.writeInt(u32, head[5..9], response.stream, .big);
         try response.receive(session, &(head ++ ping[0..5].*), now_ns);
-        try std.testing.expectEqual(H2Response{ .stream = response.stream, .status = 204, .over = true, .complete = true }, response);
+        try std.testing.expectEqual(H2Outcome{ .status = 204 }, response.outcome);
         try std.testing.expect(!session.hasFailed());
     }
 }
