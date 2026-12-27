@@ -11,7 +11,7 @@
 # off, so that both backends have the same ones. The source is what the build
 # fetched:
 #   zig build zig-tls-harness -Dprofile=tls -Dtls-backend=zig -Doptimize=ReleaseSafe
-#   packages/tls/zig_tls/harness/bogo.sh zig-pkg/N-V-__8AAE0N8* zig-out/bin/zig-tls-shim zig out
+#   bash packages/tls/zig_tls/harness/bogo.sh zig-pkg/N-V-__8AAE0N8* zig-out/bin/zig-tls-shim zig out
 # Needs go and python3. WORKERS sets the number of tests at once (default 8);
 # RUNNER names a compiled runner to use instead of building it.
 set -euo pipefail
