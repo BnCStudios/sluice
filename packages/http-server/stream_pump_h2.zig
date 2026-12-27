@@ -370,6 +370,19 @@ pub fn Ops(comptime Self: type) type {
             return pending_tx <= (tx_buf_bytes / 2);
         }
 
+        /// Whether progress on the connection is progress for this stream: the client
+        /// has yet to receive some of its DATA, or its DATA waits only for room. That
+        /// includes a connection window closed by DATA still on its way to the client.
+        pub fn sharesProgress(slot: *const ConnSlot, stream_id: i32, more_waiting: bool) bool {
+            if (comptime !use_h2) return false;
+            const hs = slot.h2_sess orelse return false;
+            const st = slot.findH2StreamConst(stream_id) orelse return false;
+            if (slot.send_progress.acked < st.data_end) return true;
+            if (!more_waiting and st.resp_off == st.resp_len) return false;
+            if ((hs.streamSendWindow(@intCast(stream_id)) orelse 0) <= 0) return false;
+            return hs.send_window > 0 or slot.send_progress.acked < slot.h2_data_end;
+        }
+
         pub fn pushResponseBytesH2(self: *Self, conn_id: ConnId, stream_id: i32, data: []const u8) !usize {
             if (comptime !use_h2) return error.H2Disabled;
             const idx = self.findSlotIndex(conn_id) orelse return error.UnknownConn;
@@ -920,7 +933,15 @@ pub fn Ops(comptime Self: type) type {
             pub fn read(source: BodySource, id: h2.StreamId, out: []u8) h2.Read {
                 if (source.slot.h2_sess != source.session) return .failed;
                 const st = source.slot.findH2Stream(id) orelse return .failed;
-                return wire.readH2Body(st, source.session, id, out);
+                const read_result = wire.readH2Body(st, source.session, id, out);
+                if (read_result == .data and read_result.data.len > 0 and source.slot.h2_sess == source.session and source.slot.findH2Stream(id) == st) {
+                    // This frame goes out behind everything queued so far.
+                    const slot = source.slot;
+                    const queued = slot.send_progress.written + (slot.tx_len - slot.tx_off) + slot.filter.pendingRawBytes();
+                    st.data_end = queued + http_wire.h2_frame.header_len + read_result.data.len;
+                    slot.h2_data_end = st.data_end;
+                }
+                return read_result;
             }
         };
 

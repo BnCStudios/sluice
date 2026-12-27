@@ -1735,6 +1735,7 @@ pub fn Ops(comptime Self: type) type {
                                         made_progress = true;
                                         slot.tx_off += @intCast(wn);
                                         slot.last_activity_ns = now_ns;
+                                        slot.send_progress.wrote(wn, now_ns);
                                         if (slot.tx_off == slot.tx_len) {
                                             slot.tx_off = 0;
                                             slot.tx_len = 0;

@@ -12,6 +12,7 @@ pub const os_driver = @import("os_driver.zig");
 pub const unix_listener = @import("unix_listener.zig");
 pub const poller = @import("poller.zig");
 pub const nb_connect = @import("nb_connect.zig");
+pub const SendProgress = @import("send_progress.zig").SendProgress;
 pub const admission = @import("admission.zig");
 pub const Poller = poller.Poller;
 pub const AcceptError = poller.AcceptError;
@@ -1116,6 +1117,7 @@ test {
     _ = os_driver;
     _ = poller;
     _ = nb_connect;
+    _ = SendProgress;
     _ = admission;
     _ = pump;
     _ = tcp_pump;

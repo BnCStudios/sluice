@@ -227,6 +227,7 @@ pub const BodyStreamState = union(enum) {
 /// Pure-Zig zero-C-dependency pass-through byte filter for plain TCP / `http://` / `ws://` / SSE.
 pub const PassThroughFilter = struct {
     pub const Config = struct {
+        /// On Linux, a peer still receiving queued output is not idle.
         idle_timeout_ns: i64 = 5_000_000_000,
         /// Per-phase read deadline in nanoseconds (`0` disables): bounds the handshake phase and each request head/body read phase separately.
         request_timeout_ns: i64 = 30_000_000_000,
@@ -657,6 +658,8 @@ pub const H2StreamSlot = struct {
     resp_buf: [h2_resp_buf_bytes]u8 = @splat(0),
     resp_len: u32 = 0,
     resp_off: u32 = 0,
+    /// Where this stream's last DATA ends among the bytes sent on the connection.
+    data_end: u64 = 0,
     body_stream: BodyStreamState = .none,
     trailer_buf: [2048]u8 = @splat(0),
     trailer_len: u16 = 0,
@@ -684,6 +687,7 @@ pub const H2StreamSlot = struct {
         self.started_ns = 0;
         self.ready_now_ns = 0;
         self.stream_id = 0;
+        self.data_end = 0;
         self.method_len = 0;
         self.path_len = 0;
         self.target_too_long = false;

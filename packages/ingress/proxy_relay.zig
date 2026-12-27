@@ -144,6 +144,10 @@ pub const QueuedProxyHandoff = struct {
         return self.pump.canPushResponse(job.ev.conn_id, job.ev.stream_id);
     }
 
+    pub fn clientMovedNs(self: QueuedProxyHandoff, job: *const state.origin_queue.Job, now_ns: i64, min_gap_ns: i64) ?i64 {
+        return self.pump.responseMovedNs(job.ev.conn_id, job.ev.stream_id, job.client_wait == .room, now_ns, min_gap_ns);
+    }
+
     pub fn pushBody(self: QueuedProxyHandoff, job: *const state.origin_queue.Job, data: []const u8) !usize {
         const touch_ns: i64 = @intCast(@max(0, std.Io.Clock.awake.now(self.io).nanoseconds));
         self.pump.touchConn(job.ev.conn_id, touch_ns);

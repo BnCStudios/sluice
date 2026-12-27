@@ -148,6 +148,9 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
             poll_hangup: bool = false,
             close_reason: CloseReason = .response_sent,
             last_activity_ns: i64 = 0,
+            send_progress: core_io.SendProgress = .{},
+            /// Where the last DATA of any stream ends among the bytes sent.
+            h2_data_end: u64 = 0,
             request_started_ns: ?i64 = null,
             /// See `setResponseDeadline`.
             response_deadline_ns: ?i64 = null,
@@ -416,6 +419,8 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                 slot.close_after_flush = false;
                 slot.close_reason = .app_closed;
                 slot.last_activity_ns = 0;
+                slot.send_progress = .{};
+                slot.h2_data_end = 0;
                 slot.request_started_ns = null;
                 slot.response_deadline_ns = null;
                 if (comptime use_h2) {
@@ -1232,7 +1237,14 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                     }
                 }
                 const idle_ns = if (slot.mode == .ws_tunnel) slot.upstream.tunnel_idle_ns else self.cfg.idle_timeout_ns;
-                if (now_ns - slot.last_activity_ns >= idle_ns) {
+                const quiet_ns = now_ns - slot.last_activity_ns;
+                const sample_ns = @divTrunc(idle_ns, core_io.SendProgress.samples_per_idle);
+                const expired = quiet_ns >= idle_ns;
+                const gap_ns = if (expired) 0 else sample_ns;
+                const draining = quiet_ns >= sample_ns and slot.send_progress.sample(slot.fd, now_ns, gap_ns) and
+                    (slot.send_progress.pending or slot.hasPendingTx());
+                if (draining) slot.last_activity_ns = now_ns;
+                if (expired and !draining) {
                     self.releaseSlot(slot, true, .idle_timeout);
                     self.rr_cursor = @intCast((idx + 1) % max_conns);
                     evicted += 1;
@@ -1396,6 +1408,20 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
         pub fn canPushResponse(self: *const Self, conn_id: ConnId, stream_id: i32) bool {
             if (stream_id > 0) return h2_ops.canPushResponseH2(self, conn_id, stream_id);
             return io_ops.canPushResponseHttp1(self, conn_id);
+        }
+
+        /// When the client last took response bytes, or null if that says nothing about
+        /// this stream. A producer that the client holds up can use it to tell a slow
+        /// client from a stalled one. `more_waiting` means the producer has bytes that
+        /// `canPushResponse` holds back. Asks the kernel at most every `min_gap_ns`.
+        pub fn responseMovedNs(self: *Self, conn_id: ConnId, stream_id: i32, more_waiting: bool, now_ns: i64, min_gap_ns: i64) ?i64 {
+            const idx = self.findSlotIndex(conn_id) orelse return null;
+            const slot = &self.slots[idx];
+            _ = slot.send_progress.sample(slot.fd, now_ns, min_gap_ns);
+            // Another stream's traffic must not excuse a client that refuses to read
+            // this one, or a producer that has fallen silent.
+            if (stream_id > 0 and !h2_ops.sharesProgress(slot, stream_id, more_waiting)) return null;
+            return slot.send_progress.moved_ns;
         }
 
         pub fn pushResponseBytes(self: *Self, conn_id: ConnId, stream_id: i32, data: []const u8) !usize {
@@ -1754,6 +1780,73 @@ test "HTTP/2 drains sibling requests across repeated one-event ring saturation" 
     try std.testing.expect(pump.pollEvent() == null);
     try std.testing.expect(!pump.pending_work);
     try std.testing.expectEqual(0, pump.events_dropped);
+}
+
+test "HTTP/2 progress counts only for a stream with bytes on the way or waiting for room" {
+    if (comptime !build_options.enable_h2) return;
+    const t = std.testing;
+    const Filter = struct {
+        pub const Config = PassThroughFilter.Config;
+        pub const Context = PassThroughFilter.Context;
+        pub const ConnState = PassThroughFilter.ConnState;
+    };
+    const Pump = StreamPump(Filter, 1, 8);
+    const pump = try t.allocator.create(Pump);
+    defer t.allocator.destroy(pump);
+    try pump.initInPlace(t.io, .{ .enable_h2 = true });
+    defer pump.deinit();
+    const cid = try pump.openConn(0);
+    _ = pump.pollEvent();
+    const slot = &pump.slots[0];
+    slot.handshake_done = true;
+    try t.expect(Pump.h2_ops.initSlotH2(pump, 0, 1));
+    // SETTINGS gives every stream a window of 100 bytes.
+    _ = try pump.feedRaw(cid, "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\x00\x00\x06\x04\x00\x00\x00\x00\x00\x00\x04\x00\x00\x00\x64" ++
+        "\x00\x00\x06\x01\x05\x00\x00\x00\x01\x82\x87\x84\x01\x01x" ++
+        "\x00\x00\x06\x01\x05\x00\x00\x00\x03\x82\x87\x84\x01\x01x", 1);
+    const resp = http_server.Response{ .status = 200 };
+    for ([_]i32{ 1, 3 }) |id| {
+        try t.expectEqual(id, pump.pollEvent().?.http_request.stream_id);
+        try pump.beginPushH2Response(cid, id, &resp, false);
+    }
+    const chunk: [100]u8 = @splat('a');
+    try t.expectEqual(chunk.len, try pump.pushResponseBytes(cid, 1, &chunk));
+    const end = slot.findH2Stream(1).?.data_end;
+    var tx: [1024]u8 = undefined;
+    try t.expectEqual(end, pump.drainRaw(cid, &tx));
+
+    slot.send_progress.wrote(@intCast(end), 50);
+    for ([_]bool{ false, true }) |more_waiting| {
+        // The window is closed. The stream moves until its last byte has arrived.
+        slot.send_progress.acked = end - 1;
+        try t.expectEqual(50, pump.responseMovedNs(cid, 1, more_waiting, 60, 0));
+        slot.send_progress.acked = end;
+        try t.expectEqual(null, pump.responseMovedNs(cid, 1, more_waiting, 60, 0));
+        // This window is open, so it depends on whether the producer has more.
+        try t.expectEqual(if (more_waiting) @as(?i64, 50) else null, pump.responseMovedNs(cid, 3, more_waiting, 60, 0));
+    }
+
+    // Stream 1 gets a window larger than the connection's and closes the latter.
+    _ = try pump.feedRaw(cid, "\x00\x00\x04\x08\x00\x00\x00\x00\x01\x00\x02\x00\x00", 61);
+    const body: [4096]u8 = @splat('b');
+    for (0..64) |_| {
+        _ = try pump.pushResponseBytes(cid, 1, &body);
+        const n = pump.drainRaw(cid, &tx);
+        slot.send_progress.wrote(n, 70);
+        while (true) {
+            const more = pump.drainRaw(cid, &tx);
+            if (more == 0) break;
+            slot.send_progress.wrote(more, 70);
+        }
+    }
+    try t.expectEqual(0, slot.h2_sess.?.send_window);
+    try t.expectEqual(slot.h2_data_end, slot.send_progress.written);
+    // Stream 3 waits for a connection update that depends on stream 1's bytes.
+    slot.send_progress.acked = slot.h2_data_end - 1;
+    try t.expectEqual(70, pump.responseMovedNs(cid, 3, true, 80, 0));
+    try t.expectEqual(null, pump.responseMovedNs(cid, 3, false, 80, 0));
+    slot.send_progress.acked = slot.h2_data_end;
+    try t.expectEqual(null, pump.responseMovedNs(cid, 3, true, 80, 0));
 }
 
 test "H2 pre-ACK reservation expires despite traffic and spares ACKed and GET-only peers" {
