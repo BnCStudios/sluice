@@ -1,0 +1,366 @@
+#!/usr/bin/env python3
+"""Feeds the scripts here doctored results and checks that they notice.
+
+usage: python3 -I selftest.py [zig-tls-shim]
+
+Needs bash, python3, timeout and openssl, and nothing to be built. With a shim
+it also plays a broken QUIC peer to it.
+"""
+import json
+import os
+import shutil
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import textwrap
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+SHIM = None
+
+
+class Case(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="selftest-")
+        self.addCleanup(shutil.rmtree, self.dir)
+
+    def path(self, *parts):
+        return os.path.join(self.dir, *parts)
+
+    def write(self, name, text, mode=0o644):
+        os.makedirs(os.path.dirname(self.path(name)), exist_ok=True)
+        with open(self.path(name), "w") as f:
+            f.write(textwrap.dedent(text))
+        os.chmod(self.path(name), mode)
+        return self.path(name)
+
+    def run_script(self, good, *command, shows=(), **environment):
+        done = subprocess.run(command, capture_output=True, text=True, stdin=subprocess.DEVNULL, cwd=self.dir,
+                              env=dict(os.environ, **environment), timeout=120)
+        text = done.stdout + done.stderr
+        self.assertEqual(done.returncode == 0, good, text)
+        for part in shows:
+            self.assertIn(part, text)
+        return text
+
+
+class Bogo(Case):
+    """bogo.sh with a runner that only pretends."""
+
+    LIST = """\
+        # A comment.
+        FAIL A-Known [bad error, remote error: illegal parameter]  # an old difference
+        PASS A-One
+        SKIP A-Two
+        PASS B-One
+        """
+    GOOD = {"A-Known": "FAIL", "A-One": "PASS", "A-Two": "SKIP", "B-One": "PASS"}
+    LOG = "FAILED (A-Known)\nbad error (wanted ':X:' / ''): local error 'remote error: illegal parameter', child error 'exit status 1', stdout:\n"
+
+    def setUp(self):
+        super().setUp()
+        for name in ("bogo.sh", "baseline.py", "bogo.json"):
+            shutil.copy(os.path.join(HERE, name), self.dir)
+        self.write("bogo-zig.txt", self.LIST)
+        self.write("source/ssl/test/runner/none", "")
+        self.write("shim", "", 0o755)
+
+    def bogo(self, good, results, *flags, status=None, log=LOG, end="", shows=(), **environment):
+        report = {"interrupted": False, "tests": {name: {"actual": result} for name, result in (results or {}).items()}}
+        if status is None:
+            status = int("FAIL" in (results or {}).values())
+        runner = self.write("runner", f"""\
+            #!/usr/bin/env python3
+            import os, sys, time
+            print({log!r}, flush=True)
+            if {results is not None}:
+                with open(sys.argv[sys.argv.index("-json-output") + 1], "w") as f:
+                    f.write({json.dumps(report)!r})
+            {end}
+            sys.exit({status})
+            """, 0o755)
+        return self.run_script(good, "bash", self.path("bogo.sh"), "source", "shim", "zig", "out", *flags, shows=shows, RUNNER=runner, **environment)
+
+    def test_expected(self):
+        self.bogo(True, self.GOOD, shows=["known FAIL [bad error, remote error: illegal parameter]: A-Known (an old difference)"])
+
+    def test_only_skips(self):
+        self.bogo(False, dict.fromkeys(self.GOOD, "SKIP"), shows=["no test passed"])
+
+    def test_only_skips_as_listed(self):
+        self.write("bogo-zig.txt", "SKIP A-Two\n")
+        self.bogo(False, {"A-Two": "SKIP"}, shows=["no test passed"])
+
+    def test_no_tests(self):
+        self.bogo(False, {})
+
+    def test_pass_becomes_skip(self):
+        self.bogo(False, {**self.GOOD, "B-One": "SKIP"}, shows=["CHANGED B-One: expected PASS, got SKIP"])
+
+    def test_skip_becomes_pass(self):
+        self.bogo(False, {**self.GOOD, "A-Two": "PASS"}, shows=["FIXED A-Two"])
+
+    def test_known_failure_passes(self):
+        self.bogo(False, {**self.GOOD, "A-Known": "PASS"}, shows=["FIXED A-Known"])
+
+    def test_known_failure_changes(self):
+        log = self.LOG.replace("bad error (wanted ':X:' / '')", "unexpected success").replace("remote error: illegal parameter", "none")
+        self.bogo(False, self.GOOD, log=log, shows=["got FAIL [unexpected success, none]"])
+
+    def test_new_failure(self):
+        self.bogo(False, {**self.GOOD, "B-One": "FAIL"}, shows=["CHANGED B-One"])
+
+    def test_missing(self):
+        self.bogo(False, {n: r for n, r in self.GOOD.items() if n != "B-One"}, shows=["MISSING B-One"])
+
+    def test_new(self):
+        self.bogo(False, {**self.GOOD, "C-One": "PASS"}, shows=["NEW C-One"])
+
+    def test_runner_crashes_early(self):
+        self.bogo(False, None, status=2, shows=["exit status 2"])
+
+    def test_runner_crashes_after_its_report(self):
+        self.bogo(False, self.GOOD, status=2, shows=["status 2, which its results do not explain"])
+
+    def test_runner_fails_without_a_failed_test(self):
+        self.write("bogo-zig.txt", "PASS B-One\n")
+        self.bogo(True, {"B-One": "PASS"})
+        self.bogo(False, {"B-One": "PASS"}, status=1)
+
+    def test_runner_is_killed(self):
+        self.bogo(False, self.GOOD, end="os.kill(os.getpid(), 9)", shows=["status 137"])
+
+    def test_runner_hangs(self):
+        self.bogo(False, self.GOOD, end="time.sleep(60)", shows=["status 124"], TIMEOUT="1")
+
+    def test_old_results_do_not_count(self):
+        self.bogo(True, self.GOOD)
+        self.bogo(False, None, status=0)
+
+    def test_second_attempt(self):
+        self.bogo(False, self.GOOD, log=self.LOG + "Retrying B-One (signal: aborted)\n", shows=["B-One (signal: aborted)"])
+
+    def test_failure_needs_a_reason(self):
+        for reason in ("", "  # ?"):
+            self.write("bogo-zig.txt", self.LIST.replace("  # an old difference", reason))
+            self.bogo(False, self.GOOD, shows=["NO REASON"])
+
+    def test_only(self):
+        some = {n: r for n, r in self.GOOD.items() if n.startswith("A-")}
+        self.bogo(True, some, "--only", "A-*")
+        self.bogo(False, {**some, "A-One": "SKIP"}, "--only", "A-*")
+        self.bogo(False, {n: r for n, r in some.items() if n != "A-Two"}, "--only", "A-*", shows=["MISSING A-Two"])
+        self.bogo(False, some, "--only", "A-*;B-*", shows=["MISSING B-One"])
+        self.bogo(False, {}, "--only", "X-*")
+        self.bogo(False, some, "--only", "")
+
+    def test_race(self):
+        listed = self.LIST.replace("FAIL A-Known [bad error, remote error: illegal parameter]", "FAIL|PARTIAL A-Known")
+        self.write("bogo-zig.txt", listed)
+        self.bogo(True, self.GOOD)
+        self.bogo(True, self.GOOD, "--update")
+        with open(self.path("bogo-zig.txt")) as f:
+            self.assertIn("FAIL|PARTIAL A-Known  # an old difference\n", f.read())
+        self.bogo(False, {**self.GOOD, "A-Known": "PASS"}, shows=["FIXED A-Known"])
+        self.bogo(False, {n: r for n, r in self.GOOD.items() if n != "A-Known"}, shows=["MISSING A-Known"])
+        self.write("bogo-zig.txt", listed.replace("PARTIAL", "PASS"))
+        self.bogo(False, self.GOOD, shows=["cannot read"])
+
+    def test_no_list(self):
+        os.remove(self.path("bogo-zig.txt"))
+        self.bogo(False, self.GOOD, shows=["there is no list"])
+
+    def test_update(self):
+        self.bogo(True, {"A-One": "PASS", "A-New": "SKIP"}, "--only", "A-*", "--update")
+        with open(self.path("bogo-zig.txt")) as f:
+            self.assertEqual(f.read(), "# A comment.\nSKIP A-New\nPASS A-One\nPASS B-One\n")
+        self.bogo(False, {**self.GOOD, "B-One": "PASS"}, "--update", shows=["NO REASON"])
+
+    def test_include(self):
+        os.rename(self.path("bogo-zig.txt"), self.path("base.txt"))
+        lines = "include base.txt\nPASS A-Known\nABSENT A-Two\n"
+        self.write("bogo-zig.txt", lines)
+        results = {"A-Known": "PASS", "A-One": "PASS", "B-One": "PASS"}
+        self.bogo(True, results)
+        self.bogo(True, results, "--update")
+        with open(self.path("bogo-zig.txt")) as f:
+            self.assertEqual(sorted(f.read().splitlines()), sorted(lines.splitlines()))
+        self.bogo(False, self.GOOD)
+
+
+class Anvil(Case):
+    """anvil.sh with a container that only pretends."""
+
+    GOOD = {"One.a": "STRICTLY_SUCCEEDED", "One.b": "FULLY_FAILED", "One.c": "DISABLED", "One.d": "CONCEPTUALLY_SUCCEEDED", "One.e": "STRICTLY_SUCCEEDED"}
+
+    def anvil(self, good, results, status=0, finished=None, shows=(), listed="PASS One.a\nFAIL One.b [why]  # known\nDISABLED One.c\nCONCEPTUAL One.d\nPASS One.e\n"):
+        for name in ("anvil.sh", "baseline.py"):
+            shutil.copy(os.path.join(HERE, name), self.dir)
+        self.write("anvil-server.txt", listed)
+        self.write("file", "")
+        shutil.rmtree(self.path("ready"), ignore_errors=True)
+        for name, result in results.items():
+            kind, method = name.split(".")
+            test = {"TestClass": "de.rub.nds.tlstest.suite.tests." + kind, "TestMethod": method, "Result": result, "FailedReason": "why ==> x", "TestCases": []}
+            self.write(f"ready/results/{name}/_testRun.json", json.dumps(test))
+        count = len(results)
+        report = {"TotalTests": count, "FinishedTests": count if finished is None else finished, "TestSuiteErrorTests": 0}
+        self.write("ready/report.json", json.dumps(report))
+        podman = self.write("podman", f"#!/bin/sh\ncp -r ready out/results\nexit {status}\n", 0o755)
+        self.run_script(good, "bash", self.path("anvil.sh"), "server", "file", "file", "file", "out", shows=shows, PODMAN=podman)
+
+    def test_all(self):
+        self.anvil(True, self.GOOD, shows=["known FAIL [why]: One.b (known)"])
+        self.anvil(False, {**self.GOOD, "One.a": "PARTIALLY_FAILED"}, shows=["CHANGED One.a"])
+        self.anvil(False, {**self.GOOD, "One.a": "DISABLED"}, shows=["CHANGED One.a"])
+        self.anvil(False, dict.fromkeys(self.GOOD, "DISABLED"), shows=["no test passed"])
+        self.anvil(False, {**self.GOOD, "One.b": "STRICTLY_SUCCEEDED"}, shows=["FIXED One.b"])
+        self.anvil(False, {n: r for n, r in self.GOOD.items() if n != "One.c"}, shows=["MISSING One.c"])
+        self.anvil(False, self.GOOD, status=1, shows=["ended with status 1"])
+        self.anvil(False, self.GOOD, finished=2, shows=["2 of 5 tests finished"])
+
+
+class Tlsfuzzer(Case):
+    """tlsfuzzer.py with a script that prints a prepared log."""
+
+    PASSED = ["sanity", "sanity", "one"]
+    REFUSED = {"insecure renegotiation": 'AssertionError: Unexpected message from peer: Alert(fatal, no_renegotiation)'}
+    EXPECTED = {"a": {"pass": 3, "failures": [
+        {"kind": "outside", "reason": "never", "outcome": REFUSED["insecure renegotiation"], "conversations": ["insecure renegotiation"]}]}}
+
+    def fuzz(self, good, passed=PASSED, failed=REFUSED, expected=EXPECTED, *flags, shows=(), end="", fail_count=None):
+        self.write("peer", "#!/usr/bin/env python3\nimport time\nprint('listening on 1', flush=True)\ntime.sleep(60)\n", 0o755)
+        log = "".join(f"{name} ...\nOK\n\n" for name in passed)
+        log += "".join(f"{name} ...\nError encountered\nError while processing\nTraceback (most recent call last):\n  File \"x\", line 1\n    raise\n{error}\n\n" for name, error in failed.items())
+        log += f"Test end\nTOTAL: 9\nSKIP: 0\nPASS: {len(passed)}\nXFAIL: 0\nFAIL: {len(failed) if fail_count is None else fail_count}\nXPASS: 0\n"
+        log += "FAILED:\n\t" + "\n\t".join(map(repr, failed)) + "\n" if failed else ""
+        self.write("scripts/test-a.py", f"import os, sys\nprint({log!r}, flush=True)\n{end}\nsys.exit({int(bool(failed))})\n")
+        self.write("list.json", json.dumps({"scripts": {}, "groups": [{"server": [], "tests": [["test-a.py"]]}]}))
+        self.write("expected.json", json.dumps(expected))
+        return self.run_script(good, sys.executable, "-I", os.path.join(HERE, "tlsfuzzer.py"), self.dir, sys.executable, "peer", "out",
+                               "--list", "list.json", "--expected", "expected.json", *flags, shows=shows)
+
+    def variant(self, **changes):
+        return {"a": {**self.EXPECTED["a"], **changes}}
+
+    def test_expected(self):
+        self.fuzz(True, shows=["excused a: insecure renegotiation: AssertionError", "(outside: never)"])
+
+    def test_renegotiation_is_accepted(self):
+        self.fuzz(False, self.PASSED + ["insecure renegotiation"], {}, shows=["did not fail as listed: insecure renegotiation"])
+
+    def test_other_outcome(self):
+        self.fuzz(False, failed={"insecure renegotiation": "AssertionError: Timeout when waiting for peer message"},
+                  shows=["unexpected failure: insecure renegotiation: AssertionError: Timeout"])
+
+    def test_new_failure(self):
+        self.fuzz(False, failed={**self.REFUSED, "two": "AssertionError: x"}, shows=["unexpected failure: two"])
+
+    def test_listed_failure_is_gone(self):
+        self.fuzz(False, failed={}, shows=["did not fail as listed"])
+
+    def test_passing_conversation_is_gone(self):
+        self.fuzz(False, self.PASSED[:2], shows=["2 conversations passed, expected 3"])
+
+    def test_nothing_passes(self):
+        nothing = self.variant(**{"pass": 0})
+        self.fuzz(False, [], expected=nothing, shows=["no conversation passed"])
+        nothing["a"]["whole"] = "not for us"
+        self.fuzz(True, [], expected=nothing)
+
+    def test_sanity_is_not_excused(self):
+        failures = [{"kind": "known", "reason": "really", "outcome": "AssertionError: x", "conversations": ["sanity"]}]
+        self.fuzz(False, ["one"], {"sanity": "AssertionError: x"}, self.variant(**{"pass": 1}, failures=failures), shows=["the sanity conversation cannot be excused"])
+
+    def test_reasons(self):
+        failures = [{**self.EXPECTED["a"]["failures"][0], "reason": "?"}]
+        self.fuzz(False, expected=self.variant(failures=failures), shows=["no reason for"])
+
+    def test_script_breaks(self):
+        self.fuzz(False, end="os.kill(os.getpid(), 9)", shows=["the script broke down"])
+        self.fuzz(False, fail_count=2, shows=["the script broke down"])
+
+    def test_no_expectation(self):
+        self.fuzz(False, expected={}, shows=["there is no expectation"])
+        self.fuzz(False, expected={**self.EXPECTED, "b": {"pass": 1}}, shows=["WRONG b: not a script of the list"])
+
+    def test_nothing_runs(self):
+        self.fuzz(False, self.PASSED, self.REFUSED, self.EXPECTED, "--only", "other")
+
+
+class Interop(Case):
+    def interop(self, good, body, shows=()):
+        with open(os.path.join(HERE, "interop.py")) as f:
+            text = f.read()
+        self.assertIn("\nmake_certificates()\n", text)
+        self.write("interop.py", text.replace("\nmake_certificates()\n", f"\n@over([()])\ndef planted():\n    {body}\n\n\nmake_certificates()\n"))
+        self.run_script(good, sys.executable, "-I", self.path("interop.py"), "peer", "gopeer", "out", "--only", "planted", shows=shows)
+
+    def test_good(self):
+        self.interop(True, "pass", ["1 cases: 1 pass, 0 fail"])
+
+    def test_empty_message(self):
+        self.interop(False, "raise AssertionError", ["FAILED planted", "0 pass, 1 fail"])
+
+
+@unittest.skipUnless(sys.argv[1:], "needs a shim")
+class Quic(Case):
+    """What the shim makes of a peer that ends or breaks the stream."""
+
+    def shim(self, answer, reset=False, crash=None):
+        with socket.create_server(("127.0.0.1", 0)) as listener:
+            command = [SHIM, "-port", str(listener.getsockname()[1]), "-shim-id", "1", "-quic", "-quic-transport-params", "AQI=", "-advertise-alpn", "\x03foo"]
+            process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            listener.settimeout(20)
+            peer, _ = listener.accept()
+            with peer:
+                peer.settimeout(20)
+                # The number of the shim, then the record of its first flight.
+                stream = peer.makefile("rb")
+                length = struct.unpack(">I", stream.read(16)[12:])[0]
+                stream.read(length)
+                if crash:
+                    process.send_signal(crash)
+                peer.sendall(answer)
+                if reset:
+                    peer.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+                else:
+                    peer.shutdown(socket.SHUT_WR)
+                    try:
+                        stream.read()
+                    except ConnectionResetError:
+                        pass  # it left without reading the answer
+                stream.close()
+            text = process.communicate(timeout=20)[0]
+        return process.returncode, text
+
+    def test_end(self):
+        code, text = self.shim(b"")
+        self.assertIn("the stream ended during the handshake", text)
+        self.assertEqual(code, 1)
+
+    def test_transport_error(self):
+        code, text = self.shim(b"", reset=True)
+        self.assertIn("the QUIC transport failed", text)
+        self.assertEqual(code, 1)
+
+    def test_crash(self):
+        for number in (signal.SIGABRT, signal.SIGSEGV):
+            self.assertEqual(self.shim(b"", crash=number)[0], 90)
+
+    def test_record_errors(self):
+        header = struct.Struct(">BBHI")
+        for answer in (b"\x16\0\0", header.pack(22, 0, 0, 9) + b"short", header.pack(22, 0, 0x1301, 1) + b"x",
+                       header.pack(22, 9, 0, 1) + b"x", header.pack(22, 2, 0, 1) + b"x"):
+            code, text = self.shim(answer)
+            self.assertIn("a QUIC record is cut off", text)
+            self.assertEqual(code, 90, text)
+
+
+if __name__ == "__main__":
+    if sys.argv[1:]:
+        SHIM = os.path.abspath(sys.argv[1])
+    unittest.main(argv=sys.argv[:1], verbosity=1)

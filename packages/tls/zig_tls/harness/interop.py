@@ -3,8 +3,12 @@
 
 usage: interop.py <zig-tls-peer> <gopeer> <out dir> [--openssl PATH] [--jobs J] [--shard I/N] [--only TEXT]
 
-gopeer is built from gopeer/main.go. Prints every failure and the totals;
-exits 1 if anything failed. The work dir gets throwaway certificates.
+gopeer is built from gopeer/main.go with Go 1.27:
+  zig build zig-tls-harness -Dprofile=tls -Dtls-backend=zig -Doptimize=ReleaseSafe
+  go build -o gopeer packages/tls/zig_tls/harness/gopeer/main.go
+  interop.py zig-out/bin/zig-tls-peer gopeer out
+Prints every failure and the totals; exits 1 if anything failed or no case
+ran. The work dir gets throwaway certificates. Needs OpenSSL 3.
 """
 import argparse
 import concurrent.futures
@@ -359,24 +363,37 @@ def hello_retry_go():
         expect(code == 0, code, text)
 
 
+def key_updates(text):
+    """How many KeyUpdate messages OpenSSL's -msg shows as received and sent."""
+    return [len(re.findall(rf"^{way} TLS 1\.3, [^\n]*, KeyUpdate", text, re.M)) for way in ("<<<", ">>>")]
+
+
 @over([()])
 def key_update_openssl():
     with our_server(*cert("rsa"), "-key-update") as server:
-        code, text = s_client(server, 13, "-msg", lines=[b"K\n", b"GET /3 HTTP/1.0\r\n\r\n", b"GET /100000 HTTP/1.0\r\n\r\n"], answer=SIZE)
-        expect(text.count("z") >= SIZE and text.count(", KeyUpdate") >= 3, text[:3000])
-    with openssl_server(13, *cert("rsa")) as server:
+        code, text = s_client(server, 13, "-msg", lines=[b"K\n"] + [b"GET /3 HTTP/1.0\r\n\r\n"] * 2 + [b"GET /100000 HTTP/1.0\r\n\r\n"], answer=SIZE)
+        # Each side asks the other for an update once. The server's goes out
+        # with its second answer, and the client's reply with the last request.
+        expect(text.count("z") >= SIZE and key_updates(text) == [2, 2], key_updates(text), text[:3000])
+    with openssl_server(13, *cert("rsa"), "-msg") as server:
         code, text = our_client(server, "-ca", "ca.pem", "-key-update")
         expect(code == 0, code, text)
+        shown = server.output.decode(errors="replace")
+        expect(key_updates(shown) == [1, 1], key_updates(shown), shown)
 
 
 @over([()])
 def key_update_go():
     with our_server(*cert("rsa"), "-key-update", "-echo", "1") as server:
         code, text = go_client(server, 13, "-n", "1000000")
-        expect(code == 0, code, text)
+        expect(code == 0 and "new keys: read=true write=true" in text, code, text)
     with go_server(13, *cert("rsa")) as server:
         code, text = our_client(server, "-ca", "ca.pem", "-key-update", "-echo", "1000000")
-        expect(code == 0, code, text)
+        expect(code == 0 and seen(server, "new keys: read=true write=true"), code, text, server.output)
+    # Without an update the keys stay, or the checks above would mean nothing.
+    with our_server(*cert("rsa"), "-echo", "1") as server:
+        code, text = go_client(server, 13)
+        expect(code == 0 and "new keys: read=false write=false" in text, code, text)
 
 
 @over(BOTH)
@@ -408,7 +425,8 @@ def run(item):
 failed = 0
 with concurrent.futures.ThreadPoolExecutor(options.jobs) as pool:
     for name, error in pool.map(run, chosen):
-        if error:
+        # An assertion can come without any text.
+        if error is not None:
             failed += 1
             print(f"FAILED {name}\n{error}\n")
 print(f"{len(chosen)} cases: {len(chosen) - failed} pass, {failed} fail")

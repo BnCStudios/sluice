@@ -35,6 +35,8 @@ pub const Transport = struct {
     /// Application data that the last read had no room for.
     left: []u8 = &.{},
     record: []u8 = &.{},
+    /// Handshake data went out after the last flush.
+    unflushed: bool = false,
 
     /// The one connection under test.
     pub var current: ?*Transport = null;
@@ -56,10 +58,12 @@ pub const Transport = struct {
     }
 
     fn addData(_: ?*c.SSL, level: Level, data: [*c]const u8, length: usize) callconv(.c) c_int {
+        current.?.unflushed = true;
         return @intFromBool(current.?.send(level, c.SSL3_RT_HANDSHAKE, data[0..length]));
     }
 
     fn flush(_: ?*c.SSL) callconv(.c) c_int {
+        current.?.unflushed = false;
         return 1;
     }
 
@@ -80,32 +84,48 @@ pub const Transport = struct {
         return true;
     }
 
-    fn receive(t: *Transport, out: []u8) bool {
-        var rest = out;
-        while (rest.len != 0) {
-            const count = c.BIO_read(t.bio, rest.ptr, @intCast(rest.len));
-            if (count <= 0) return false;
-            rest = rest[@intCast(count)..];
+    /// What can go wrong besides the end of the stream, which may come only
+    /// between two records.
+    pub const Error = error{
+        /// Reading from the socket failed.
+        Transport,
+        /// A record is cut off, malformed, or not under the keys that the
+        /// library handed over.
+        Record,
+        /// The library refused what the record carries, or the peer sent an
+        /// alert.
+        Handshake,
+    };
+
+    /// Returns how much came before the end of the stream.
+    fn receive(t: *Transport, out: []u8) Error!usize {
+        var got: usize = 0;
+        while (got < out.len) {
+            const count = c.BIO_read(t.bio, out[got..].ptr, @intCast(out.len - got));
+            if (count < 0) return error.Transport;
+            if (count == 0) break;
+            got += @intCast(count);
         }
-        return true;
+        return got;
     }
 
     const Record = struct { kind: u8, level: Level, data: []u8 };
 
-    /// Null at the end of the stream and for records that make no sense; the
-    /// message says which. The data is good until the next call.
-    fn next(t: *Transport) ?Record {
+    /// Null at the end of the stream. The data is good until the next call.
+    fn next(t: *Transport) Error!?Record {
         while (true) {
             var header: [8]u8 = undefined;
-            if (!t.receive(&header)) return null;
+            const got = try t.receive(&header);
+            if (got == 0) return null;
+            if (got != header.len) return error.Record;
             const level = header[1];
             const length = std.mem.readInt(u32, header[4..8], .big);
             if (level >= t.read_keys.len or length > 1 << 24) {
                 std.debug.print("bad record header\n", .{});
-                return null;
+                return error.Record;
             }
-            t.record = gpa.realloc(t.record, length) catch return null;
-            if (!t.receive(t.record)) return null;
+            t.record = gpa.realloc(t.record, length) catch return error.Transport;
+            if (try t.receive(t.record) != length) return error.Record;
             const keys = &t.read_keys[level];
             if (keys.suite == 0 and level == c.ssl_encryption_early_data) continue; // refused early data
             const suite = std.mem.readInt(u16, header[2..4], .big);
@@ -113,7 +133,7 @@ pub const Transport = struct {
                 (keys.suite == 0 and level != c.ssl_encryption_initial))
             {
                 std.debug.print("record at level {d} does not match the keys\n", .{level});
-                return null;
+                return error.Record;
             }
             return .{ .kind = header[0], .level = level, .data = t.record[keys.length..] };
         }
@@ -124,34 +144,40 @@ pub const Transport = struct {
         gpa.free(t.left);
     }
 
-    /// Feeds the library after it asked for more.
-    pub fn readHandshake(t: *Transport) bool {
-        const record = t.next() orelse return false;
-        return record.kind == c.SSL3_RT_HANDSHAKE and c.SSL_provide_quic_data(t.ssl, record.level, record.data.ptr, record.data.len) == 1;
+    /// Feeds the library after it asked for more. False at the end of the
+    /// stream.
+    pub fn readHandshake(t: *Transport) Error!bool {
+        const record = try t.next() orelse return false;
+        try t.provide(record);
+        return true;
+    }
+
+    fn provide(t: *Transport, record: Record) Error!void {
+        if (record.kind != c.SSL3_RT_HANDSHAKE) return error.Handshake;
+        if (c.SSL_provide_quic_data(t.ssl, record.level, record.data.ptr, record.data.len) != 1) return error.Handshake;
     }
 
     pub fn write(t: *Transport, data: []const u8) c_int {
         return if (t.send(c.ssl_encryption_application, c.SSL3_RT_APPLICATION_DATA, data)) @intCast(data.len) else -1;
     }
 
-    /// Returns what SSL_read would, and 0 at the end of the stream.
-    pub fn read(t: *Transport, out: []u8) c_int {
+    /// Returns the length of the data, and 0 at the end of the stream.
+    pub fn read(t: *Transport, out: []u8) Error!c_int {
         while (t.left.len == 0) {
-            const record = t.next() orelse return 0;
+            const record = try t.next() orelse return 0;
             if (record.kind == c.SSL3_RT_APPLICATION_DATA) {
-                t.left = gpa.dupe(u8, record.data) catch return -1;
+                t.left = gpa.dupe(u8, record.data) catch return error.Transport;
                 break;
             }
-            if (record.kind != c.SSL3_RT_HANDSHAKE) return -1;
-            if (c.SSL_provide_quic_data(t.ssl, record.level, record.data.ptr, record.data.len) != 1) return -1;
+            try t.provide(record);
             if (c.SSL_in_init(t.ssl) != 0) {
                 const result = c.SSL_do_handshake(t.ssl);
-                if (result < 0 and c.SSL_get_error(t.ssl, result) != c.SSL_ERROR_WANT_READ) return -1;
-            } else if (c.SSL_process_quic_post_handshake(t.ssl) != 1) return -1;
+                if (result < 0 and c.SSL_get_error(t.ssl, result) != c.SSL_ERROR_WANT_READ) return error.Handshake;
+            } else if (c.SSL_process_quic_post_handshake(t.ssl) != 1) return error.Handshake;
         }
         const count = @min(out.len, t.left.len);
         @memcpy(out[0..count], t.left[0..count]);
-        const rest = gpa.dupe(u8, t.left[count..]) catch return -1;
+        const rest = gpa.dupe(u8, t.left[count..]) catch return error.Transport;
         gpa.free(t.left);
         t.left = rest;
         return @intCast(count);

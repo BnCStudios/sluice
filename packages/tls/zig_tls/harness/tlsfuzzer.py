@@ -2,23 +2,33 @@
 """Runs the scripts of tlsfuzzer.json against zig-tls-peer.
 
 usage: tlsfuzzer.py <tlsfuzzer checkout> <python with tlslite-ng> <zig-tls-peer> <out dir>
-                    [--shard I/N] [--jobs J] [--only TEXT]
+                    [--shard I/N] [--jobs J] [--only TEXT] [--update]
 
-Prints what did not pass and the totals. Logs and
-results go to the out dir.
+The checkout is commit 51aad6e9ae42f5b045fa9b76129fe0746631784d, the python
+has tlslite-ng 0.9.0b2, ecdsa 0.19.2 and kyber-py 1.2.0. Logs and results go
+to the out dir. --only runs the scripts whose name contains TEXT. --shard and
+--only are as strict as a full run about the scripts that they leave.
 
 Most TLS 1.2 scripts name a CBC suite with DHE or RSA key transport while they
 test something else. In groups marked "gcm" such names stand for ECDHE with
 AES-128-GCM instead. Groups marked "hello" also get what that change needs:
 the groups in a ClientHello that names none, and the ServerKeyExchange.
 
-A conversation that fails and matches a pattern in "outside" needs a feature
-that this library leaves out on purpose, or is wrong itself; it is counted
-apart. "known" holds the patterns of failures that stay failures. Anything else
-is unexpected, and only that makes the exit status 1. "scripts" gives the
-reasons for whole scripts that are not run.
+"scripts" in tlsfuzzer.json gives the reasons for whole scripts that are not
+run. tlsfuzzer-expected.json has, for every run of a script, the number of
+conversations that pass and each one that fails with its exact outcome, which
+is the error that the script reports. A second run of a script with other
+arguments has "#2" after its name. "outside" conversations need a feature that
+the library leaves out on purpose, or are wrong themselves; "known" ones are
+differences that stay. Every difference from that file makes the exit status
+1: a new failure, another outcome, a listed failure that passes or is gone,
+another number of passes. So does a script without any pass and one that lists
+"sanity", its own control, unless it has a "whole" reason to be out of scope.
+--update writes what happened, with the reason "?" where it is up to you.
 """
 import argparse
+import ast
+import collections
 import concurrent.futures
 import json
 import os
@@ -78,12 +88,96 @@ if sys.argv[1:2] == ["--as-gcm"]:
             pending += [node.child, node.next_sibling]
         plain_run(self)
 
+    # These two pass a description where the level belongs, which breaks even
+    # their sanity checks.
+    plain_alert = messages.AlertGenerator.__init__
+
+    def alert_init(self, level=1, description=0):
+        plain_alert(self, level or 1, description)
+
+    if sys.argv[3].startswith("scripts/test-invalid-server-name-extension"):
+        messages.AlertGenerator.__init__ = alert_init
     if sys.argv[2] == "hello":
         messages.ClientHelloGenerator.__init__ = hello_init
         runner.Runner.run = run_conversation
     sys.argv = sys.argv[3:]
     runpy.run_path(sys.argv[0], run_name="__main__")
     sys.exit(0)
+
+COUNTS = ("SKIP", "PASS", "XFAIL", "FAIL", "XPASS")
+
+
+def read_log(text):
+    """Returns the counts at the end of a script's output and a list with the
+    name and the outcome of each conversation that failed."""
+    counts = {}
+    for name in COUNTS:
+        found = re.findall(rf"^{name}: (\d+)", text, re.M)
+        counts[name] = int(found[-1]) if found else 0
+    failed = []
+    name, error, trace = None, None, False
+    for line in text.splitlines():
+        if start := re.fullmatch(r'"(.*)" repeat \d+\.\.\.|(\S.*) \.\.\.', line):
+            name, error, trace = start[1] or start[2], None, False
+        elif line == "Traceback (most recent call last):":
+            error, trace = None, True
+        elif trace and line and not line.startswith(" "):
+            # The first line of the message, without addresses.
+            error, trace = re.sub(r"0x[0-9a-f]{6,}", "0x?", line)[:300], False
+        elif name is not None and error and line == "":
+            failed.append([name, error])
+            name = None
+    # The script's own list; what does not agree with it is not understood.
+    listed = text.rsplit("FAILED:\n", 1)[1] if "FAILED:\n" in text else ""
+    names = [ast.literal_eval(line.strip()) for line in listed.splitlines() if line.startswith("\t")]
+    understood = sorted(names) == sorted(n for n, _ in failed) and len(names) == counts["FAIL"]
+    return {"counts": counts, "failed": sorted(failed), "understood": understood}
+
+
+def expectation(result, old):
+    """What to expect from now on, with the reasons that still apply."""
+    reasons = {(n, f["outcome"]): (f["kind"], f["reason"]) for f in old.get("failures", ()) for n in f["conversations"]}
+    grouped = {}
+    for (name, outcome), times in collections.Counter(map(tuple, result["failed"])).items():
+        grouped.setdefault((*reasons.get((name, outcome), ("known", "?")), outcome, times), []).append(name)
+    new = {"pass": result["counts"]["PASS"]}
+    if "whole" in old:
+        new["whole"] = old["whole"]
+    if grouped:
+        new["failures"] = [{"kind": k, "reason": r, "outcome": o, **({"times": t} if t > 1 else {}), "conversations": c}
+                           for (k, r, o, t), c in sorted(grouped.items())]
+    return new
+
+
+def judge(result, expected):
+    """Returns the excused failures and everything that is wrong with the run
+    of one script."""
+    counts = result["counts"]
+    wrong = []
+    if result["code"] not in (0, 1) or not result["understood"] or counts["XFAIL"] or counts["XPASS"] or not counts["PASS"] + counts["FAIL"]:
+        wrong.append(f"the script broke down: exit {result['code']}, {counts}")
+    if expected is None:
+        return [], wrong + ["there is no expectation for this script"]
+    whole = expected.get("whole")
+    if not counts["PASS"] and not whole:
+        wrong.append("no conversation passed")
+    if counts["PASS"] != expected["pass"]:
+        wrong.append(f"{counts['PASS']} conversations passed, expected {expected['pass']}")
+    listed = collections.Counter()
+    why = {}
+    for failure in expected.get("failures", ()):
+        if failure["kind"] not in ("outside", "known") or failure["reason"] in ("", "?"):
+            wrong.append(f"no reason for {failure['conversations'][:3]}")
+        for name in failure["conversations"]:
+            if name == "sanity" and not whole:
+                wrong.append("the sanity conversation cannot be excused")
+            listed[name, failure["outcome"]] += failure.get("times", 1)
+            why[name, failure["outcome"]] = f"{failure['kind']}: {failure['reason']}"
+    actual = collections.Counter(map(tuple, result["failed"]))
+    wrong += [f"unexpected failure: {n}: {o}" for n, o in sorted((actual - listed).elements())]
+    wrong += [f"did not fail as listed: {n}: {o}" for n, o in sorted((listed - actual).elements())]
+    return [(n, o, why[n, o]) for n, o in sorted((actual & listed).elements())], wrong
+
 
 parser = argparse.ArgumentParser()
 parser.add_argument("source")
@@ -93,7 +187,9 @@ parser.add_argument("out")
 parser.add_argument("--shard", default="0/1")
 parser.add_argument("--jobs", type=int, default=6)
 parser.add_argument("--only", default="")
+parser.add_argument("--update", action="store_true")
 parser.add_argument("--list", default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "tlsfuzzer.json"))
+parser.add_argument("--expected", default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "tlsfuzzer-expected.json"))
 options = parser.parse_args()
 
 source = os.path.abspath(options.source)
@@ -103,6 +199,17 @@ os.makedirs(out, exist_ok=True)
 with open(options.list) as f:
     lists = json.load(f)
 groups = lists["groups"]
+
+
+with open(options.expected) as f:
+    expected = json.load(f)
+# The same script can run more than once.
+keys, uses = [], collections.Counter()
+for group in groups:
+    for test in group["tests"]:
+        name = test[0][len("test-"):-len(".py")]
+        uses[name] += 1
+        keys.append(name if uses[name] == 1 else f"{name}#{uses[name]}")
 
 
 def start_server(flags):
@@ -134,14 +241,7 @@ def run(index, port, test, group):
             code = "timeout"
     with open(path, errors="replace") as log:
         text = log.read()
-    counts = {}
-    for name in ("SKIP", "PASS", "XFAIL", "FAIL", "XPASS"):
-        found = re.findall(rf"^{name}: (\d+)", text, re.M)
-        counts[name] = int(found[-1]) if found else 0
-    failed = text.rsplit("FAILED:\n", 1)[1] if "FAILED:\n" in text else ""
-    # Every script runs "sanity" first and last, so names can repeat.
-    names = sorted(line.strip().strip("'\"") for line in failed.splitlines() if line.startswith("\t"))
-    return {"test": " ".join(test), "code": code, "counts": counts, "failed": names, "seconds": round(time.monotonic() - started), "log": os.path.basename(path)}
+    return dict(read_log(text), key=keys[index], test=" ".join(test), code=code, seconds=round(time.monotonic() - started), log=os.path.basename(path))
 
 
 # Stopping this script must stop its server too.
@@ -168,32 +268,30 @@ for group in groups:
     finally:
         server.kill()
 
-def matching(kind, name):
-    return next((reason for pattern, reason in lists[kind].items() if re.search(pattern, name)), None)
-
-
-total = {name: sum(r["counts"][name] for r in results) for name in ("PASS", "FAIL", "XFAIL", "XPASS", "SKIP")}
-sorted_out = {"outside": 0, "known": 0, "unexpected": 0}
+if options.update:
+    for r in results:
+        expected[r["key"]] = expectation(r, expected.get(r["key"], {}))
+    # In the order of the scripts, so that changes stay where they are.
+    with open(options.expected, "w", newline="\n") as f:
+        json.dump({key: expected[key] for key in keys if key in expected}, f, indent=1)
+        f.write("\n")
+bad = sorted(expected.keys() - set(keys))
+for key in bad:
+    print(f"WRONG {key}: not a script of the list")
+total = collections.Counter()
 for r in results:
-    script = r["test"].split()[0][len("test-"):-len(".py")]
-    fresh = []
-    for name in r["failed"]:
-        kind = next((k for k in ("outside", "known") if matching(k, script + ": " + name)), "unexpected")
-        sorted_out[kind] += 1
-        if kind == "unexpected":
-            fresh.append(name)
-        if kind == "known":
-            print(f"known failure: {script}: {name} ({matching(kind, script + ': ' + name)})")
-    # A script that stops early names nothing.
-    broken = r["code"] not in (0, 1) or len(r["failed"]) != r["counts"]["FAIL"] or not r["counts"]["PASS"] + r["counts"]["FAIL"]
-    if broken:
-        sorted_out["unexpected"] += 1
-    if fresh or broken:
-        print(f"UNEXPECTED {r['test'][:160]} (exit {r['code']}, {r['counts']['PASS']} pass, {r['counts']['FAIL']} fail) {r['log']}")
-        for name in fresh[:12]:
-            print("    " + name)
-print(f"{len(results)} scripts; conversations: {total['PASS']} passed, {sorted_out['known']} known failures, "
-      f"{sorted_out['unexpected']} unexpected failures, {sorted_out['outside']} outside the scope")
+    excused, wrong = judge(r, expected.get(r["key"]))
+    total["passed"] += r["counts"]["PASS"]
+    for name, outcome, reason in excused:
+        total[reason.split(":")[0]] += 1
+        print(f"excused {r['key']}: {name}: {outcome} ({reason})")
+    if wrong:
+        bad.append(r["key"])
+        print(f"WRONG {r['key']}: {r['test'][:160]}, see {r['log']}")
+        for line in wrong:
+            print("    " + line)
+print(f"{len(results)} scripts; conversations: {total['passed']} passed, {total['known']} known failures, "
+      f"{total['outside']} outside the scope; {len(bad)} scripts not as expected")
 with open(os.path.join(out, f"results-{shard}.json"), "w") as f:
     json.dump(results, f, indent=1)
-sys.exit(sorted_out["unexpected"] != 0 or not results)
+sys.exit(bool(bad) or not results)

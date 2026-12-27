@@ -1,0 +1,232 @@
+#!/usr/bin/env python3
+"""Compares the result of every test with the one a committed list expects.
+
+usage: baseline.py bogo <json-output of the runner> <its exit status> <its log> <list> [--only GLOB;GLOB] [--update]
+       baseline.py anvil <results dir of TLS-Anvil> <its exit status> <list> [--update]
+
+bogo.sh and anvil.sh call this. Any difference makes the exit status 1: a test
+that is new, that is gone, that fails, and also one that passes or is skipped
+when the list says otherwise. --only limits a run and the comparison to the
+tests with matching names. --update writes the results to the list instead.
+
+A list has one line for each test, sorted by name: the result, the name, for a
+failed test also how it failed, and after "  # " the reason. A failure without
+a reason is an error, so --update leaves a "?" to replace. "include FILE" at
+the top starts with the lines of another list; the rest of the file then holds
+only what differs, with ABSENT for a test that does not exist here.
+
+A test with a race can have less in its line: "FAIL" alone allows any way to
+fail, "FAIL|PARTIAL" and "PASS|DISABLED" either result. These need a reason
+too, and no line can allow a failure together with anything better.
+"""
+import argparse
+import collections
+import fnmatch
+import glob
+import json
+import os
+import re
+import sys
+
+# Results that need no explanation.
+QUIET = ("PASS", "CONCEPTUAL", "SKIP", "DISABLED", "ABSENT")
+
+
+class Broken(Exception):
+    """The run or the list cannot be trusted at all."""
+
+
+def load(path):
+    """Returns the comment and include lines, the included entries and all
+    entries; an entry is a result and its reason."""
+    head, base, entries = [], {}, {}
+    try:
+        with open(path) as f:
+            lines = f.read().splitlines()
+    except FileNotFoundError:
+        raise Broken(f"there is no list {path}")
+    seen = set()
+    for line in lines:
+        if not line or line.startswith("#"):
+            head.append(line)
+            continue
+        if line.startswith("include "):
+            if seen:
+                raise Broken(f"{path}: include comes first")
+            head.append(line)
+            base = load(os.path.join(os.path.dirname(path), line.split()[1]))[2]
+            entries = dict(base)
+            continue
+        entry, _, reason = line.partition("  # ")
+        result, _, name = entry.partition(" ")
+        # How it failed belongs to the result.
+        name, _, how = name.partition(" ")
+        if how:
+            result += " " + how
+        choices = result.split()[0].split("|")
+        if not name or not all(map(str.isupper, choices)) or len({choice in QUIET for choice in choices}) > 1:
+            raise Broken(f"{path}: cannot read {line!r}")
+        if name in seen:
+            raise Broken(f"{path}: {name} is there twice")
+        seen.add(name)
+        entries[name] = (result, reason)
+    return head, base, {name: entry for name, entry in entries.items() if entry[0] != "ABSENT"}
+
+
+def save(path, actual, selected):
+    """Writes the results of the selected tests; everything else stays."""
+    head, base, old = load(path) if os.path.exists(path) else ([], {}, {})
+    new = {name: entry for name, entry in old.items() if not selected(name)}
+    for name, result in actual.items():
+        known, reason = old.get(name, (None, ""))
+        if known and matches(known, result):
+            result = known
+        new[name] = (result, reason if known == result else "" if result in QUIET else "?")
+    changed = {name: entry for name, entry in new.items() if base.get(name) != entry}
+    changed.update({name: ("ABSENT", "") for name in base if name not in new})
+    with open(path, "w", newline="\n") as f:
+        for line in head:
+            f.write(line + "\n")
+        for name, (result, reason) in sorted(changed.items()):
+            result, _, how = result.partition(" ")
+            f.write(f"{result} {name}{how and ' ' + how}" + (f"  # {reason}" if reason else "") + "\n")
+
+
+def matches(expected, result):
+    """Whether a result is the listed one, or one of the listed ones."""
+    return expected == result or (result is not None and result.split()[0] in expected.split("|"))
+
+
+def compare(expected, actual):
+    """Returns a line for each difference between two maps from names to
+    results."""
+    differences = []
+    for name in sorted(expected.keys() | actual.keys()):
+        old, new = expected.get(name), actual.get(name)
+        if old is not None and matches(old, new):
+            continue
+        kind = "MISSING" if new is None else "NEW" if old is None else "FIXED" if new == "PASS" else "CHANGED"
+        differences.append(f"{kind} {name}: expected {old or 'no such test'}, got {new or 'no result'}")
+    return differences
+
+
+def judge(path, actual, selected=lambda name: True, update=False):
+    """Prints the outcome and returns whether the run is as expected."""
+    print(f"{len(actual)} tests: " + ", ".join(f"{n} {r}" for r, n in sorted(collections.Counter(r.split()[0] for r in actual.values()).items())))
+    if "PASS" not in actual.values():
+        raise Broken("no test passed")
+    if update:
+        save(path, actual, selected)
+        print("wrote " + path)
+    entries = {name: entry for name, entry in load(path)[2].items() if selected(name)}
+    good = True
+    for name, (result, reason) in sorted(entries.items()):
+        if result in QUIET:
+            continue
+        if reason in ("", "?"):
+            good = False
+            print(f"NO REASON in {os.path.basename(path)} for {result} {name}")
+        elif matches(result, actual.get(name)):
+            print(f"known {actual[name]}: {name} ({reason})")
+    differences = compare({name: entry[0] for name, entry in entries.items()}, actual)
+    print("\n".join(differences + [f"{len(differences)} differences from {os.path.basename(path)}"]))
+    return good and not differences
+
+
+def read_json(path, status):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except (OSError, ValueError) as error:
+        raise Broken(f"no usable results after exit status {status}: {error}")
+
+
+def bogo_results(path, status, log):
+    report = read_json(path, status)
+    if report.get("interrupted", True):
+        raise Broken("the runner was interrupted")
+    with open(log, errors="replace") as f:
+        text = f.read()
+    actual = {name: test["actual"] for name, test in report["tests"].items()}
+    if unknown := set(actual.values()) - {"PASS", "FAIL", "SKIP"}:
+        raise Broken(f"unknown results {unknown}")
+    # It exits with 1 for failed tests, but also when it breaks down.
+    failed = [name for name, result in actual.items() if result == "FAIL"]
+    if status != int(bool(failed)):
+        raise Broken(f"the runner ended with status {status}, which its results do not explain")
+    # The runner repeats a test whose shim hung or was killed, and reports
+    # only the second attempt.
+    if retried := re.findall(r"Retrying (\S+ \(.*?\))$", text, re.M):
+        raise Broken("the first attempt was lost: " + ", ".join(retried))
+    # A known failure must not turn into another one, such as a success where
+    # a refusal is due.
+    pattern = r"^FAILED \((\S+)\)\n(.*?)(?: \(wanted .*?\))?: local error '(.*?)', child error"
+    how = {name: f"[{kind}, {error}]" for name, kind, error in re.findall(pattern, text, re.M | re.S)}
+    for name in failed:
+        # Bytes and ports change from run to run.
+        text = re.sub(r"\d+\.\d+\.\d+\.\d+:\d+|\b[0-9a-f]{12,}\b", "...", how.get(name, "[other]"))
+        actual[name] = "FAIL " + " ".join(text.split())[:200]
+    return actual
+
+
+# CONCEPTUAL is TLS-Anvil's word for a pass with, for example, another alert
+# than it would like. PARTIAL failed for some parameters only.
+ANVIL = {"STRICTLY_SUCCEEDED": "PASS", "CONCEPTUALLY_SUCCEEDED": "CONCEPTUAL", "PARTIALLY_FAILED": "PARTIAL", "FULLY_FAILED": "FAIL", "DISABLED": "DISABLED"}
+
+
+def anvil_results(directory, status):
+    report = read_json(os.path.join(directory, "report.json"), status)
+    if status != 0:
+        raise Broken(f"TLS-Anvil ended with status {status}")
+    actual = {}
+    for path in glob.glob(os.path.join(directory, "results", "*", "_testRun.json")):
+        test = read_json(path, status)
+        name = test["TestClass"].removeprefix("de.rub.nds.tlstest.suite.tests.") + "." + test["TestMethod"]
+        if name in actual or test["Result"] not in ANVIL:
+            raise Broken(f"{name} is there twice or has the result {test['Result']}")
+        actual[name] = ANVIL[test["Result"]]
+        if "FAILED" in test["Result"]:
+            how = {str(test["FailedReason"]).removeprefix("org.opentest4j.AssertionFailedError: ").split(" ==> ")[0]}
+            how |= {info for case in test["TestCases"] for info in case.get("AdditionalResultInformation") or ()}
+            actual[name] += " [" + " ".join("; ".join(sorted(how)).split())[:300] + "]"
+    # The report counts the tests on its own.
+    if not report["TotalTests"] == report["FinishedTests"] == len(actual) or report["TestSuiteErrorTests"]:
+        raise Broken(f"{len(actual)} results, but {report['FinishedTests']} of {report['TotalTests']} tests finished, {report['TestSuiteErrorTests']} with errors")
+    return actual
+
+
+def matcher(only):
+    """The runner's own idea of a match, which has no other wildcards here."""
+    if not only:
+        return lambda name: True
+    if set(only) & set("[]\\{}"):
+        raise Broken("--only takes no wildcards but * and ?")
+    return lambda name: any(fnmatch.fnmatchcase(name, pattern) for pattern in only.split(";"))
+
+
+def main():
+    parser = argparse.ArgumentParser(usage=__doc__.split("\n\n")[1])
+    parser.add_argument("suite", choices=("bogo", "anvil"))
+    parser.add_argument("results")
+    parser.add_argument("status", type=int)
+    parser.add_argument("rest", nargs="+")
+    parser.add_argument("--only", default="")
+    parser.add_argument("--update", action="store_true")
+    options = parser.parse_args()
+    try:
+        if options.suite == "bogo":
+            log, path = options.rest
+            actual, selected = bogo_results(options.results, options.status, log), matcher(options.only)
+        else:
+            path, = options.rest
+            actual, selected = anvil_results(options.results, options.status), matcher("")
+        good = judge(path, actual, selected, options.update)
+    except Broken as error:
+        print(f"BROKEN: {error}")
+        good = False
+    print("as expected" if good else "FAILED")
+    sys.exit(not good)
+
+
+if __name__ == "__main__":
+    main()
