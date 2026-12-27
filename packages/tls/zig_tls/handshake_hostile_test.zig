@@ -363,6 +363,29 @@ test "a valid signature with a scheme that was not offered is refused" {
     }
 }
 
+test "a TLS 1.2 suite must fit the kind of key that signs" {
+    const id = try Identity.create(.p256, "server");
+    defer id.destroy();
+    const p = try Pair.create(id);
+    defer p.destroy();
+    p.setVersion(.tls1_2);
+    p.client_config.tls12_suites = &.{ .ecdhe_ecdsa_aes_128_gcm_sha256, .ecdhe_rsa_aes_128_gcm_sha256 };
+    p.server_config.tls12_suites = &.{.ecdhe_ecdsa_aes_128_gcm_sha256};
+    // Both suites make the same keys, and the server hashes what it sends, so
+    // nothing but the name of the suite is wrong.
+    for ([_][]const u8{ "\xc0\x2b", "\xc0\x2f" }, [_]?Error{ null, error.IllegalParameter }) |suite, want| {
+        var script: Script = .{ .kind = .server_hello, .edit = .{ .patch = .{ .offset = 4 + 34 + 1, .bytes = suite } } };
+        const tamper = script.tamper(false);
+        try p.start();
+        p.server.tamper = &tamper;
+        const out = p.run();
+        try expectEqual(want, out.client);
+        try expectEqual(@as(usize, 1), script.hits);
+        try expectEqual(want == null, p.client.info().handshake_complete);
+        if (want != null) try expectEqual(@as(?Alert, .illegal_parameter), p.client.info().alert_sent);
+    }
+}
+
 test "record versions of the first hello, and tolerated oddities" {
     const id = try Identity.create(.ed25519, "server");
     defer id.destroy();
