@@ -283,7 +283,7 @@ pub fn Ops(comptime Self: type) type {
             const keep_alive = self.canKeepAliveHttp1(conn_id) and wire.permitsKeepAlive(resp, slot.req_spans.?.minor_version);
             const reusable_head = if (keep_alive) reusableHead(resp, &head_buf) else null;
             if (reusable_head) |head| {
-                try respondKeepAlive(self, slot, resp, &head_buf, head, is_head_req or isBodylessStatus(status));
+                respondKeepAlive(self, slot, resp, &head_buf, head, is_head_req or isBodylessStatus(status)) catch return error.ResponseReleased;
                 return status;
             }
             const head = formatResponseHead(resp, &head_buf) catch {
@@ -292,7 +292,7 @@ pub fn Ops(comptime Self: type) type {
                     "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 14\r\nConnection: close\r\n\r\n"
                 else
                     "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 14\r\nConnection: close\r\n\r\ninternal error";
-                try self.respondRaw(conn_id, err_500_wire);
+                self.respondRaw(conn_id, err_500_wire) catch return error.ResponseReleased;
                 return 500;
             };
 
@@ -304,7 +304,7 @@ pub fn Ops(comptime Self: type) type {
                     "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 14\r\nConnection: close\r\n\r\n"
                 else
                     "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 14\r\nConnection: close\r\n\r\ninternal error";
-                try self.respondRaw(conn_id, err_500_wire);
+                self.respondRaw(conn_id, err_500_wire) catch return error.ResponseReleased;
                 return 500;
             }
             const bodyless = is_head_req or isBodylessStatus(resp.status);

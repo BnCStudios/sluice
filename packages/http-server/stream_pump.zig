@@ -1211,10 +1211,17 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
             return self.drainRaw(conn_id, out_buf);
         }
 
+        /// Answers the HTTP/1.1 request of a connection.
+        ///
+        /// `ResponseReleased`, and `H2SubmitFailed` from `respondStream`, mean that
+        /// the response failed after the pump took its body: a streamed body has
+        /// been released. After any other error, `UnknownConn` included, it still
+        /// belongs to the caller.
         pub fn respond(self: *Self, conn_id: ConnId, resp: *const http_server.Response) !void {
             _ = try io_ops.respondHttp1WithStatus(self, conn_id, resp);
         }
 
+        /// `respond` for HTTP/2 as well, where `stream_id` is not 0.
         pub fn respondStream(self: *Self, conn_id: ConnId, stream_id: i32, resp: *const http_server.Response) !void {
             _ = try self.respondStreamWithStatus(conn_id, stream_id, resp);
         }

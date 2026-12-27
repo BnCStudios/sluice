@@ -18,6 +18,8 @@ const exchange = pump_test.exchangeH2ForTest;
 
 /// Uses of a filter after its connection was released.
 var misuses: u32 = 0;
+/// Makes writes that can be partial fail.
+var writes_fail = false;
 
 fn StrictFilter(comptime alpn: []const u8) type {
     return struct {
@@ -57,6 +59,7 @@ fn StrictFilter(comptime alpn: []const u8) type {
                 self.use().writePlain(plain);
             }
             pub fn writePlainPartial(self: *ConnState, plain: []const u8) !usize {
+                if (writes_fail) return error.TlsWriteFailed;
                 return self.use().writePlainPartial(plain);
             }
             pub fn drainRaw(self: *ConnState, out: []u8) usize {
@@ -303,6 +306,63 @@ test "a second HTTP/2 response fails and leaves the first one incomplete" {
     }
 }
 
+test "a failed response says who has its body" {
+    for ([_][]const u8{ "GET", "HEAD" }) |method| {
+        var server: Http1 = try .init();
+        defer server.deinit();
+        server.pump.setHttp1KeepAlive(true);
+        try server.request(method);
+        var body: Body(Http1.Pump) = .{ .pump = server.pump, .conn = server.conn };
+        writes_fail = true;
+        defer writes_fail = false;
+        try t.expectError(error.ResponseReleased, server.pump.respond(server.conn, &body.response()));
+        try t.expectEqual(1, body.released);
+        try t.expectEqual(0, server.pump.activeCount());
+        // Nothing takes a body for a connection that is gone.
+        try t.expectError(error.UnknownConn, server.pump.respond(server.conn, &body.response()));
+        try t.expectEqual(1, body.released);
+        try t.expectEqual(0, misuses);
+    }
+}
+
+test "a second HTTP/2 response leaves one that is complete alone" {
+    if (comptime !build_options.enable_h2) return;
+    const Server = Http2(1);
+    const upload: [100_000]u8 = @splat('u');
+    // The answer comes before the end of the upload, which the client cannot
+    // send yet. So the stream is still open for the second one.
+    for ([_]u16{ 200, 200, 204 }, [_]bool{ false, true, false }) |status, push| {
+        errdefer std.debug.print("{d}, push: {}\n", .{ status, push });
+        var server: Server = try .init(60_000);
+        defer server.deinit();
+        server.pump.setApplicationBodyPolicy(struct {
+            fn streams(_: []const u8, _: []const u8) bool {
+                return true;
+            }
+        }.streams);
+        const id = try server.client.request("POST", "/", .{ .upload = &upload });
+        try server.run();
+        const event = while (server.pump.pollEvent()) |event| {
+            if (event == .http_request) break event.http_request;
+        } else return error.NoRequest;
+        const body: []const u8 = if (status == 204) "" else "whole answer";
+        try server.pump.respondStream(server.conn, id, &.{ .status = status, .body = .{ .slice = body } });
+        try server.run();
+        try t.expect(server.client.exchange(id).ended);
+        try t.expect(server.pump.isRequestLive(event));
+        const late: http_server.Response = .{ .status = 504 };
+        try t.expectError(error.H2SubmitFailed, if (push)
+            server.pump.beginPushH2Response(server.conn, id, &late, false)
+        else
+            server.pump.respondStream(server.conn, id, &late));
+        try server.run();
+        const got = server.client.exchange(id);
+        try t.expectEqual(null, got.closed);
+        try t.expectEqual(status, got.status);
+        try t.expectEqualStrings(body, got.body.items);
+    }
+}
+
 test "the release of a rejected response may close the connection" {
     for (std.enums.values(enum { interim, malformed, keep_alive })) |how| {
         errdefer std.debug.print("HTTP/1.1, {t}\n", .{how});
@@ -316,7 +376,7 @@ test "the release of a rejected response may close the connection" {
             response.headers[0] = .{ .name = "bad name", .value = "x" };
             response.header_count = 1;
         }
-        try t.expectError(error.UnknownConn, server.pump.respond(server.conn, &response));
+        try t.expectError(error.ResponseReleased, server.pump.respond(server.conn, &response));
         try t.expectEqual(0, body.calls);
         try body.expectClosed();
         try server.expectClean();

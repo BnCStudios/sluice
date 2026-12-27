@@ -259,8 +259,9 @@ pub fn Ops(comptime Self: type) type {
 
             h2_sess.respond(@intCast(stream_id), fields[0..nv_count], if (suppress_body) .none else .source) catch {
                 var body = st.takeBody();
-                // An earlier response lost its body here and must not look complete.
-                resetStream(h2_sess, stream_id, .internal_error);
+                // An earlier response that has not ended lost its body here, and
+                // must not look complete.
+                if (!st.resp_end_stream_sent) resetStream(h2_sess, stream_id, .internal_error);
                 slot.releaseBody(&body);
                 return error.H2SubmitFailed;
             };
@@ -349,8 +350,9 @@ pub fn Ops(comptime Self: type) type {
 
             h2_sess.respond(@intCast(stream_id), fields[0..nv_count], if (suppress_body) .none else .source) catch {
                 var body = st.takeBody();
-                // An earlier response lost its body here and must not look complete.
-                resetStream(h2_sess, stream_id, .internal_error);
+                // An earlier response that has not ended lost its body here, and
+                // must not look complete.
+                if (!st.resp_end_stream_sent) resetStream(h2_sess, stream_id, .internal_error);
                 slot.releaseBody(&body);
                 return error.H2SubmitFailed;
             };

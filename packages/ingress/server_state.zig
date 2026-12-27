@@ -393,14 +393,14 @@ pub const Observation = struct {
         };
     }
 
-    /// Failed HTTP/2 submission clears a stream it already adopted. All
+    /// A response that fails after the pump took its body has been released. All
     /// earlier rejections leave ownership with the caller.
     pub fn respondOwned(self: *Observation, pump: *ServerPump, ev: http_server.stream_pump.HttpRequestEvent, resp: *const http_server.Response) void {
         self.respond(pump, ev, resp) catch |err| releaseRejected(resp, err);
     }
 
     fn releaseRejected(resp: *const http_server.Response, err: anyerror) void {
-        if (err == error.H2SubmitFailed or resp.body != .stream) return;
+        if (err == error.H2SubmitFailed or err == error.ResponseReleased or resp.body != .stream) return;
         if (resp.body.stream.releaseFn) |release| release(resp.body.stream.ctx);
     }
 
@@ -432,6 +432,7 @@ test "failed submission cannot release a reissued slot" {
     Slot.releaseFn(slot);
     const next = pool.acquire().?;
     Observation.releaseRejected(&response, error.H2SubmitFailed);
+    Observation.releaseRejected(&response, error.ResponseReleased);
     try std.testing.expectEqual(1, pool.inUse());
     try std.testing.expect(next == slot);
     Observation.releaseRejected(&response, error.UnknownConn);
