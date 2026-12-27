@@ -106,7 +106,7 @@ var response: [256 * 1024]u8 = undefined;
 const reply = try sluice.fetch(io, gpa, "https://example.com/items?limit=2", .{
     .headers = &.{.{ .name = "Accept", .value = "application/json" }},
 }, &response);
-// reply.status, reply.getHeader("content-type"), reply.body
+// reply.status, reply.getHeader("content-type"), reply.body, reply.peer
 ```
 
 - `response` holds the head and the decoded body. Set `response_sink` to stream

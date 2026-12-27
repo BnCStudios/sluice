@@ -173,6 +173,8 @@ pub const ClientResponse = struct {
     decoded: ?DecodedBody = null,
     /// `FramingRules.browser` ignored bytes after the end of the response.
     surplus_bytes: bool = false,
+    /// The server's address, set by `fetch`. A name can have several.
+    peer: ?std.Io.net.IpAddress = null,
 
     pub fn getHeader(self: *const ClientResponse, name: []const u8) ?[]const u8 {
         return self.parsed.getHeader(name);

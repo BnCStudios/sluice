@@ -380,6 +380,7 @@ const Origin = struct {
         var response: [1024]u8 = undefined;
         const url = try std.fmt.bufPrint(&url_buf, "http://{s}:{d}/", .{ host, self.server.socket.address.getPort() });
         const reply = try root.fetch(testing.io, testing.allocator, url, options, &response);
+        try testing.expectEqual(self.server.socket.address, reply.peer.?);
         return if (std.mem.eql(u8, reply.body, "ok")) "ok" else "other";
     }
 

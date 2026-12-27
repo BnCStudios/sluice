@@ -500,7 +500,7 @@ const Exchange = struct {
             .{ .reader = &body_reader, .length = self.options.body.len }
         else
             null;
-        return root.executeOnTransport(self.transport(), .{
+        var response = try root.executeOnTransport(self.transport(), .{
             .method = self.options.method,
             .path = self.url.target,
             .host = host,
@@ -512,6 +512,8 @@ const Exchange = struct {
             .framing = self.options.framing,
             .keep_alive = self.options.connections != null and self.options.spki_pins == null,
         }, &self.scratch, self.response_buf);
+        response.peer = self.conn.peer;
+        return response;
     }
 
     fn transport(self: *Exchange) root.Transport {
