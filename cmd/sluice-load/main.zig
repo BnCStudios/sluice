@@ -73,10 +73,9 @@ fn createH2Session() !*h2.Session {
     });
 }
 
-/// Socket wait limits, for HTTP/1.1 also the longest wait for progress.
-const io_timeout_ms = 5_000;
-/// Longest HTTP/2 exchange, however much arrives. HTTP/1.1 has the same limit.
-const h2_exchange_ns_max = 30 * std.time.ns_per_s;
+/// Longest TLS handshake and longest HTTP/2 exchange, however much arrives.
+/// An HTTP/1.1 exchange has the same limit.
+const io_limit_ms = 30_000;
 /// How often a request that the server did not process is sent again, each time
 /// on a new connection, before it counts as an error.
 const h2_retries_max = 3;
@@ -96,19 +95,24 @@ const H2Outcome = union(enum) {
     }
 };
 
-fn runOneH2OnSession(io: std.Io, session: *h2.Session, ssl: *c.SSL, sni: []const u8, path: []const u8) H2Outcome {
+fn runOneH2OnSession(session: *h2.Session, tls_io: *const cli_http1.TlsIo, sni: []const u8, path: []const u8) H2Outcome {
     const NoBody = struct {
         pub fn read(_: @This(), _: h2.StreamId, _: []u8) h2.Read {
             return .failed;
         }
     };
-    const deadline = std.Io.Clock.awake.now(io).nanoseconds + h2_exchange_ns_max;
-    var response: H2Response = .{ .stream = session.request(&.{
-        .{ .name = ":method", .value = "GET" },
-        .{ .name = ":scheme", .value = "https" },
-        .{ .name = ":authority", .value = sni },
-        .{ .name = ":path", .value = path },
-    }, .{}) catch return .failed };
+    var response: H2Response = .{
+        .stream = session.request(&.{
+            .{ .name = ":method", .value = "GET" },
+            .{ .name = ":scheme", .value = "https" },
+            .{ .name = ":authority", .value = sni },
+            .{ .name = ":path", .value = path },
+        }, .{}) catch |err| return switch (err) {
+            // The server lowered its limit to 0 since the last request.
+            error.ConcurrencyLimit => .refused,
+            else => .failed,
+        },
+    };
 
     var rx_buf: [8192]u8 = undefined;
     var can_send = true;
@@ -116,20 +120,19 @@ fn runOneH2OnSession(io: std.Io, session: *h2.Session, ssl: *c.SSL, sni: []const
         while (can_send) {
             const bytes = session.output(NoBody{}) catch return .failed;
             if (bytes.len == 0) break;
-            const n = c.SSL_write(ssl, bytes.ptr, @intCast(bytes.len));
-            if (n <= 0) {
+            tls_io.writeAll(bytes) catch {
                 // A GOAWAY sent before the server closed can still be read.
                 can_send = false;
                 break;
-            }
-            session.sent(@intCast(n));
+            };
+            session.sent(bytes.len);
             while (session.takeEvent()) |event| response.note(event);
         }
         if (response.outcome != null) break;
-        const n = c.SSL_read(ssl, &rx_buf, rx_buf.len);
-        const now_ns = std.Io.Clock.awake.now(io).nanoseconds;
-        if (n <= 0 or now_ns >= deadline) return .failed;
-        response.receive(session, rx_buf[0..@intCast(n)], @intCast(now_ns)) catch return .failed;
+        const n = tls_io.read(&rx_buf) catch return .failed;
+        if (n == 0) return .failed;
+        const now_ns: i64 = @intCast(std.Io.Clock.awake.now(tls_io.io).nanoseconds);
+        response.receive(session, rx_buf[0..n], now_ns) catch return .failed;
         if (session.hasFailed() and response.outcome == null) return .failed;
     }
     return response.outcome.?;
@@ -166,10 +169,10 @@ const H2Response = struct {
     }
 };
 
-fn runOneH2(io: std.Io, ssl: *c.SSL, sni: []const u8, path: []const u8) H2Outcome {
+fn runOneH2(tls_io: *const cli_http1.TlsIo, sni: []const u8, path: []const u8) H2Outcome {
     const session = createH2Session() catch return .failed;
     defer session.release();
-    return runOneH2OnSession(io, session, ssl, sni, path);
+    return runOneH2OnSession(session, tls_io, sni, path);
 }
 
 fn resolveVerifyName(host: []const u8, sni: []const u8, sni_explicit: bool) []const u8 {
@@ -209,6 +212,13 @@ fn buildLoadH3Ctx(
     errdefer http_wire.quic_h3.deinitH3ClientContext(h3_ctx);
     try pki.x509.loadPemFilesIntoSslCtx(io, h3_ctx.rawCtx(), cacert, cert, key);
     return h3_ctx;
+}
+
+/// The socket stays non-blocking.
+fn connectTls(io: std.Io, stream: *const core_io.os_driver.TcpStream, ssl: *c.SSL) bool {
+    if (c.SSL_set_fd(ssl, stream.handle()) != 1 or !stream.setNonBlocking()) return false;
+    cli_http1.TlsIo.init(io, stream, ssl, io_limit_ms).connect() catch return false;
+    return true;
 }
 
 const WorkerCtx = struct {
@@ -260,7 +270,6 @@ fn workerKeepAlive(ctx: WorkerCtx, h2_retries: *u32) bool {
         return false;
     };
     defer stream.close(ctx.io);
-    stream.setTimeouts(io_timeout_ms, io_timeout_ms);
 
     const ssl = c.SSL_new(ctx.ssl_ctx orelse return false) orelse return false;
     defer c.SSL_free(ssl);
@@ -278,14 +287,13 @@ fn workerKeepAlive(ctx: WorkerCtx, h2_retries: *u32) bool {
         _ = c.SSL_set_alpn_protos(ssl, alpn.ptr, alpn.len);
     }
 
-    if (c.SSL_set_fd(ssl, stream.handle()) != 1 or c.SSL_connect(ssl) != 1) {
+    if (!connectTls(ctx.io, &stream, ssl)) {
         while (g_next_req.fetchAdd(1, .acq_rel) < ctx.total_requests) {
             _ = g_errors.fetchAdd(1, .monotonic);
         }
         return false;
     }
     defer _ = c.SSL_shutdown(ssl);
-    if (ctx.proto == .h1 and !stream.setNonBlocking()) return false;
 
     if (build_options.enable_h2 and ctx.proto == .h2) {
         const session = createH2Session() catch return false;
@@ -296,7 +304,7 @@ fn workerKeepAlive(ctx: WorkerCtx, h2_retries: *u32) bool {
             if (h2_retries.* == 0 and g_next_req.fetchAdd(1, .acq_rel) >= ctx.total_requests) return false;
 
             const t0 = std.Io.Clock.awake.now(ctx.io);
-            const outcome = runOneH2OnSession(ctx.io, session, ssl, ctx.verify_name, ctx.path);
+            const outcome = runOneH2OnSession(session, &.init(ctx.io, &stream, ssl, io_limit_ms), ctx.verify_name, ctx.path);
             const t1 = std.Io.Clock.awake.now(ctx.io);
             if (outcome == .refused and h2_retries.* < h2_retries_max) {
                 h2_retries.* += 1;
@@ -359,7 +367,6 @@ fn workerMain(ctx: WorkerCtx) void {
             continue;
         };
         defer stream.close(ctx.io);
-        stream.setTimeouts(io_timeout_ms, io_timeout_ms);
 
         const ssl = c.SSL_new(ctx.ssl_ctx orelse {
             _ = g_errors.fetchAdd(1, .monotonic);
@@ -382,21 +389,21 @@ fn workerMain(ctx: WorkerCtx) void {
             _ = c.SSL_set_alpn_protos(ssl, alpn.ptr, alpn.len);
         }
 
-        if (c.SSL_set_fd(ssl, stream.handle()) != 1 or c.SSL_connect(ssl) != 1) {
+        if (!connectTls(ctx.io, &stream, ssl)) {
             _ = g_errors.fetchAdd(1, .monotonic);
             continue;
         }
 
         var status: u16 = 0;
         if (build_options.enable_h2 and ctx.proto == .h2) {
-            const outcome = runOneH2(ctx.io, ssl, ctx.verify_name, ctx.path);
+            const outcome = runOneH2(&.init(ctx.io, &stream, ssl, io_limit_ms), ctx.verify_name, ctx.path);
             if (outcome == .refused and retries < h2_retries_max) {
                 _ = c.SSL_shutdown(ssl);
                 h2_retries = retries + 1;
                 continue;
             }
             status = outcome.code();
-        } else if (stream.setNonBlocking()) {
+        } else {
             if (cli_http1.get(ctx.io, &stream, ssl, ctx.verify_name, ctx.path, false, null, &resp_buf, .discard)) |result| {
                 status = result.status;
             } else |_| {}
@@ -612,6 +619,53 @@ test "an HTTP/2 connection outlives reads that end inside a frame and many cheap
         try response.receive(session, &(head ++ ping[0..5].*), now_ns);
         try std.testing.expectEqual(H2Outcome{ .status = 204 }, response.outcome);
         try std.testing.expect(!session.hasFailed());
+    }
+}
+
+test "a peer that sends a TLS record in small pieces cannot outlast the limit" {
+    if (comptime !build_options.enable_h2) return;
+    const io = std.testing.io;
+    var leaf = try pki.x509.issueLeaf(null, "localhost", "DNS:localhost", .server_auth, 1, 3600);
+    defer leaf.deinit();
+    const server_ctx = try tls.ctx.createServerCtx(.{});
+    defer tls.ctx.freeCtx(server_ctx);
+    try std.testing.expectEqual(1, c.SSL_CTX_use_certificate(@ptrCast(@alignCast(server_ctx)), @ptrCast(leaf.cert)));
+    try std.testing.expectEqual(1, c.SSL_CTX_use_PrivateKey(@ptrCast(@alignCast(server_ctx)), @ptrCast(leaf.pkey)));
+    const client_ctx = try buildLoadTlsCtx(io, null, null, null, false);
+    defer tls.ctx.freeCtx(client_ctx);
+
+    const address: std.Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var listener = try address.listen(io, .{});
+    defer listener.deinit(io);
+    const Peer = struct {
+        fn run(server: *std.Io.net.Server, ctx: *anyopaque) !void {
+            const accepted = try server.accept(std.testing.io);
+            defer accepted.close(std.testing.io);
+            const ssl = c.SSL_new(@ptrCast(@alignCast(ctx))) orelse return error.OutOfMemory;
+            defer c.SSL_free(ssl);
+            if (c.SSL_set_fd(ssl, @intCast(accepted.socket.handle)) != 1 or c.SSL_accept(ssl) != 1) return error.HandshakeFailed;
+            // The start of a record of 16 KiB, then an octet every 10 ms.
+            var writer = accepted.writer(std.testing.io, &.{});
+            try writer.interface.writeAll("\x17\x03\x03\x40\x00");
+            for (0..500) |_| {
+                writer.interface.writeAll("x") catch return;
+                try std.testing.io.sleep(.fromMilliseconds(10), .awake);
+            }
+        }
+    };
+    var peer = try io.concurrent(Peer.run, .{ &listener, server_ctx });
+    defer peer.cancel(io) catch {};
+    {
+        var stream = try core_io.os_driver.TcpStream.connect(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = listener.socket.address.getPort() });
+        defer stream.close(io);
+        const ssl = c.SSL_new(@ptrCast(@alignCast(client_ctx))) orelse return error.OutOfMemory;
+        defer c.SSL_free(ssl);
+        try std.testing.expect(c.SSL_set_fd(ssl, stream.handle()) == 1 and stream.setNonBlocking());
+        try cli_http1.TlsIo.init(io, &stream, ssl, 5_000).connect();
+        const start = std.Io.Clock.awake.now(io);
+        try std.testing.expectEqual(.failed, runOneH2(&.init(io, &stream, ssl, 300), "localhost", "/"));
+        const elapsed_ms = @divTrunc(start.durationTo(std.Io.Clock.awake.now(io)).nanoseconds, std.time.ns_per_ms);
+        try std.testing.expect(elapsed_ms >= 300 and elapsed_ms < 3_000);
     }
 }
 

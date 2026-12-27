@@ -157,6 +157,11 @@ def late_goaway(stream):
     return goaway(stream - 2 if stream > 1 else 0)
 
 
+def ok_and_no_more(stream):
+    """MAX_CONCURRENT_STREAMS becomes 0, so the next request cannot be sent."""
+    return h2_frame(4, 0, 0, b"\0\3" + bytes(4)) + ok(stream)
+
+
 def refuse(stream):
     return h2_frame(3, 0, stream, b"\0\0\0\7")
 
@@ -171,6 +176,7 @@ def exercise_h2(context, ca, load):
         (True, ((stall,), (ok,)), 1, 1),
         # A request that the server did not process is sent again,
         (True, ((ok, late_goaway), (refuse,), (ok,)), 2, 0),
+        (True, ((ok_and_no_more,), (ok,)), 2, 0),
         (False, ((refuse,), (ok,), (ok,)), 2, 0),
         # but not for ever.
         (True, ((late_goaway,),) * 4 + ((refuse,),) * 4 + ((ok,),), 1, 2),
