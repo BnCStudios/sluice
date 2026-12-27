@@ -154,8 +154,8 @@ pub fn writeDecoded(
         };
         if (n > left) return error.PayloadTooLarge;
         written += n;
-        if (n != 0) try wire.blocks.transport.checkActive();
     }
+    // `decoder.check` ran until here.
     try wire.blocks.transport.checkActive();
     result.* = .{ .codings = codings.*, .wire_bytes = wire.blocks.written };
     return written;
