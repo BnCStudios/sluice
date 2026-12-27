@@ -179,6 +179,9 @@ const Stream = struct {
     resetting: bool = false,
     is_tunnel: bool = false,
     body: enum { none, ready, blocked } = .none,
+    /// The source has more data than a window without room allows. It is not
+    /// asked again before there is room.
+    needs_window: bool = false,
     /// Value of `Session.queue_total` once our last frame is taken, if queued.
     end_offset: ?u64 = null,
     end_sent: bool = false,
@@ -287,6 +290,9 @@ pub const Session = struct {
     decoder: hpack.Decoder,
     scratch: []u8,
     receive_window: ReceiveWindow = .{},
+    /// Octets the peer may still send on streams that we reset, because it had
+    /// not seen the reset. See `ignoreData`.
+    late_data: i64 = 0,
     /// SETTINGS_INITIAL_WINDOW_SIZE that the peer has acknowledged.
     local_window: u31 = frame.default_window,
     payload_max: u32 = frame.payload_len_min_limit,
@@ -480,6 +486,12 @@ pub const Session = struct {
     pub fn acceptsRequests(session: *const Session) bool {
         return session.failure == null and session.goaway_last == null and !session.peer_goaway and
             session.last_stream < std.math.maxInt(StreamId) - 1;
+    }
+
+    /// Whether the peer's settings apply. Until then a client does not know how
+    /// many streams the server allows.
+    pub fn hasPeerSettings(session: *const Session) bool {
+        return session.settings_seen and session.step != .settings;
     }
 
     /// Whether `output` would return anything, unless the source is blocked.
@@ -899,11 +911,15 @@ pub const Session = struct {
         session.data_stream = stream;
     }
 
-    /// Data for a stream we closed still counts against the connection.
+    /// Data for a stream we closed still counts against the connection. What
+    /// the peer could send before it saw our reset is not held against it: it
+    /// could have sent the same frames on the open stream. Anything beyond, and
+    /// empty frames, count as frames without progress.
     fn ignoreData(session: *Session) !void {
-        if (!session.receive_window.take(session.header.len)) return session.fail(.flow_control_error);
-        try session.credit(null, session.header.len);
-        try session.idleFrame();
+        const len = session.header.len;
+        if (!session.receive_window.take(len)) return session.fail(.flow_control_error);
+        try session.credit(null, len);
+        if (len > 0 and len <= session.late_data) session.late_data -= len else try session.idleFrame();
         session.padding_left = 0;
         session.step = .skip;
     }
@@ -1103,10 +1119,21 @@ pub const Session = struct {
         const stream = session.findLive(id) orelse return;
         if (stream.end_sent and stream.remote_closed) return;
         try session.queueReset(id, code);
+        if (!stream.remote_closed) session.expectLateData(stream);
         stream.resetting = true;
         stream.reset_code = code;
         stream.body = .none;
         session.queueEnd(stream);
+    }
+
+    /// Allows for what the peer may still send on a stream that we are resetting.
+    /// The sum never exceeds the window of the connection, so resets cannot
+    /// save up an allowance.
+    fn expectLateData(session: *Session, stream: *const Stream) void {
+        // The peer uses a larger window as soon as it has our settings.
+        const larger = if (session.settings_acked) 0 else (session.local_settings.window orelse 0) -| session.local_window;
+        const len = @max(0, stream.receive.size - stream.receive.used) + larger;
+        session.late_data = @min(session.late_data + len, session.receive_window.size);
     }
 
     fn resetProvoked(session: *Session, stream: *Stream, code: ErrorCode) !void {
@@ -1208,6 +1235,8 @@ pub const Session = struct {
         }
         try session.queueHead(id, fields, options.body == .none, options.priority);
         stream.is_tunnel = method == .connect;
+        // The server cannot ask for an order of uploads, so they take turns.
+        stream.incremental = true;
         session.last_stream = id;
         session.headQueued(stream, options.body);
         return id;
@@ -1263,6 +1292,11 @@ pub const Session = struct {
     /// `source.read(id: StreamId, out: []u8) Read` provides body octets for
     /// streams sent with `Body.source`. It may call other methods of the
     /// session except `receive`, `takeEvent` and `sent`.
+    ///
+    /// While flow control allows no data, `out` is empty and asks only whether
+    /// the body ends here, because its end needs no window. A source that has
+    /// more data answers with `len` 0 and `.more`, and is asked again when there
+    /// is room.
     pub fn output(session: *Session, source: anytype) error{ OutputFlood, OutOfMemory }![]const u8 {
         // The source may flush the connection that is asking it. What it queued
         // belongs after the frame being filled.
@@ -1305,14 +1339,21 @@ pub const Session = struct {
         }
     }
 
+    /// Octets of data that flow control allows on a stream.
+    fn sendRoom(session: *const Session, stream: *const Stream) u32 {
+        const room = @min(session.send_window, stream.send_window, session.peer.payload_max, data_bytes_max);
+        return @intCast(@max(0, room));
+    }
+
     /// Chooses the stream to send from: the lowest urgency (RFC 9218), and
     /// within it the oldest non-incremental stream or else the next
     /// incremental one in turn.
     fn nextToSend(session: *const Session) ?*Stream {
-        if (session.send_window <= 0 or session.failure != null) return null;
+        if (session.failure != null) return null;
         var best: ?*Stream = null;
         for (session.streams) |*stream| {
-            if (stream.id == 0 or stream.body != .ready or stream.send_window <= 0) continue;
+            if (stream.id == 0 or stream.body != .ready) continue;
+            if (stream.needs_window and session.sendRoom(stream) == 0) continue;
             const other = best orelse {
                 best = stream;
                 continue;
@@ -1335,7 +1376,8 @@ pub const Session = struct {
         while (!session.hasQueued()) {
             const stream = session.nextToSend() orelse return;
             const id = stream.id;
-            const room: usize = @intCast(@min(session.send_window, stream.send_window, session.peer.payload_max, data_bytes_max));
+            const room = session.sendRoom(stream);
+            stream.needs_window = false;
             session.in_source = true;
             const read: Read = source.read(id, session.data[frame.header_len..][0..room]);
             session.in_source = false;
@@ -1354,7 +1396,7 @@ pub const Session = struct {
                     if (!live) continue;
                     if (data.len == 0 and data.end == .more) {
                         // An empty frame would tell the peer nothing.
-                        stream.body = .blocked;
+                        if (room == 0) stream.needs_window = true else stream.body = .blocked;
                         continue;
                     }
                     if (data.len == 0 and data.end == .body) {

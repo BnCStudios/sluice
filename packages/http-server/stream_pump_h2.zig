@@ -933,7 +933,7 @@ pub fn Ops(comptime Self: type) type {
             pub fn read(source: BodySource, id: h2.StreamId, out: []u8) h2.Read {
                 if (source.slot.h2_sess != source.session) return .failed;
                 const st = source.slot.findH2Stream(id) orelse return .failed;
-                const read_result = wire.readH2Body(st, source.session, id, out);
+                const read_result = wire.readH2Body(st, &source.slot.h2_sess, id, out);
                 if (read_result == .data and read_result.data.len > 0 and source.slot.h2_sess == source.session and source.slot.findH2Stream(id) == st) {
                     // This frame goes out behind everything queued so far.
                     const slot = source.slot;

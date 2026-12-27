@@ -80,6 +80,8 @@ const Bodies = struct {
     end: enum { stream, trailers, never } = .stream,
     session: ?*Session = null,
     chunk_max: usize = std.math.maxInt(usize),
+    /// Data and end come from separate reads.
+    end_late: bool = false,
     reads: usize = 0,
 
     pub fn read(bodies: *Bodies, id: h2.StreamId, out: []u8) h2.Read {
@@ -88,7 +90,7 @@ const Bodies = struct {
         const len = @min(left.*, out.len, bodies.chunk_max);
         @memset(out[0..len], 'x');
         left.* -= len;
-        if (left.* > 0) return .{ .data = .{ .len = len, .end = .more } };
+        if (left.* > 0 or (bodies.end_late and len > 0)) return .{ .data = .{ .len = len, .end = .more } };
         switch (bodies.end) {
             .stream => return .{ .data = .{ .len = len, .end = .stream } },
             .never => return if (len == 0) .blocked else .{ .data = .{ .len = len, .end = .more } },
@@ -372,6 +374,20 @@ fn expectCases(options: h2.Options, answer: @FieldType(Subject, "answer"), cases
             try pair.expect("");
         }
     }
+}
+
+test "the server's settings are known once all of the frame has arrived" {
+    const session: *h2.Session = try .create(testing.allocator, .client, .{});
+    defer session.release();
+    var buffer: [64]u8 = undefined;
+    const settings = frame.writeSettings(&.{.{ .id = .max_concurrent_streams, .value = 1 }}, &buffer);
+    for (settings) |*byte| {
+        try testing.expect(!session.hasPeerSettings());
+        var input: []const u8 = byte[0..1];
+        try testing.expectEqual(null, try session.receive(&input));
+    }
+    try testing.expect(session.hasPeerSettings());
+    try testing.expectEqual(1, session.peer.streams_max);
 }
 
 test "frames that break the connection" {
@@ -920,6 +936,8 @@ test "every kind of idle frame is counted, and body progress pays for it" {
         try pair.wire.head(3, &post, false);
         try pair.run();
         session.idle_frames.tokens = 20;
+        // As if everything that raced with the reset had arrived.
+        session.late_data = 0;
         session.idle_frames.refilled_ns = session.now_ns;
         pair.subject.log.clearRetainingCapacity();
         for ([_]usize{ 20, 10, 1 }, 0..) |count, round| {
@@ -1066,6 +1084,105 @@ test "received data is limited by both windows, whose size changes on acknowledg
     };
 }
 
+test "data that raced with our reset is not held against the peer, and more is" {
+    const window = 200_000;
+    const connection_window = 1_000_000;
+    for ([_]h2.Role{ .client, .server }) |role| {
+        errdefer std.debug.print("role: {t}\n", .{role});
+        const options: h2.Options = .{
+            .settings = &.{.{ .id = .initial_window_size, .value = window }},
+            .idle_frames = .{ .burst = 20, .per_second = 0 },
+        };
+        var pair: Pair = if (role == .server) try .server(options) else try .client(options, "GET");
+        defer pair.deinit();
+        const session = pair.subject.session;
+        try session.enlargeWindow(0, connection_window - frame.default_window);
+        if (role == .server) try pair.wire.head(1, &post, false) else try pair.wire.head(1, &ok, false);
+        try pair.wire.add(.data, 0, 1, &@as([50]u8, @splat('x')));
+        try pair.run();
+        try session.reset(1, .cancel);
+        try pair.run();
+        try testing.expect(std.mem.endsWith(u8, pair.subject.log.items, "RST1=cancel closed1=cancel"));
+        // Far more frames than the limit on those without progress.
+        const tokens = session.idle_frames.tokens;
+        const small: [100]u8 = @splat('x');
+        for (0..(window - 50) / 100) |_| try pair.wire.add(.data, 0, 1, &small);
+        // Less than a whole frame of the allowance is left.
+        try pair.run();
+        try testing.expectEqual(tokens, session.idle_frames.tokens);
+        try testing.expectEqual(50, session.late_data);
+        // What an open stream could not have received counts, however small.
+        for (0..tokens) |_| try pair.wire.add(.data, 0, 1, &small);
+        try pair.run();
+        try testing.expect(!session.hasFailed());
+        try pair.wire.add(.data, 0, 1, &small);
+        try pair.run();
+        try testing.expect(std.mem.endsWith(u8, pair.subject.log.items, "=enhance_your_calm"));
+    }
+}
+
+test "data after our reset still counts against the window of the connection" {
+    for ([_]u32{ 0, 1 }) |over| {
+        var pair: Pair = try .server(.{ .auto_credit = false });
+        defer pair.deinit();
+        const session = pair.subject.session;
+        try pair.wire.head(1, &post, false);
+        try pair.wire.head(3, &post, false);
+        const block: [16384]u8 = @splat('x');
+        for (0..3) |_| try pair.wire.add(.data, 0, 1, &block);
+        try pair.run();
+        try session.reset(3, .cancel);
+        try pair.expect("head1 request1 head3 request3 data1:16384 data1:16384 data1:16384 RST3=cancel closed3=cancel");
+        const rest = frame.default_window - 3 * block.len;
+        try testing.expect(session.late_data > rest);
+        try pair.wire.add(.data, 0, 3, block[0 .. rest + over]);
+        try pair.run();
+        try testing.expectEqualStrings(if (over > 0) "GOAWAY3=flow_control_error" else "", pair.subject.log.items);
+    }
+}
+
+test "resets cannot save up an allowance for late data" {
+    var pair: Pair = try .server(.{});
+    defer pair.deinit();
+    const session = pair.subject.session;
+    for ([_]u31{ 1, 3, 5 }) |id| {
+        try pair.wire.head(id, &post, false);
+        if (id > 1) try pair.wire.add(.data, 0, id, "hello");
+        try pair.run();
+        try session.reset(id, .cancel);
+        try pair.run();
+    }
+    try testing.expectEqual(session.receive_window.size, session.late_data);
+    // An empty frame is never progress.
+    const tokens = session.idle_frames.tokens;
+    try pair.wire.add(.data, 0, 1, "");
+    try pair.run();
+    try testing.expectEqual(tokens - 1, session.idle_frames.tokens);
+
+    // Nothing more can arrive on a stream that the peer ended, and a window
+    // that it may not have seen yet counts in full.
+    var wire: Wire = try .init();
+    defer wire.deinit();
+    var subject: Subject = try .init(.server, .{ .settings = &.{.{ .id = .initial_window_size, .value = 500 }} });
+    defer subject.deinit();
+    try subject.session.enlargeWindow(0, 200_000);
+    try wire.raw(frame.client_preface);
+    try wire.settings(&.{});
+    try wire.head(1, &get, true);
+    try wire.head(3, &post, false);
+    try subject.feed(wire.bytes.items);
+    try subject.session.reset(1, .cancel);
+    try testing.expectEqual(0, subject.session.late_data);
+    try subject.session.reset(3, .cancel);
+    try testing.expectEqual(frame.default_window, subject.session.late_data);
+    var larger: Subject = try .init(.server, .{ .settings = &.{.{ .id = .initial_window_size, .value = 70_000 }} });
+    defer larger.deinit();
+    try larger.session.enlargeWindow(0, 200_000);
+    try larger.feed(wire.bytes.items);
+    try larger.session.reset(3, .cancel);
+    try testing.expectEqual(70_000, larger.session.late_data);
+}
+
 test "an acknowledged window applies to streams that are already open" {
     var wire: Wire = try .init();
     defer wire.deinit();
@@ -1133,7 +1250,9 @@ test "bodies wait for both windows and use no memory meanwhile" {
     try pair.wire.head(3, &get, true);
     try pair.expect("head1 request1/end head3 request3/end SETTINGS/ack HEADERS1 HEADERS3");
     try testing.expect(!session.wantsWrite());
-    try testing.expectEqual(0, pair.subject.bodies.reads);
+    // Each was asked once whether it ends without data, and not again.
+    try pair.expect("");
+    try testing.expectEqual(2, pair.subject.bodies.reads);
     const queue_len = session.queue.len;
     try pair.wire.word(.window_update, 3, 5);
     try pair.expect("DATA3:5");
@@ -1153,6 +1272,72 @@ test "bodies wait for both windows and use no memory meanwhile" {
     try testing.expectEqual(queue_len, session.queue.len);
     try pair.wire.word(.window_update, 0, 1);
     try pair.expect("DATA1:1");
+}
+
+test "a body ends without room in either window" {
+    const End = @FieldType(Bodies, "end");
+    // The windows after the settings exchange, and the length of the body.
+    for ([_]struct { u32, usize }{ .{ 0, 0 }, .{ 1000, 1000 }, .{ 65535, 65535 } }) |case| {
+        for ([_]End{ .stream, .trailers }) |end| {
+            for ([_]h2.Role{ .server, .client }) |role| {
+                errdefer std.debug.print("role: {t}, window: {d}, end: {t}\n", .{ role, case[0], end });
+                // Without a chunk that carries the end, the body only turns out
+                // to end when it is asked for more.
+                for ([_]bool{ false, true }) |late| {
+                    var pair: Pair = if (role == .server) try .server(.{}) else try .client(.{}, "GET");
+                    defer pair.deinit();
+                    const session = pair.subject.session;
+                    const id: u31 = if (role == .server) 1 else 3;
+                    pair.subject.answer = .body;
+                    pair.subject.bodies = .{ .end = end, .session = session, .end_late = late };
+                    pair.subject.bodies.left[id] = case[1];
+                    try pair.wire.settings(&.{.{ .id = .initial_window_size, .value = case[0] }});
+                    if (role == .server) try pair.wire.head(1, &get, true);
+                    try pair.run();
+                    if (role == .client) try testing.expectEqual(3, try session.request(&post, .{ .body = .source }));
+                    try pair.run();
+                    try testing.expectEqual(0, session.streamSendWindow(id) orelse 0);
+                    const suffix = if (role == .server) "closed1=no_error" else "sent3";
+                    try testing.expect(std.mem.endsWith(u8, pair.subject.log.items, suffix));
+                    var buffer: [32]u8 = undefined;
+                    const expected = switch (end) {
+                        .trailers => try std.fmt.bufPrint(&buffer, "HEADERS{d}/end sent{d}", .{ id, id }),
+                        else => if (late or case[1] == 0)
+                            try std.fmt.bufPrint(&buffer, "DATA{d}:0/end sent{d}", .{ id, id })
+                        else
+                            try std.fmt.bufPrint(&buffer, "/end sent{d}", .{id}),
+                    };
+                    try testing.expect(std.mem.indexOf(u8, pair.subject.log.items, expected) != null);
+                }
+            }
+        }
+    }
+}
+
+test "a body that waited for a window ends when it used that up" {
+    var pair: Pair = try .server(.{});
+    defer pair.deinit();
+    pair.subject.answer = .body;
+    pair.subject.bodies.end_late = true;
+    pair.subject.bodies.left[1] = 1000;
+    try pair.wire.settings(&.{.{ .id = .initial_window_size, .value = 0 }});
+    try pair.wire.head(1, &get, true);
+    try pair.expect("head1 request1/end SETTINGS/ack HEADERS1");
+    try pair.wire.word(.window_update, 1, 400);
+    try pair.expect("DATA1:400");
+    try pair.wire.word(.window_update, 1, 600);
+    try pair.expect("DATA1:600 DATA1:0/end sent1 closed1=no_error");
+}
+
+test "a client's uploads take turns" {
+    var pair: Pair = try .client(.{}, "GET");
+    defer pair.deinit();
+    pair.subject.bodies.chunk_max = 10;
+    for ([_]u31{ 3, 5, 7 }) |id| {
+        pair.subject.bodies.left[id] = 20;
+        try testing.expectEqual(id, try pair.subject.session.request(&post, .{ .body = .source }));
+    }
+    try pair.expect("HEADERS3 HEADERS5 HEADERS7 DATA3:10 DATA5:10 DATA7:10 DATA3:10/end DATA5:10/end DATA7:10/end sent3 sent5 sent7");
 }
 
 test "a blocked source is asked again only when resumed" {

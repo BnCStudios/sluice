@@ -721,6 +721,47 @@ test "an origin can send no more than the response buffer holds until it is read
     try std.testing.expectEqual(100_000, received);
 }
 
+test "a request body ends when it used up the origin's window" {
+    const Origin = struct {
+        len: usize = 0,
+        done: bool = false,
+
+        pub fn onData(origin: *@This(), data: []const u8) !void {
+            origin.len += data.len;
+        }
+
+        pub fn onRequest(origin: *@This(), session: *h2.Session, id: h2.StreamId) !void {
+            origin.done = true;
+            try session.respond(id, &.{.{ .name = ":status", .value = "204" }}, .none);
+        }
+
+        pub fn read(_: *@This(), _: h2.StreamId, _: []u8) h2.Read {
+            return .failed;
+        }
+    };
+    for ([_]usize{ 0, 1000 }) |window| {
+        var origin: Origin = .{};
+        var server: wire.h2_test_peer.TestServer(Origin) = try .init(std.testing.allocator, &origin, .{
+            .settings = &.{.{ .id = .initial_window_size, .value = @intCast(window) }},
+            .auto_credit = false,
+        });
+        defer server.deinit();
+        var client: H2cClient = .{};
+        defer client.deinit();
+        try client.initSession();
+        try exchangeForTest(&client, &server);
+        try client.submitRequest("POST / HTTP/1.1\r\nHost: origin\r\nTransfer-Encoding: chunked\r\n\r\n", true, true);
+        try client.supplyReqBody(@as([1000]u8, @splat('x'))[0..window], false);
+        try exchangeForTest(&client, &server);
+        try std.testing.expectEqual(window, origin.len);
+        try std.testing.expect(!origin.done);
+        try client.supplyReqBody("", true);
+        try exchangeForTest(&client, &server);
+        try std.testing.expect(origin.done and client.resp_end_stream);
+        try std.testing.expect(client.canReuse());
+    }
+}
+
 test "an origin's PING frames are limited by rate and not by the age of its connection" {
     for ([_]bool{ true, false }) |slow| {
         var client: H2cClient = .{};

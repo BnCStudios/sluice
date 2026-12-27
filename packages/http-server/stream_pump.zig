@@ -3045,7 +3045,7 @@ test "reopened H2 slots expose no previous request, response or upload" {
         try std.testing.expect(st.upload == null and st.body_stream == .none);
         try std.testing.expect(!st.request_ready and st.raw_req_len == 0 and st.trailer_len == 0);
         var out = [_]u8{'x'};
-        const body = wire.readH2Body(st, null, @intCast(id), &out);
+        const body = wire.readH2Body(st, &null, @intCast(id), &out);
         try std.testing.expectEqual(0, body.data.len);
         try std.testing.expectEqual(.stream, body.data.end);
         try std.testing.expectEqual('x', out[0]);
