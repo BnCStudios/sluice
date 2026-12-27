@@ -210,7 +210,11 @@ test "a request with a body, trailers and unknown frames in between" {
         .{ .name = "x-note", .value = "a longer value, which is Huffman coded" },
     });
     _ = wire.data("hello").frameOf(0x1f * 1000 + 0x21, "").data("").data(" world");
-    _ = wire.frameOf(0x40, "more").headers(&.{.{ .name = "x-sum", .value = "7" }}).frameOf(0x21, "end");
+    _ = wire.frameOf(0x40, "more").headers(&.{
+        .{ .name = "x-sum", .value = "7" },
+        // Dropped, because a length after the body frames nothing.
+        .{ .name = "content-length", .value = "12" },
+    }).frameOf(0x21, "end");
     try expectRequest(wire.bytes(),
         \\0 head :method: POST
         \\0 head :scheme: https
@@ -232,7 +236,7 @@ test "a response after informational ones" {
     _ = wire.headers(&.{ .{ .name = ":status", .value = "103" }, .{ .name = "link", .value = "</a>" } });
     _ = wire.headers(&.{.{ .name = ":status", .value = "100" }});
     _ = wire.headers(&.{ .{ .name = ":status", .value = "200" }, .{ .name = "content-length", .value = "2" } });
-    _ = wire.data("ok");
+    _ = wire.data("ok").headers(&.{ .{ .name = "content-length", .value = "3" }, .{ .name = "x-sum", .value = "7" } });
     try expectLog(.client, .{}, &.{.{ .stream = 0, .bytes = wire.bytes(), .fin = true }},
         \\0 head :status: 103
         \\0 head link: </a>
@@ -243,6 +247,8 @@ test "a response after informational ones" {
         \\0 head content-length: 2
         \\0 head end
         \\0 data ok
+        \\0 trailers x-sum: 7
+        \\0 trailers end
         \\0 end
         \\
     );

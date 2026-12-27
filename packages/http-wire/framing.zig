@@ -13,6 +13,8 @@ pub const qpack = @import("qpack.zig");
 pub const h3_frame = @import("h3_frame.zig");
 pub const h3_session = @import("h3_session.zig");
 pub const field_rules = @import("field_rules.zig");
+pub const h2_session = @import("h2_session.zig");
+pub const h2_test_peer = @import("h2_test_peer.zig");
 pub const ChunkedDecoder = streaming.ChunkedDecoder;
 pub const SseDecoder = streaming.SseDecoder;
 pub const SseEvent = streaming.SseEvent;
@@ -1080,6 +1082,8 @@ test {
     _ = h3_frame;
     _ = h3_session;
     _ = field_rules;
+    _ = h2_session;
+    _ = h2_test_peer;
 }
 
 test "parseAuthority and parseHttp1Head validate canonical authority and reject ambiguous Host headers" {

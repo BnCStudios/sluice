@@ -10,14 +10,14 @@ Composable, single-binary Zig 0.17+ networking and application server stack (`v0
 
 > **Upgrading:** the default used to be `full` on every target except Windows. If you relied on the default for TLS, HTTP/2 or HTTP/3, pass `.profile = .full` (or `.tls` / `.h2`) to `b.dependency("sluice", ...)`, and `-Dprofile=full` to `zig build` in this repository. In a `core` build `sluice-server`, `sluice-client`, `sluice-load` and `sluice-audit` still compile, but they have no TLS and exit with an error.
 
-All C dependencies (AWS-LC, `nghttp2`, `ngtcp2`) are marked `.lazy = true` in `build.zig.zon` and only fetched/compiled when enabled by `-Dprofile` (or granular `-Dc_cores`, `-Dtls`, `-Dh2`, `-Dquic` overrides):
+All C dependencies (AWS-LC, `ngtcp2`) are marked `.lazy = true` in `build.zig.zon` and only fetched/compiled when enabled by `-Dprofile` (or granular `-Dc_cores`, `-Dtls`, `-Dquic` overrides). HTTP/2 is pure Zig in every profile; `-Dh2=false`, the default of `-Dprofile=tls`, keeps servers on HTTP/1.1:
 
 | Profile | C Dependencies | Included Transports & Pumps |
 | --- | --- | --- |
-| `-Dprofile=core` (default) | None (0 C deps, 0 libc) | `Poller` (POSIX `poll` / Windows `WSAPoll`), `TcpPump`, UDP `SluicePump`, `HttpPump` (`StreamPump(PassThroughFilter)`: HTTP/1.1, `ws://`, SSE, streaming `BodySource`, `serveHttpPump`), `fetch` (HTTP and HTTPS), `requestHttp1`, `ChunkedDecoder`, `SseDecoder` |
+| `-Dprofile=core` (default) | None (0 C deps, 0 libc) | `Poller` (POSIX `poll` / Windows `WSAPoll`), `TcpPump`, UDP `SluicePump`, `HttpPump` (`StreamPump(PassThroughFilter)`: HTTP/1.1, `ws://`, SSE, streaming `BodySource`, `serveHttpPump`), `fetch` (HTTP and HTTPS), `requestHttp1`, `ChunkedDecoder`, `SseDecoder`, HTTP/2 sessions (`h2_session`) and cleartext HTTP/2 to proxy origins |
 | `-Dprofile=tls` | AWS-LC only | Everything in `core` + `TlsPump` (`StreamPump(Tls13BioFilter)`: Memory-BIO TLS 1.3, `wss://`, zero-downtime `reloadPemFiles` / `rotateEphemeralLeaf` cert hot-swap, `serveTlsPump`), `requestTls13`, `LoopbackMtlsHarness`, SPKI SHA-256 pinning |
-| `-Dprofile=h2` | AWS-LC + `nghttp2` | Everything in `tls` + ALPN HTTP/2 stream multiplexing & streaming `BodySource` (`nghttp2_data_provider2`) on `TlsPump` |
-| `-Dprofile=full` | AWS-LC + `nghttp2` + `ngtcp2` | Full stack including QUIC v1 / HTTP/3 |
+| `-Dprofile=h2` | AWS-LC only | Everything in `tls` + ALPN HTTP/2 stream multiplexing & streaming `BodySource` on `TlsPump` |
+| `-Dprofile=full` | AWS-LC + `ngtcp2` | Full stack including QUIC v1 / HTTP/3 |
 
 QUIC requires TLS and works independently of HTTP/2. Add `-Dquic=true` to the `tls` or `h2` profile. The server opens UDP for HTTP/3 only when `--h3-max` is positive or `--h3-once` is set. An unavailable UDP port fails startup before readiness. The one-shot HTTP/3 client returns `error.H3ResponseTooLarge` above 256 bytes. Use `http_wire.quic_h3.h3GetInto` with caller-owned storage for larger responses. `h3GetStatus` consumes the entire response without storing its body. The client's `timeout_ms` covers the handshake and the complete response.
 
@@ -35,7 +35,7 @@ exe.root_module.addImport("sluice", sluice_dep.module("sluice"));
 
 For airgapped or `--network=none` CI containers:
 
-1. **Zero-C-Dependency Profile (`-Dprofile=core`)**: Because AWS-LC, `nghttp2`, and `ngtcp2` are `.lazy = true`, building with `-Dprofile=core` requires **zero external dependency fetches** beyond the `sluice` source tree itself (can be consumed via `.path = "../sluice"` in `build.zig.zon` with zero network access).
+1. **Zero-C-Dependency Profile (`-Dprofile=core`)**: Because AWS-LC and `ngtcp2` are `.lazy = true`, building with `-Dprofile=core` requires **zero external dependency fetches** beyond the `sluice` source tree itself (can be consumed via `.path = "../sluice"` in `build.zig.zon` with zero network access).
 2. **Pre-warmed Global Cache (`ZIG_GLOBAL_CACHE_DIR`) for TLS/H2/Full Profiles**: Pre-populate Zig's global cache directory once during container image build (`zig build --fetch=all`) and mount or set `ZIG_GLOBAL_CACHE_DIR` inside `--network=none` builds so `zig build` resolves all package hashes from `$ZIG_GLOBAL_CACHE_DIR/p` without network access:
 
 ```bash
@@ -83,7 +83,7 @@ zig build -Dtarget=wasm32-freestanding    # the same check, and nothing else is 
 | `packages/core-io` | Cross-platform `Poller` (POSIX `poll` + Windows Winsock2 `WSAPoll`), `std.Io.net` TCP/UDP driver (`TCP_NODELAY`, `acceptIfReady`, `LISTEN_FDS` inherited socket adoption), pure-Zig zero-libc `TcpPump` and UDP `SluicePump`, batched sans-IO contract, fixed-capacity `TimerWheel`, deterministic `SimNet`, `PROXY` v2 binary parser, GSO coalescing planner, and QUIC-LB CID + `SO_REUSEPORT_ATTACH_BPF` steering (`/admin/io/offload`). |
 | `packages/tls` | Runtime-swappable atomic `HostTlsPolicy`/`CertBundle`, `RevocationList`, opaque external `Signer` hook (HSM/TPM/KMS), and `secureZero` key wiping. |
 | `packages/pki` | AWS-LC X.509 v3 Root CA -> Intermediate CA -> Server/Client Leaf builder (`BasicConstraints`, `KeyUsage`, `EKU`, `SAN`), BIO PEM export/import codec, SPKI & certificate SHA-256 pin verification (`verifySpkiPin`, `verifyCertPin`), reusable `LoopbackMtlsHarness`, and end-to-end mTLS 1.3 verification. |
-| `packages/http-wire` | Strict RFC 9112 HTTP/1.1 request/response parser (`parseHttp1Head`, `parseHttp1HeadSpans`, `parseHttp1ResponseHead`), outbound request encoder (`encodeHttp1Request`), keep-alive-aware response head encoder (`encodeHttp1ResponseHead`), sans-IO `ChunkedDecoder` and `SseDecoder`, `multipart/form-data` iterator (`POST /upload`) and incremental `multipart.Reader`, C-free HPACK (`hpack`), HTTP/2 frame (`h2_frame`) and field-section (`field_rules`) codecs, a C-free sans-IO HTTP/3 connection (`h3_session`) with static-table QPACK (`qpack`), Zig 0.17 `Smith` fuzz targets, unified `nghttp2`/`ngtcp2` C core bindings, and live UDP QUIC/HTTP/3 drivers. |
+| `packages/http-wire` | Strict RFC 9112 HTTP/1.1 request/response parser (`parseHttp1Head`, `parseHttp1HeadSpans`, `parseHttp1ResponseHead`), outbound request encoder (`encodeHttp1Request`), keep-alive-aware response head encoder (`encodeHttp1ResponseHead`), sans-IO `ChunkedDecoder` and `SseDecoder`, `multipart/form-data` iterator (`POST /upload`) and incremental `multipart.Reader`, C-free HTTP/2: HPACK (`hpack`), frame (`h2_frame`) and field-section (`field_rules`) codecs and a sans-IO session engine for servers and clients (`h2_session`), C-free HTTP/3: static-table QPACK (`qpack`) and a sans-IO connection (`h3_session`), Zig 0.17 `Smith` fuzz targets, `ngtcp2` C core bindings, and live UDP QUIC/HTTP/3 drivers. |
 | `packages/brotli` | Pure-Zig streaming brotli (RFC 7932) decoder as a `std.Io.Reader`, with limits on output bytes, expansion ratio and window. It has no socket, file or C dependency. The static dictionary comes from google/brotli (`licenses/brotli/LICENSE`). |
 | `packages/content-coding` | Bounded decoding of `gzip`, `deflate`, `br` and `zstd` bodies over any `std.Io.Reader`, independent of the HTTP version. It checks headers and checksums that `std.compress` does not, and limits output, expansion ratio, window and stacked codings. |
 | `packages/http-middleware` | Traversal-safe static path canonicalizer, `ETag`/`If-None-Match` + HTTP `Range` (`206`), `Accept-Encoding` (`zstd`/`br`/`gzip`), CORS, CSRF `Sec-Fetch-Site`, HSTS/`Alt-Svc` headers, constant-time HTTP request-body HMAC-SHA256 verifier (`verifyHmacSha256Header` with dual-key rotation), and fixed-capacity token-bucket rate limiter. |
@@ -552,7 +552,7 @@ Run `python3 tests/ingress_capacity.py zig-out/bin/sluice-server --switches 1000
 
 For a Linux loopback comparison, run `python3 tests/scheduler_profile.py old-server new-server --rounds 2` with matching profiles. Use `python3 tests/scheduler_profile.py new-server --scale 512` with a 512-client build to exercise persistent connections. The separate `python3 tests/scheduler_credits.py` simulation compares static, shared and deferred allocation under identical arrivals. Only shared allocation runs in the server.
 
-`--io-timeout-ms` defaults to 5000. Passing zero restores that default. By default, connects get at most one second, streaming progress refreshes the I/O deadline, and unused pooled sockets expire after five seconds. HTTP/2 requests routed to `upstream_h2c` can start at headers and exchange messages before the upload finishes.
+`--io-timeout-ms` defaults to 5000. Passing zero restores that default. By default, connects get at most one second, streaming progress refreshes the I/O deadline, and unused pooled sockets expire after five seconds. HTTP/2 requests routed to `upstream_h2c` can start at headers and exchange messages before the upload finishes. Every build with TLS can forward to `upstream_h2c`. Up to 0.4.0, a build without HTTP/2 accepts such a route but answers `502`, so upgrade those servers before publishing one.
 
 Before a client acknowledges HTTP/2 SETTINGS, it can send up to 65,535 bytes across its streams. A streaming pump reserves one early receive window when the first request on a connection leaves its body open before acknowledgment. Requests ending at headers and uploads started after acknowledgment need no reservation. Each of up to eight reservations adds seven 8 KiB pages to the existing stream buffers, for at most 448 KiB of extra payload storage per pump.
 
@@ -589,6 +589,8 @@ Use `--https-bind ::1 --port 8443 --upstream [::1]:9000` for an IPv6 loopback fr
 Use bare addresses in separate JSON fields, such as `"upstream_host":"::1","upstream_port":9000`. Brackets are required for IPv6 in a combined `--upstream` argument. Scoped addresses and DNS names are rejected. `localhost` selects `127.0.0.1`. With `preserve_host: false`, the outgoing Host for that IPv6 example is `[::1]:9000`. IPv4 and IPv6 origins on the same port have distinct connection pools.
 
 Before publishing an IPv6 origin, verify that every rollback binary can load the entire route document. An older IPv4-only process rejects the whole table. Keep a compatible seed and a working IPv4 destination for rollback, or retain an IPv6-capable binary for recovery.
+
+Run `python3 tests/h2_abuse.py zig-out/bin/sluice-server` to replay known HTTP/2 denial-of-service patterns; `--h2spec PATH` adds the h2spec conformance suite.
 
 Run `python3 tests/ipv6_proxy.py zig-out/bin/sluice-server` on Linux with IPv6 loopback, OpenSSL and Python h2.
 
@@ -1031,4 +1033,4 @@ HTTP/1.1 over TCP and TLS, and multiplexed HTTP/2 over TLS.
 
 ## Third-party notices
 
-A `core` build contains only Zig code. The `tls`, `h2` and `full` profiles also link AWS-LC, nghttp2, ngtcp2 and sfparse, and binaries that do should ship their license texts. [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) says which profile links what and points at each text.
+A `core` build contains only Zig code. The `tls`, `h2` and `full` profiles also link AWS-LC, and `full` adds ngtcp2. Binaries that link C code should ship its license texts. [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) says which profile links what and points at each text.

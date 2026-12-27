@@ -296,7 +296,7 @@ pub const Connection = struct {
         const method = for (fields) |field| {
             if (std.mem.eql(u8, field.name, ":method")) break field_rules.Message.methodOf(field.value);
         } else .other;
-        request.* = .{ .carry = request.carry, .id = stream, .message = .init(.{ .response = method }) };
+        request.* = .{ .carry = request.carry, .id = stream, .message = .{ .kind = .{ .response = method }, .drop_trailer_length = true } };
         errdefer request.* = .{ .carry = request.carry };
         try conn.pushSection(&request.out, fields);
         request.out.ended = end;
@@ -557,7 +557,7 @@ pub const Incoming = struct {
             if (refused or slot == null) return incoming.finishWith(.{
                 .stream_error = .{ .stream = incoming.stream, .code = .request_rejected },
             });
-            slot.?.* = .{ .carry = slot.?.carry, .id = incoming.stream, .message = .init(.{ .request = .{} }) };
+            slot.?.* = .{ .carry = slot.?.carry, .id = incoming.stream, .message = .{ .kind = .{ .request = .{} }, .drop_trailer_length = true } };
             conn.next_request = @max(conn.next_request, incoming.stream +| 4);
             break :request slot.?;
         };
