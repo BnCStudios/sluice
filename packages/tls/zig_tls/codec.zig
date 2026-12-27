@@ -79,6 +79,26 @@ pub const List16 = struct {
     }
 };
 
+/// A set of 16-bit code points. It keeps checks over long lists linear.
+pub const Set16 = struct {
+    bits: [65536 / 8]u8 = @splat(0),
+
+    pub fn contains(s: *const Set16, value: u16) bool {
+        return s.bits[value >> 3] & bit(value) != 0;
+    }
+
+    /// False if the value was already there.
+    pub fn insert(s: *Set16, value: u16) bool {
+        if (s.contains(value)) return false;
+        s.bits[value >> 3] |= bit(value);
+        return true;
+    }
+
+    fn bit(value: u16) u8 {
+        return @as(u8, 1) << @as(u3, @truncate(value));
+    }
+};
+
 /// Appends to a growing buffer. Lengths are patched in when a block closes.
 pub const Writer = struct {
     gpa: std.mem.Allocator,

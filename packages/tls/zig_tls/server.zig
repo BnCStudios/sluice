@@ -271,9 +271,11 @@ fn serve13(c: *Connection, hs: *Handshake, m: Message, hello: *const ClientHello
     const groups = hello.supported_groups orelse return error.MissingExtension;
     const shares = hello.key_shares orelse return error.MissingExtension;
     if (hello.signature_algorithms == null and hello.psk == null) return error.MissingExtension;
+    var listed: codec.Set16 = .{};
+    for (0..groups.count()) |i| _ = listed.insert(groups.at(i));
     var it = shares.iterator();
     while (!it.empty()) {
-        if (!groups.contains(@backingInt((try messages.keyShare(&it)).group))) return error.IllegalParameter;
+        if (!listed.contains(@backingInt((try messages.keyShare(&it)).group))) return error.IllegalParameter;
     }
 
     const suite = chooseSuite(c, hello, cfg.tls13_suites, null) orelse return error.HandshakeFailure;

@@ -875,6 +875,42 @@ test "QUIC refuses data at the wrong level, KeyUpdate and missing parameters" {
     try expectError(error.NoApplicationProtocol, q.run(100_000));
 }
 
+test "both QUIC sides insist on parameters and a protocol, and buffer only so much" {
+    const id = try Identity.create(.ed25519, "server");
+    defer id.destroy();
+    const Fault = enum { client_parameters, server_parameters, server_alpn, no_protocol, flood };
+    for (std.enums.values(Fault)) |fault| {
+        errdefer std.debug.print("{t}\n", .{fault});
+        var q: QuicPair = undefined;
+        try q.setUp(id);
+        defer q.deinit();
+        const kind: types.ExtensionType = if (fault == .server_alpn) .application_layer_protocol_negotiation else .quic_transport_parameters;
+        var script: support.Script = .{
+            .kind = if (fault == .client_parameters) .client_hello else .encrypted_extensions,
+            .edit = .{ .extension = .{ .kind = kind, .change = .remove } },
+        };
+        const tamper = script.tamper(false);
+        if (fault == .no_protocol) q.p.server_side.alpn = null;
+        try q.p.start();
+        switch (fault) {
+            .client_parameters => q.p.client.tamper = &tamper,
+            .server_parameters, .server_alpn => q.p.server.tamper = &tamper,
+            else => {},
+        }
+        if (fault == .flood) {
+            const chunk: [100_000]u8 = @splat(1);
+            try q.p.server.provideCrypto(.initial, &chunk);
+            try q.p.server.provideCrypto(.initial, &chunk);
+            try expectError(error.UnexpectedMessage, q.p.server.provideCrypto(.initial, &chunk));
+            continue;
+        }
+        const want: Error = if (fault == .server_alpn or fault == .no_protocol) error.NoApplicationProtocol else error.MissingExtension;
+        try expectError(want, q.run(100_000));
+        const refuses = if (fault == .client_parameters or fault == .no_protocol) &q.server else &q.client;
+        try expectEqual(types.alertFor(want), refuses.alert);
+    }
+}
+
 /// Counts secrets that are still readable in memory when it is freed.
 const LeakScanner = struct {
     side: *support.Side,
