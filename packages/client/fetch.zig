@@ -218,6 +218,8 @@ pub const FetchOptions = struct {
     /// explicit opt-in here or `enforce_ssrf = false`.
     ssrf_policy: policy.SsrfPolicy = .{},
     enforce_ssrf: bool = true,
+    /// `.browser` accepts responses with sloppy framing, as browsers do.
+    framing: http_wire.FramingRules = .strict,
     /// Bounds name resolution, TCP connect and TLS handshake together. Zero
     /// disables a timeout, here and below.
     connect_timeout_ms: u32 = 10_000,
@@ -395,6 +397,7 @@ const Exchange = struct {
             .response_sink = self.options.response_sink,
             .max_body_bytes = self.options.max_body_bytes,
             .content_decoding = if (self.options.content_decoding) |options| .{ .gpa = self.gpa, .options = options } else null,
+            .framing = self.options.framing,
         }, &self.scratch, self.response_buf);
         if (self.url.scheme == .https and !response.early_upload_response) {
             // Not sent after a failure or an early response, where a peer that

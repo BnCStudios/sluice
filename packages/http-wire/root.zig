@@ -50,6 +50,8 @@ pub const isBodylessStatus = framing.isBodylessStatus;
 pub const ParsedResponse = framing.ParsedResponse;
 pub const ResponseParseError = framing.ResponseParseError;
 pub const parseHttp1ResponseHead = framing.parseHttp1ResponseHead;
+pub const parseHttp1ResponseHeadWith = framing.parseHttp1ResponseHeadWith;
+pub const FramingRules = framing.FramingRules;
 pub const parseHttp1HeadSpans = framing.parseHttp1HeadSpans;
 pub const parseHttp1Head = framing.parseHttp1Head;
 

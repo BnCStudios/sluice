@@ -387,3 +387,48 @@ test "streaming rejects overlapping exchange buffers before sending" {
     const response = try client.executeOnTransport(exchange.transport(), .{}, &shared, &shared);
     try expectEqualStrings("ok", response.body);
 }
+
+test "browser framing ignores prefetched bytes beyond the message and keeps the connection from reuse" {
+    const Case = struct { []const u8, []const u8, bool };
+    for ([_]Case{
+        .{ "Content-Length: 0\r\n\r\nextra", "", true },
+        .{ "Content-Length: 2\r\n\r\nokextra", "ok", true },
+        .{ "Transfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n\r\nextra", "ok", true },
+        .{ "Transfer-Encoding: chunked\r\nContent-Length: 9\r\n\r\n2\r\nok\r\n0\r\n\r\n", "ok", false },
+        .{ "Content-Length: 2, 2\r\nContent-Length: 2\r\n\r\nok", "ok", false },
+        .{ "Content-Length: 2\r\n\r\nok", "ok", false },
+    }, 0..) |case, index| {
+        var raw: [160]u8 = undefined;
+        const bytes = try std.fmt.bufPrint(&raw, "HTTP/1.1 200 OK\r\n{s}", .{case[0]});
+        for ([_]usize{ 160, bytes.len - 8 }) |room| {
+            errdefer std.debug.print("case {d}, first read of at most {d} bytes\n", .{ index, room });
+            var wire: [256]u8 = undefined;
+            var request: [128]u8 = undefined;
+            var head_buf: [160]u8 = undefined;
+            var body_buf: [16]u8 = undefined;
+            var writer: std.Io.Writer = .fixed(&body_buf);
+            const options: client.RequestOptions = .{ .framing = .browser, .keep_alive = true };
+            var exchange: Exchange = .{ .request = .fixed(&request), .response = bytes };
+            const buffered = try client.executeOnTransport(exchange.transport(), options, &wire, &head_buf);
+            try expectEqualStrings(case[1], buffered.body);
+            try expectEqual(case[2], buffered.surplus_bytes);
+            try expectEqual(!case[2] and !buffered.parsed.ignored_content_length, client.responseAllowsKeepAlive(options, buffered));
+
+            var with_sink = options;
+            with_sink.response_sink = .{ .ctx = &writer, .selectWriter = struct {
+                fn select(ctx: *anyopaque, _: *const client.ResponseHead) !*std.Io.Writer {
+                    return @ptrCast(@alignCast(ctx));
+                }
+            }.select };
+            exchange = .{ .request = .fixed(&request), .response = bytes };
+            const streamed = client.executeOnTransport(exchange.transport(), with_sink, &wire, head_buf[0..room]) catch |err| {
+                // The smaller buffer may not hold the head at all.
+                try expect(err == error.HeadersTooLarge and room < head_buf.len);
+                continue;
+            };
+            try expectEqualStrings(case[1], writer.buffered());
+            // Bytes that were never read are for the caller to notice.
+            if (room == head_buf.len) try expectEqual(case[2], streamed.surplus_bytes);
+        }
+    }
+}

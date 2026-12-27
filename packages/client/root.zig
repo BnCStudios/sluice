@@ -20,6 +20,7 @@ pub const OutboundRequest = http_wire.OutboundRequest;
 pub const ParsedResponse = http_wire.ParsedResponse;
 pub const encodeHttp1Request = http_wire.encodeHttp1Request;
 pub const parseHttp1ResponseHead = http_wire.parseHttp1ResponseHead;
+pub const FramingRules = http_wire.FramingRules;
 
 pub const pool_capacity_max = policy.pool_capacity_max;
 pub const happy_eyeballs_delay_ms = policy.happy_eyeballs_delay_ms;
@@ -152,6 +153,10 @@ pub const RequestOptions = struct {
     /// Off by default: the body arrives as sent. `readResponseHead` callers
     /// decode with `ResponseHead.writeDecodedBodyTo`.
     content_decoding: ?ContentDecoding = null,
+    /// `.browser` also ignores bytes after the end of the response, as after a
+    /// `Content-Length` that is too small, instead of failing with
+    /// `UnexpectedResponseBytes`.
+    framing: FramingRules = .strict,
 };
 
 pub const ClientResponse = struct {
@@ -164,6 +169,8 @@ pub const ClientResponse = struct {
     early_upload_response: bool = false,
     /// Set when content codings were removed from the body.
     decoded: ?DecodedBody = null,
+    /// `FramingRules.browser` ignored bytes after the end of the response.
+    surplus_bytes: bool = false,
 
     pub fn getHeader(self: *const ClientResponse, name: []const u8) ?[]const u8 {
         return self.parsed.getHeader(name);
@@ -181,6 +188,9 @@ pub const ResponseHead = struct {
     /// Codings that a complete exchange removes from the body. Set before a
     /// `ResponseSink` is asked for its writer.
     decodes: ?content_coding.Codings = null,
+    framing: FramingRules = .strict,
+    /// See `ClientResponse.surplus_bytes`.
+    surplus_bytes: bool = false,
 
     pub fn getHeader(self: *const ResponseHead, name: []const u8) ?[]const u8 {
         return self.parsed.getHeader(name);
@@ -190,13 +200,17 @@ pub const ResponseHead = struct {
         return self.method == .HEAD or self.status < 200 or self.status == 204 or self.status == 304;
     }
 
-    fn checkInitialFraming(self: *const ResponseHead) !void {
+    fn checkInitialFraming(self: *ResponseHead) !void {
         if (self.status == 101) return;
-        if (self.isBodyless()) {
-            if (self.initial_body.len != 0) return error.UnexpectedResponseBytes;
-        } else if (self.parsed.content_length) |size| {
-            if (self.initial_body.len > size) return error.UnexpectedResponseBytes;
-        }
+        const end = if (self.isBodyless()) 0 else self.parsed.content_length orelse return;
+        if (self.initial_body.len <= end) return;
+        try self.foundSurplus();
+        self.initial_body = self.initial_body[0..@intCast(end)];
+    }
+
+    fn foundSurplus(self: *ResponseHead) error{UnexpectedResponseBytes}!void {
+        if (self.framing == .strict) return error.UnexpectedResponseBytes;
+        self.surplus_bytes = true;
     }
 
     /// Copies this response body once, starting with the bytes borrowed from head_buf.
@@ -256,6 +270,7 @@ pub const WrittenBody = struct {
 
 /// Reads the payload of a response body block by block.
 pub const BodyBlocks = struct {
+    head: *ResponseHead,
     transport: Transport,
     raw: []u8,
     payload: []u8,
@@ -279,6 +294,7 @@ pub const BodyBlocks = struct {
         const chunked = head.parsed.chunked;
         const raw = if (chunked) scratch[0 .. scratch.len / 2] else scratch;
         var self: BodyBlocks = .{
+            .head = head,
             .transport = transport,
             .raw = raw,
             .payload = scratch[raw.len..],
@@ -333,8 +349,8 @@ pub const BodyBlocks = struct {
         }
         const payload = if (self.chunked) blk: {
             const fed = try self.decoder.feed(input, self.payload);
-            if (fed.done and (fed.consumed != input.len or self.initial.len != 0)) return error.UnexpectedResponseBytes;
-            assert(fed.consumed == input.len);
+            if (fed.done and (fed.consumed != input.len or self.initial.len != 0)) try self.head.foundSurplus();
+            assert(fed.done or fed.consumed == input.len);
             break :blk self.payload[0..fed.written];
         } else input;
         if (payload.len > self.limit - self.written) return error.PayloadTooLarge;
@@ -498,7 +514,7 @@ const HeadReader = struct {
         while (true) {
             while (self.total > 0) {
                 const check_slice = self.head_buf[0..@min(self.total, http_wire.header_bytes_max)];
-                const parsed = parseHttp1ResponseHead(check_slice) catch |err| switch (err) {
+                const parsed = http_wire.parseHttp1ResponseHeadWith(check_slice, opts.framing) catch |err| switch (err) {
                     error.Incomplete => break,
                     else => return err,
                 };
@@ -523,6 +539,7 @@ const HeadReader = struct {
                     .initial_body = self.head_buf[parsed.body_offset..self.total],
                     .method = opts.method,
                     .max_read_calls = opts.max_read_calls,
+                    .framing = opts.framing,
                 };
             }
 
@@ -655,12 +672,12 @@ fn executeOnTransportInner(
         const writer = try sink.selectWriter(sink.ctx, &head);
         defer std.crypto.secureZero(u8, wire_scratch);
         const body = try head.writeBodyDecoding(transport, writer, wire_scratch, opts.max_body_bytes, opts.max_body_bytes, opts.content_decoding);
-        return .{ .status = head.status, .parsed = head.parsed, .body = "", .streamed_bytes = body.written, .early_upload_response = head.early_upload_response, .decoded = body.decoded };
+        return .{ .status = head.status, .parsed = head.parsed, .body = "", .streamed_bytes = body.written, .early_upload_response = head.early_upload_response, .surplus_bytes = head.surplus_bytes, .decoded = body.decoded };
     }
     const body_offset: usize = head.parsed.body_offset;
     var total = body_offset + head.initial_body.len;
     if (head.isBodyless()) {
-        return .{ .status = head.status, .parsed = head.parsed, .body = resp_buf[body_offset..body_offset], .early_upload_response = head.early_upload_response };
+        return .{ .status = head.status, .parsed = head.parsed, .body = resp_buf[body_offset..body_offset], .early_upload_response = head.early_upload_response, .surplus_bytes = head.surplus_bytes };
     }
     if (head.decodes != null) {
         const gpa = opts.content_decoding.?.gpa;
@@ -672,14 +689,14 @@ fn executeOnTransportInner(
         var writer: std.Io.Writer = .fixed(body_buf);
         var scratch: [2 * 4096]u8 = undefined;
         const body = try head.writeBodyDecoding(transport, &writer, &scratch, opts.max_body_bytes, @min(body_buf.len, opts.max_body_bytes), opts.content_decoding);
-        return .{ .status = head.status, .parsed = head.parsed, .body = writer.buffered(), .early_upload_response = head.early_upload_response, .decoded = body.decoded };
+        return .{ .status = head.status, .parsed = head.parsed, .body = writer.buffered(), .early_upload_response = head.early_upload_response, .surplus_bytes = head.surplus_bytes, .decoded = body.decoded };
     }
     if (head.parsed.chunked) {
         const body_buf = resp_buf[body_offset..];
         var writer: std.Io.Writer = .fixed(body_buf);
         var scratch: [2 * 4096]u8 = undefined;
         _ = try head.writeBodyTo(transport, &writer, &scratch, @min(body_buf.len, opts.max_body_bytes));
-        return .{ .status = head.status, .parsed = head.parsed, .body = writer.buffered(), .early_upload_response = head.early_upload_response };
+        return .{ .status = head.status, .parsed = head.parsed, .body = writer.buffered(), .early_upload_response = head.early_upload_response, .surplus_bytes = head.surplus_bytes };
     }
 
     if (head.parsed.content_length) |cl| {
@@ -700,6 +717,7 @@ fn executeOnTransportInner(
             .parsed = head.parsed,
             .body = resp_buf[body_offset..target_total],
             .early_upload_response = head.early_upload_response,
+            .surplus_bytes = head.surplus_bytes,
         };
     }
 
@@ -726,6 +744,7 @@ fn executeOnTransportInner(
         .parsed = head.parsed,
         .body = resp_buf[body_offset..total],
         .early_upload_response = head.early_upload_response,
+        .surplus_bytes = head.surplus_bytes,
     };
 }
 

@@ -852,6 +852,7 @@ pub fn responseAllowsKeepAlive(req_opts: RequestOptions, response: ClientRespons
     if (!req_opts.keep_alive) return false;
     if (response.early_upload_response) return false;
     if (response.status == 101) return false;
+    if (response.surplus_bytes or response.parsed.ignored_content_length) return false;
 
     const bodyless = req_opts.method == .HEAD or
         response.status < 200 or

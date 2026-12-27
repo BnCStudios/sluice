@@ -122,6 +122,10 @@ const reply = try sluice.fetch(io, gpa, "https://example.com/items?limit=2", .{
   server's own key only, never an intermediate's or root's.
 - Every resolved address is checked. Loopback and private networks fail with
   `SsrfBlocked` unless `ssrf_policy` allows them.
+- `.framing = .browser` accepts responses that browsers accept and that the
+  default refuses: `Content-Length` repeated with one value or sent next to
+  `Transfer-Encoding: chunked`, bytes after the end of the response, and 128
+  fields instead of 64.
 - `connect_timeout_ms` (10 s) covers name resolution, connect and TLS handshake.
   `read_timeout_ms` (30 s) bounds each wait for the peer and `total_timeout_ms`
   (60 s) bounds the call. They fail with `ConnectTimeout`, `ReadTimeout` or
