@@ -587,7 +587,12 @@ pub const Addresses = struct {
 
     fn dial(io: Io, address: net.IpAddress, queue: *Io.Queue(Dialed)) Io.Cancelable!void {
         const result: Dialed = address.connect(io, .{ .mode = .stream });
-        if (result) |_| {} else |err| if (err == error.Canceled) return error.Canceled;
+        if (result) |_| {} else |err| if (err == error.Canceled) {
+            // `Io.async` can run this on the thread that waits in `connect`. The cancelation is then
+            // for that one, and for the dials that follow on it.
+            io.recancel();
+            return error.Canceled;
+        }
         // The queue holds every result and closes after the group ends.
         queue.putOneUncancelable(io, result) catch unreachable;
     }
