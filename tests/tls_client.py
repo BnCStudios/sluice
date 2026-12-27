@@ -9,11 +9,13 @@ limited to one version, suite, key type or group. Hostile servers are Python
 sockets that answer the ClientHello with hand-made bytes. No external network
 and no trust store of the host is used.
 """
+import gzip
 import hashlib
 import os
 from pathlib import Path
 import re
 import socket
+import ssl
 import struct
 import subprocess
 import sys
@@ -225,6 +227,99 @@ def retry(extensions, suite=AES_128_GCM):
     return server_hello(suite, extensions, RETRY)
 
 
+def frame(kind, flags, stream, payload=b""):
+    return len(payload).to_bytes(3, "big") + bytes([kind, flags]) + stream.to_bytes(4, "big") + payload
+
+
+class Http2Server:
+    """Answers each connection with scripted frames. `script(stream)` gives the
+    frames for one request; the octets received are in `seen`."""
+
+    def __init__(self, work, script, protocols=("h2",)):
+        self.context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        self.context.load_cert_chain(work / "p256.pem", work / "p256.key")
+        self.context.set_alpn_protocols(list(protocols))
+        self.script, self.seen = script, bytearray()
+
+    def __enter__(self):
+        self.listener = socket.create_server(("127.0.0.1", 0))
+        self.port = self.listener.getsockname()[1]
+        self.thread = Thread(target=self._run)
+        self.thread.start()
+        return self
+
+    def __exit__(self, *_):
+        self.listener.close()
+        self.thread.join(timeout=WALL_SECONDS)
+
+    def _run(self):
+        try:
+            raw, _ = self.listener.accept()
+            raw.settimeout(WALL_SECONDS)
+            with self.context.wrap_socket(raw, server_side=True) as conn:
+                conn.sendall(frame(4, 0, 0))
+                position = 24
+                while data := conn.recv(65536):
+                    self.seen += data
+                    while len(self.seen) >= position + 9:
+                        end = position + 9 + int.from_bytes(self.seen[position:position + 3], "big")
+                        if len(self.seen) < end:
+                            break
+                        kind, stream = self.seen[position + 3], int.from_bytes(self.seen[position + 5:position + 9], "big")
+                        position = end
+                        if kind == 1:
+                            answer = self.script(stream)
+                            if answer is None:
+                                return
+                            conn.sendall(answer)
+        except (OSError, ssl.SSLError):
+            pass  # The client may leave at any time.
+
+
+def http2(work, client, expect):
+    ok = b"\x88"
+    digest = hashlib.sha256(b"hello").hexdigest()
+    done = f"status=200 bytes=5 sha256={digest} decoded=false"
+
+    def hello(stream):
+        return frame(1, 4, stream, ok) + frame(0, 1, stream, b"hello")
+
+    with Http2Server(work, hello) as server:
+        expect("HTTP/2 on one connection", client("requests", server.port, "--count", "8"), "ok protocol=http2", "\n".join([done] * 8))
+    settings = bytes.fromhex("000100010000" "000200000000" "000400600000" "000600040000")
+    start = (b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n" + frame(4, 0, 0, settings) +
+             frame(8, 0, 0, (15_663_105).to_bytes(4, "big")))
+    assert server.seen.startswith(start), server.seen[:80].hex()
+    first = server.seen.index(b"\x01\x25\x00\x00\x00\x01") + 6  # HEADERS with END_STREAM, END_HEADERS, PRIORITY
+    assert server.seen[first:first + 5] == bytes.fromhex("80000000ff"), server.seen[first:first + 40].hex()
+    # :method GET, then a literal :authority, both from the static table.
+    assert server.seen[first + 5:first + 7] == b"\x82\x41", server.seen[first:first + 40].hex()
+
+    zipped = gzip.compress(b"hello" * 100)
+    for label, script, line in (
+        ("gzip", lambda s: frame(1, 4, s, ok + b"\x0f\x0b\x04gzip") + frame(0, 1, s, zipped),
+         f"status=200 bytes=500 sha256={hashlib.sha256(b'hello' * 100).hexdigest()} decoded=true"),
+        ("damaged gzip", lambda s: frame(1, 4, s, ok + b"\x0f\x0b\x04gzip") + frame(0, 1, s, zipped[:-9]), "error=ContentTruncated"),
+        ("refused", lambda s: frame(3, 0, s, (7).to_bytes(4, "big")), "error=RequestNotProcessed"),
+        ("GOAWAY before the request", lambda s: frame(7, 0, 0, bytes(8)), "error=RequestNotProcessed"),
+        ("reset", lambda s: frame(1, 4, s, ok) + frame(3, 0, s, (2).to_bytes(4, "big")), "error=StreamReset"),
+        ("hang-up", lambda s: None, "error=ConnectionClosed"),
+        ("silence", lambda s: b"", "error=ReadTimeout"),
+        ("wrong length", lambda s: frame(1, 4, s, ok + b"\x0f\x0d\x019") + frame(0, 1, s, b"hello"), "error=InvalidResponse"),
+        ("data over the window", lambda s: frame(1, 4, s, ok) + frame(0, 0, s, bytes(16384)) * 1100, "error=Http2ProtocolError"),
+        ("PUSH_PROMISE", lambda s: frame(5, 4, s, (2).to_bytes(4, "big") + ok), "error=Http2ProtocolError"),
+        ("PING flood", lambda s: frame(6, 0, 0, bytes(8)) * 30_000, "error=Http2ProtocolError"),
+    ):
+        with Http2Server(work, script) as server:
+            expect(f"HTTP/2 {label}", client("requests", server.port, "--timeout", "2000"), "ok protocol=http2", line)
+    # The server's choice rules, and no choice means HTTP/1.1.
+    for options in (), ("--http1",):
+        with SServer(work, "p256", "-alpn", "http/1.1") as server:
+            expect("HTTP/1.1 by ALPN", client("requests", server.port, *options), "ok protocol=http1", "status=200")
+    with SServer(work, "p256") as server:
+        expect("HTTP/1.1 without ALPN", client("requests", server.port), "ok protocol=http1", "status=200")
+
+
 def main():
     fixture = os.path.abspath(sys.argv[1])
     checks = 0
@@ -243,6 +338,8 @@ def main():
             assert got[0] == line and all(text in got[1] for text in body), (label, line, body, got)
             checks += 1
             print(f"{label}: {line}")
+
+        http2(work, client, expect)
 
         # TLS 1.2 with each ECDSA suite and key, then RSA, which must keep working.
         for leaf in ("p256", "p384", "ed25519", "rsa"):

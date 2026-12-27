@@ -14,7 +14,7 @@ All C dependencies (AWS-LC, `ngtcp2`) are marked `.lazy = true` in `build.zig.zo
 
 | Profile | C Dependencies | Included Transports & Pumps |
 | --- | --- | --- |
-| `-Dprofile=core` (default) | None (0 C deps, 0 libc) | `Poller` (POSIX `poll` / Windows `WSAPoll`), `TcpPump`, UDP `SluicePump`, `HttpPump` (`StreamPump(PassThroughFilter)`: HTTP/1.1, `ws://`, SSE, streaming `BodySource`, `serveHttpPump`), `fetch` (HTTP and HTTPS), `requestHttp1`, `ChunkedDecoder`, `SseDecoder`, HTTP/2 sessions (`h2_session`) and cleartext HTTP/2 to proxy origins |
+| `-Dprofile=core` (default) | None (0 C deps, 0 libc) | `Poller` (POSIX `poll` / Windows `WSAPoll`), `TcpPump`, UDP `SluicePump`, `HttpPump` (`StreamPump(PassThroughFilter)`: HTTP/1.1, `ws://`, SSE, streaming `BodySource`, `serveHttpPump`), `fetch` (HTTP and HTTPS), `HttpConnection` (HTTP/2 and HTTP/1.1 client), `requestHttp1`, `ChunkedDecoder`, `SseDecoder`, HTTP/2 sessions (`h2_session`) and cleartext HTTP/2 to proxy origins |
 | `-Dprofile=tls` | AWS-LC only | Everything in `core` + `TlsPump` (`StreamPump(Tls13BioFilter)`: Memory-BIO TLS 1.3, `wss://`, zero-downtime `reloadPemFiles` / `rotateEphemeralLeaf` cert hot-swap, `serveTlsPump`), `requestTls13`, `LoopbackMtlsHarness`, SPKI SHA-256 pinning |
 | `-Dprofile=h2` | AWS-LC only | Everything in `tls` + ALPN HTTP/2 stream multiplexing & streaming `BodySource` on `TlsPump` |
 | `-Dprofile=full` | AWS-LC + `ngtcp2` | Full stack including QUIC v1 / HTTP/3 |
@@ -89,7 +89,7 @@ zig build -Dtarget=wasm32-freestanding    # the same check, and nothing else is 
 | `packages/http-middleware` | Traversal-safe static path canonicalizer, `ETag`/`If-None-Match` + HTTP `Range` (`206`), `Accept-Encoding` (`zstd`/`br`/`gzip`), CORS, CSRF `Sec-Fetch-Site`, HSTS/`Alt-Svc` headers, constant-time HTTP request-body HMAC-SHA256 verifier (`verifyHmacSha256Header` with dual-key rotation), and fixed-capacity token-bucket rate limiter. |
 | `packages/http-server` | `comptime`-unrolled `Server` router (`:param`, `/*`, `pre_route` middleware hook, custom `/healthz` & `/readyz`), unified `StreamPump(ByteFilter)`, pure-Zig `HttpPump`, Memory-BIO `TlsPump` (TLS 1.3, ALPN `h2`, `wss://`, SSE, streaming `BodySource`, cert hot-swap), `serveHttpPump`/`serveTlsPump`/`serveHttp1`/`serveTls` runners (with `SIGTERM`/`SIGINT` drain and `>64 KiB` `external_read_buf`), watermark load shedding (`503`), 0-RTT mutation guard (`425`), Admin API, and mTLS `PeerCert` authorization. |
 | `packages/acme` | Sans-IO ACME v2 state machine, signed orders, challenge responders, renewal scheduling and validated certificate activation. The server uses HTTP-01. |
-| `packages/client` | One-call HTTP and HTTPS `fetch` with pure-Zig TLS, hardened zero-heap outbound HTTP/1.1 & TLS 1.3 client (`requestHttp1`, `requestTls13`, `executeOnTransport`, `readResponseHead` with automatic `secureZero` wiping of outbound credential headers), `SsrfPolicy` (opt-in loopback/RFC 1918 while blocking `169.254.169.254`), Happy Eyeballs v2 (RFC 8305) interleaver, fixed-capacity connection pool, circuit breaker, SPKI pin verification, and mTLS config. |
+| `packages/client` | One-call HTTP and HTTPS `fetch` with pure-Zig TLS, multiplexing HTTP/2 client `HttpConnection`, hardened zero-heap outbound HTTP/1.1 & TLS 1.3 client (`requestHttp1`, `requestTls13`, `executeOnTransport`, `readResponseHead` with automatic `secureZero` wiping of outbound credential headers), `SsrfPolicy` (opt-in loopback/RFC 1918 while blocking `169.254.169.254`), Happy Eyeballs v2 (RFC 8305) interleaver, fixed-capacity connection pool, circuit breaker, SPKI pin verification, and mTLS config. |
 | `packages/telemetry` | Pure-Zig W3C `traceparent` codec, drop-on-full `SpanRing`, fixed-bucket `LatencyHistogram`, multi-threaded `AtomicLatencyHistogram`, Prometheus text exposition formatter with custom metric family grouping (`formatPrometheusWithMetrics`), OTLP/HTTP JSON batch serializer, and opt-in bounded OTLP/HTTP span exporter (`otlp_export.SpanExporter`). |
 | `packages/realtime` | RFC 6455 WebSocket `Sec-WebSocket-Accept` + bounded frame codec, multi-line SSE formatter (`formatSseEvent`, `formatSseComment`, `sse_response_headers`), and WHIP/WHEP (`POST /whip` -> `201 Created`) helpers. |
 | `packages/webrtc` | Sans-IO WebRTC session adapter, STUN Binding responder (`--stun-max`, `--stun-port`) and a loopback TURN fixture (`GET /webrtc/turn-credentials`). The fixture uses a random per-run key and a one-hour lifetime measured from request admission. It does not provision a TURN server. |
@@ -153,6 +153,80 @@ const protocol = conn.negotiatedProtocol() orelse "http/1.1";
 ```
 
 A `Connection` has no time limits. Run its use in a task and cancel that task.
+
+### Many requests on one connection
+
+`sluice.HttpConnection` keeps one connection to an origin and runs many requests
+on it, over HTTP/2 when the server chooses it by ALPN and one after the other
+over HTTP/1.1 otherwise. It is pure Zig in every profile. Trust, pins, minimum
+TLS version and address checks are those of `fetch`.
+
+```zig
+const conn = try sluice.HttpConnection.open(io, gpa, "https://example.com/", .{});
+defer conn.close();
+const exchange = try conn.start(.{ .url = "https://example.com/items" });
+defer exchange.deinit();
+const head = try exchange.receiveHead(); // head.status, head.get("content-type")
+const body = exchange.reader().allocRemaining(gpa, .limited(1 << 20)) catch |err|
+    return if (err == error.ReadFailed) exchange.cause().? else err;
+```
+
+- `Options.http2` sets the SETTINGS values and their order, the first
+  WINDOW_UPDATE, the order of the pseudo-headers and the priority fields.
+  Combinations that would break the protocol fail before connecting. Headers go
+  out in the order given. `.http2 = null` offers HTTP/1.1 only.
+- `Request.Body.stream` sends a body with `write` and `finish`, which can add
+  trailers over HTTP/2. HTTP/1.1 needs the length. `receiveInterim` returns 1xx
+  responses and `trailers` the fields after the body. `content_decoding` works as
+  in [Compressed responses](#compressed-responses).
+- `start` waits while the server's or the client's (`requests_max`) limit of open
+  requests is reached, and waiting calls go on in the order in which they came.
+  The server states its limit when the connection opens. Until that arrives only
+  one request goes out, because the server could refuse more. Requests started in
+  that time wait up to one round trip. `total_timeout_ms` counts from `start` and
+  ends the request even while nobody calls, except that the connection cannot do
+  that while it is stuck sending to a server that no longer reads; a call on the
+  request ends in time even then. `read_timeout_ms` bounds how long each
+  later call waits without progress. `open` has its own
+  `connect_timeout_ms` for name resolution, connect and TLS handshake.
+- An error ends one request, unless the connection itself is lost. Nothing is
+  sent again automatically. `RequestNotProcessed`, from `start` or later, means
+  that the server did not act on the request, so it is safe to send again on a new
+  connection. `StreamReset` and `ConnectionClosed` do not promise that.
+  `failureCause` tells why a connection ended.
+- A connection that dies silently is noticed only when a request reaches a time
+  limit. There is no PING check, so set limits that suit you and open a new
+  connection after a timeout.
+- Bytes that have arrived over HTTP/1.1 before the next request is sent end the
+  connection. No client can tell later ones from the answer, even if the server
+  sent them earlier.
+- `canServe` tells whether a request with given options may reuse the connection:
+  the scheme, host, port and security options must be equal. There is no pool,
+  redirect, cookie or proxy handling.
+- `drop_invalid_fields` skips invalid response fields as browsers do. By default
+  they fail the response.
+
+Unread body bytes stay within `buffered_bytes_max`, which is 16 MiB by default,
+over HTTP/1.1 too, and one response holds at most `initial_window_size` (1 MiB)
+of it. A slow reader does not hold up the others until 12 such responses are unread at the same time.
+Then the server is stopped for all of them until one is read or given up, or
+until their own time limits end them. Do not make reading one response wait for
+another on the same connection when that many can be open. Heads, upload buffers
+(64 KiB per streamed body) and decoders come on top.
+
+Rules for tasks and lifetimes:
+
+- One task may read a response while another sends its body. Any task may call
+  `start`, and `Exchange.abort` until `deinit` begins. `abortRequest` with the
+  exchange's `ticket` (`HttpTicket`) is safe at any time while the connection is open.
+- `deinit` gives up what is left of a request, even while its body is being sent.
+  A body given as `bytes` must stay valid until then.
+- `close` ends open requests with `ConnectionClosed`, and calls that wait in
+  `start` with `RequestNotProcessed`. The exchanges remain valid and still need
+  `deinit`; the connection itself must not be used any more.
+- A call that waits in `start` has no exchange to abort yet. Cancel its task.
+- A canceled call returns `Canceled` and gives up its request. A canceled `open`,
+  or one whose tasks cannot be started, leaves no socket or task behind.
 
 ### Compressed responses
 

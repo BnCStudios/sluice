@@ -6,6 +6,7 @@
 //! chose. Address checks, trust and certificate rules are those of `fetch`.
 
 const std = @import("std");
+const core_io = @import("core_io");
 const TlsClient = @import("verified_tls_client");
 const fetch = @import("fetch.zig");
 const policy = @import("policy.zig");
@@ -100,6 +101,22 @@ pub const Connection = struct {
         return if (self.secure) &self.tls.writer else &self.socket_writer.interface;
     }
 
+    /// Whether the server asked for new sending keys and `flush` would answer. A
+    /// client that has nothing else to send checks this after each read, and
+    /// reads with `fillMore`, because `peek` goes on waiting for data.
+    pub fn owesKeyUpdate(self: *const Connection) bool {
+        return self.secure and self.tls.key_update_requested.load(.acquire);
+    }
+
+    /// Whether a whole TLS record has arrived that `reader` has not decrypted, so
+    /// that `fillMore` would not wait. Always false over plain TCP.
+    pub fn hasRecord(self: *const Connection) bool {
+        if (!self.secure) return false;
+        const in = &self.socket_reader.interface;
+        const bytes = in.buffer[in.seek..in.end];
+        return bytes.len >= 5 and bytes.len - 5 >= std.mem.readInt(u16, bytes[3..5], .big);
+    }
+
     pub fn flush(self: *Connection) Io.Writer.Error!void {
         if (self.secure) try self.tls.writer.flush();
         try self.socket_writer.interface.flush();
@@ -129,7 +146,11 @@ pub const Connection = struct {
         var candidates: fetch.Addresses = .{ .allowed = if (options.enforce_ssrf) options.ssrf_policy else null };
         if (url.address()) |literal| candidates.add(literal) else try candidates.lookup(io, url);
         if (candidates.len == 0) return error.SsrfBlocked;
-        return candidates.connect(io);
+        const stream = try candidates.connect(io);
+        // Every flush is meant to go out now. Holding a short segment back until
+        // the last one is acknowledged costs 40 ms per upload window.
+        core_io.poller.setTcpNoDelay(stream.socket.handle);
+        return stream;
     }
 
     fn handshake(self: *Connection, gpa: std.mem.Allocator, url: fetch.Url, options: Options) !void {
