@@ -323,14 +323,189 @@ test "fetch dials a permitted address that follows more refused ones than it dia
     try testing.expectError(error.SsrfBlocked, root.fetch(io, testing.allocator, url, .{}, &response));
 }
 
+/// Answers any number of connections with a script: one line of `script` per
+/// request, in the order in which they arrive.
+const Origin = struct {
+    server: net.Server,
+    task: Io.Future(void) = undefined,
+    script: []const Step,
+    accepted: std.atomic.Value(u32) = .init(0),
+    answered: std.atomic.Value(u32) = .init(0),
+
+    const Step = union(enum) {
+        reply: []const u8,
+        /// Replies, then closes the connection.
+        last: []const u8,
+    };
+    const ok: Step = .{ .reply = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok" };
+
+    fn start(self: *Origin, script: []const Step) !void {
+        const any: net.IpAddress = .{ .ip4 = .loopback(0) };
+        self.* = .{ .server = try any.listen(testing.io, .{}), .script = script };
+        self.task = try testing.io.concurrent(run, .{self});
+    }
+
+    fn stop(self: *Origin) void {
+        self.task.cancel(testing.io);
+        self.server.deinit(testing.io);
+    }
+
+    fn run(self: *Origin) void {
+        var group: Io.Group = .init;
+        defer group.cancel(testing.io);
+        while (true) {
+            const stream = self.server.accept(testing.io) catch return;
+            _ = self.accepted.fetchAdd(1, .acq_rel);
+            group.concurrent(testing.io, serve, .{ self, stream }) catch return stream.close(testing.io);
+        }
+    }
+
+    fn serve(self: *Origin, stream: net.Stream) Io.Cancelable!void {
+        defer stream.close(testing.io);
+        var in: [2048]u8 = undefined;
+        var reader = stream.reader(testing.io, &in);
+        var writer = stream.writer(testing.io, &.{});
+        while (true) {
+            _ = readHead(&reader.interface) catch return;
+            const step = self.script[self.answered.fetchAdd(1, .acq_rel)];
+            switch (step) {
+                inline else => |bytes| writer.interface.writeAll(bytes) catch return,
+            }
+            if (step == .last) return;
+        }
+    }
+
+    fn get(self: *Origin, host: []const u8, options: root.FetchOptions) ![]const u8 {
+        var url_buf: [96]u8 = undefined;
+        var response: [1024]u8 = undefined;
+        const url = try std.fmt.bufPrint(&url_buf, "http://{s}:{d}/", .{ host, self.server.socket.address.getPort() });
+        const reply = try root.fetch(testing.io, testing.allocator, url, options, &response);
+        return if (std.mem.eql(u8, reply.body, "ok")) "ok" else "other";
+    }
+
+    fn expectCounts(self: *Origin, requests: u32, connections: u32) !void {
+        try testing.expectEqual(requests, self.answered.load(.acquire));
+        try testing.expectEqual(connections, self.accepted.load(.acquire));
+    }
+};
+
+test "calls that share their connections use one again only for the same host and a safe request" {
+    var origin: Origin = undefined;
+    try origin.start(&@as([8]Origin.Step, @splat(Origin.ok)));
+    defer origin.stop();
+    var connections: root.IdleConnections = .{ .gpa = testing.allocator };
+    defer connections.deinit(testing.io);
+    var options = sharing(&connections);
+
+    for (0..3) |_| try testing.expectEqualStrings("ok", try origin.get("127.0.0.1", options));
+    try origin.expectCounts(3, 1);
+    try testing.expectEqual(1, connections.len);
+
+    // The name leads to the same address, but is another host.
+    try testing.expectEqualStrings("ok", try origin.get("localhost", options));
+    try origin.expectCounts(4, 2);
+    try testing.expectEqualStrings("ok", try origin.get("LOCALHOST", options));
+    try origin.expectCounts(5, 2);
+
+    // Sending it twice could do something twice, so it gets a new connection.
+    options.method = .POST;
+    try testing.expectEqualStrings("ok", try origin.get("127.0.0.1", options));
+    try origin.expectCounts(6, 3);
+    try testing.expectEqual(3, connections.len);
+
+    options.method = .GET;
+    connections.idle_ms = 0;
+    try testing.expectEqualStrings("ok", try origin.get("127.0.0.1", options));
+    try origin.expectCounts(7, 4);
+}
+
+test "a kept connection that the server closed is replaced, once and only before an answer" {
+    var connections: root.IdleConnections = .{ .gpa = testing.allocator };
+    defer connections.deinit(testing.io);
+    const options = sharing(&connections);
+
+    // Closed while idle, without having announced it.
+    var idle: Origin = undefined;
+    try idle.start(&.{ .{ .last = Origin.ok.reply }, Origin.ok });
+    defer idle.stop();
+    for (0..2) |_| try testing.expectEqualStrings("ok", try idle.get("127.0.0.1", options));
+    try idle.expectCounts(2, 2);
+
+    // Closed when the next request arrives.
+    var racing: Origin = undefined;
+    try racing.start(&.{ Origin.ok, .{ .last = "" }, Origin.ok });
+    defer racing.stop();
+    for (0..2) |_| try testing.expectEqualStrings("ok", try racing.get("127.0.0.1", options));
+    try racing.expectCounts(3, 2);
+
+    // Half an answer is an answer.
+    var partial: Origin = undefined;
+    try partial.start(&.{ Origin.ok, .{ .last = "HTTP/1.1 200 OK\r\nContent-Le" }, Origin.ok });
+    defer partial.stop();
+    try testing.expectEqualStrings("ok", try partial.get("127.0.0.1", options));
+    try testing.expectError(error.Incomplete, partial.get("127.0.0.1", options));
+    try partial.expectCounts(2, 1);
+
+    // A new connection that closes without an answer is not tried again.
+    var silent: Origin = undefined;
+    try silent.start(&.{ .{ .last = "" }, Origin.ok });
+    defer silent.stop();
+    try testing.expectError(error.Incomplete, silent.get("127.0.0.1", options));
+    try silent.expectCounts(1, 1);
+}
+
+test "a connection is not kept after a response that leaves its state in doubt" {
+    for ([_][]const u8{
+        "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+        "HTTP/1.0 200 OK\r\nContent-Length: 2\r\n\r\nok",
+        "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nokHTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nwrong",
+        "HTTP/1.1 200 OK\r\nContent-Length: 9\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n",
+    }) |reply| {
+        errdefer std.debug.print("reply: {s}\n", .{reply});
+        var origin: Origin = undefined;
+        try origin.start(&.{ .{ .reply = reply }, Origin.ok });
+        defer origin.stop();
+        var connections: root.IdleConnections = .{ .gpa = testing.allocator };
+        defer connections.deinit(testing.io);
+        var options = sharing(&connections);
+        options.framing = .browser;
+        for (0..2) |_| try testing.expectEqualStrings("ok", try origin.get("127.0.0.1", options));
+        try origin.expectCounts(2, 2);
+    }
+}
+
+test "the store closes the connection that was idle for longest when it is full" {
+    const count = root.IdleConnections.capacity + 1;
+    var origin: Origin = undefined;
+    try origin.start(&@as([count + 1]Origin.Step, @splat(Origin.ok)));
+    defer origin.stop();
+    var connections: root.IdleConnections = .{ .gpa = testing.allocator };
+    defer connections.deinit(testing.io);
+    // A POST always opens a connection.
+    var options = sharing(&connections);
+    options.method = .POST;
+    for (0..count) |_| _ = try origin.get("127.0.0.1", options);
+    try testing.expectEqual(root.IdleConnections.capacity, connections.len);
+    try origin.expectCounts(count, count);
+}
+
+/// `local` with a store.
+fn sharing(connections: *root.IdleConnections) root.FetchOptions {
+    var options = local;
+    options.connections = connections;
+    return options;
+}
+
 const Rule = struct {
     refused: ?[4]u8 = null,
+    port: ?u16 = null,
     seen: usize = 0,
 
     fn check(ctx: ?*anyopaque, address: net.IpAddress) anyerror!void {
         const self: *Rule = @ptrCast(@alignCast(ctx.?));
         self.seen += 1;
         if (address != .ip4) return error.UnexpectedAddress;
+        if (self.port) |port| if (address.getPort() != port) return error.UnexpectedAddress;
         if (self.refused) |refused| if (std.mem.eql(u8, &refused, &address.ip4.bytes)) return error.RefusedByRule;
     }
 };
@@ -363,6 +538,34 @@ test "an address check refuses a literal and a name with one bad address before 
     // It cannot permit what the policy refuses.
     options.ssrf_policy = .{};
     try testing.expectError(error.SsrfBlocked, root.fetch(io, testing.allocator, "http://127.0.0.1:9/", options, &response));
+}
+
+test "an address check also covers the peer of a kept connection" {
+    var origin: Origin = undefined;
+    try origin.start(&@as([4]Origin.Step, @splat(Origin.ok)));
+    defer origin.stop();
+    var connections: root.IdleConnections = .{ .gpa = testing.allocator };
+    defer connections.deinit(testing.io);
+    // The port tells the server's address from our own end.
+    var rule: Rule = .{ .port = origin.server.socket.address.getPort() };
+    var options = sharing(&connections);
+    options.address_check = .{ .ctx = &rule, .check = Rule.check };
+
+    for (1..3) |n| {
+        try testing.expectEqualStrings("ok", try origin.get("127.0.0.1", options));
+        try testing.expectEqual(n, rule.seen);
+    }
+    try origin.expectCounts(2, 1);
+    rule.refused = .{ 127, 0, 0, 1 };
+    try testing.expectError(error.RefusedByRule, origin.get("127.0.0.1", options));
+    try testing.expectEqual(0, connections.len);
+
+    // So does the policy.
+    rule.refused = null;
+    try testing.expectEqualStrings("ok", try origin.get("127.0.0.1", options));
+    options.ssrf_policy = .{};
+    try testing.expectError(error.SsrfBlocked, origin.get("127.0.0.1", options));
+    try origin.expectCounts(3, 2);
 }
 
 test "fetch enforces connect, read and total timeouts on a stalled server" {

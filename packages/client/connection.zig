@@ -42,6 +42,8 @@ pub const Options = struct {
 pub const Connection = struct {
     io: Io,
     stream: net.Stream,
+    /// The server's address, one of those its name resolved to.
+    peer: net.IpAddress,
     socket_reader: net.Stream.Reader,
     socket_writer: net.Stream.Writer,
     /// Defined for an `https` URL only.
@@ -71,7 +73,9 @@ pub const Connection = struct {
         if (url.scheme == .http and options.spki_pins != null) return error.SpkiPinsNeedHttps;
         self.io = io;
         self.secure = false;
-        self.stream = try dial(io, url, options);
+        const connected = try dial(io, url, options);
+        self.stream = connected.stream;
+        self.peer = connected.peer;
         errdefer self.stream.close(io);
         self.socket_reader = self.stream.reader(io, &self.socket_in);
         self.socket_writer = self.stream.writer(io, &self.socket_out);
@@ -112,6 +116,19 @@ pub const Connection = struct {
         return if (self.secure) self.tls.alpn_protocol else null;
     }
 
+    /// Whether nothing is left over from the last exchange: no received bytes
+    /// that nobody read, and none to send.
+    pub fn isIdle(self: *Connection) bool {
+        if (self.reader().bufferedLen() != 0 or self.writer().end != 0) return false;
+        return self.socket_reader.interface.bufferedLen() == 0 and self.socket_writer.interface.end == 0;
+    }
+
+    /// Forgets the bytes of the last exchange, which can hold credentials. Only
+    /// for a connection that `isIdle`.
+    pub fn wipe(self: *Connection) void {
+        for ([_][]u8{ &self.socket_in, &self.socket_out, &self.plain_in, &self.plain_out }) |buffer| std.crypto.secureZero(u8, buffer);
+    }
+
     /// The cause behind a `ReadFailed` or `WriteFailed`; other errors are
     /// returned as they are.
     pub fn cause(self: *const Connection, err: anyerror) anyerror {
@@ -126,7 +143,7 @@ pub const Connection = struct {
         return err;
     }
 
-    fn dial(io: Io, url: fetch.Url, options: Options) !net.Stream {
+    fn dial(io: Io, url: fetch.Url, options: Options) !fetch.Addresses.Connected {
         var candidates: fetch.Addresses = .{
             .allowed = if (options.enforce_ssrf) options.ssrf_policy else null,
             .check = options.address_check,

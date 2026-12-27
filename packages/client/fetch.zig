@@ -3,8 +3,8 @@
 //! `fetch` parses the URL, resolves the host, checks every address against the
 //! SSRF policy, connects, authenticates an `https` server and runs one bounded
 //! HTTP/1.1 exchange. TLS is the pure-Zig `verified_tls_client`, so the `core`
-//! profile needs no C code. Redirects are returned, not followed, and each call
-//! uses its own connection.
+//! profile needs no C code. Redirects are returned, not followed. Each call uses
+//! its own connection unless `FetchOptions.connections` keeps them.
 //!
 //! The exchange runs as a separate `std.Io` task, so a stalled lookup, connect,
 //! handshake, write or read is canceled when its time is up. Canceling the
@@ -20,6 +20,7 @@ const root = @import("root.zig");
 const policy = @import("policy.zig");
 const Connection = @import("connection.zig").Connection;
 const MinTlsVersion = @import("connection.zig").MinTlsVersion;
+const IdleConnections = @import("idle_connections.zig").IdleConnections;
 
 const Io = std.Io;
 const net = Io.net;
@@ -221,6 +222,13 @@ pub const FetchOptions = struct {
     address_check: ?policy.AddressCheck = null,
     /// `.browser` accepts responses with sloppy framing, as browsers do.
     framing: http_wire.FramingRules = .strict,
+    /// Keeps the connection open after a complete response, and uses a kept one
+    /// for a `GET`, `HEAD` or `OPTIONS` without a body. The caller's trust,
+    /// TLS version and address rules hold for a kept connection as for a new
+    /// one. When a kept connection turns out to be closed before any response
+    /// byte, the request is sent again on a new one. Calls with `spki_pins`
+    /// always use their own connection.
+    connections: ?*IdleConnections = null,
     /// Bounds name resolution, TCP connect and TLS handshake together. Zero
     /// disables a timeout, here and below.
     connect_timeout_ms: u32 = 10_000,
@@ -271,6 +279,7 @@ pub fn fetch(
     exchange.options = &options;
     exchange.response_buf = response_buf;
     exchange.limits = .init(io, &options);
+    exchange.answered = false;
 
     var task = try io.concurrent(Exchange.run, .{exchange});
     while (true) {
@@ -312,6 +321,7 @@ const Limits = struct {
     deadline: std.atomic.Value(i64),
     total: i64,
     step_ms: u32,
+    connect_ms: u32,
 
     fn init(io: Io, options: *const FetchOptions) Limits {
         const total = after(io, options.total_timeout_ms);
@@ -320,7 +330,14 @@ const Limits = struct {
             .deadline = .init(@min(total, after(io, options.connect_timeout_ms))),
             .total = total,
             .step_ms = options.read_timeout_ms,
+            .connect_ms = options.connect_timeout_ms,
         };
+    }
+
+    /// Starts over with a new connection.
+    fn reconnect(self: *Limits, io: Io) void {
+        self.deadline.store(@min(self.total, after(io, self.connect_ms)), .release);
+        self.enter(io, .connecting);
     }
 
     fn step(self: *Limits, io: Io, phase: Phase) void {
@@ -353,7 +370,10 @@ const Exchange = struct {
     response_buf: []u8,
     limits: Limits,
 
-    conn: Connection,
+    /// A response byte has arrived.
+    answered: bool,
+
+    conn: *Connection,
     /// The connection's stream again, for the part of an exchange that sends a request body
     /// and watches for a response at the same time. It has no time limits of
     /// its own: the caller of `fetch` cancels the task.
@@ -363,8 +383,94 @@ const Exchange = struct {
 
     fn run(self: *Exchange) anyerror!root.ClientResponse {
         defer self.limits.enter(self.io, .finished);
-        const io = self.io;
-        try self.conn.open(io, self.gpa, self.url, .{
+        const connections = if (self.options.spki_pins == null) self.options.connections else null;
+        const store = connections orelse {
+            const own = try self.gpa.create(Connection);
+            self.conn = own;
+            defer {
+                std.crypto.secureZero(u8, std.mem.asBytes(own));
+                self.gpa.destroy(own);
+            }
+            try self.open();
+            defer own.close();
+            const response = try self.request();
+            if (!response.early_upload_response) self.end();
+            return response;
+        };
+
+        if (self.options.upload == null and self.options.body.len == 0 and self.options.method.isIdempotent()) {
+            if (store.take(self.io, self.key())) |kept| {
+                self.conn = kept;
+                if (self.permitted(kept.peer)) {
+                    if (self.requestKeeping(store)) |response| return response else |err| {
+                        if (self.answered or err == error.Canceled or err == error.TotalTimeout) return err;
+                    }
+                    self.limits.reconnect(self.io);
+                } else {
+                    kept.close();
+                    store.free(kept);
+                }
+            }
+        }
+        self.conn = try store.create();
+        self.open() catch |err| {
+            store.free(self.conn);
+            return err;
+        };
+        return self.requestKeeping(store);
+    }
+
+    fn key(self: *const Exchange) IdleConnections.Key {
+        return .{
+            .scheme = self.url.scheme,
+            .host = self.url.host,
+            .port = self.url.port,
+            .trust = switch (self.options.trust) {
+                .system => null,
+                .roots => |roots| roots,
+            },
+            .min_tls_version = self.options.min_tls_version,
+        };
+    }
+
+    fn permitted(self: *const Exchange, address: net.IpAddress) bool {
+        var peer = self.addressRules();
+        peer.add(address) catch return false;
+        return peer.len == 1;
+    }
+
+    fn addressRules(self: *const Exchange) Addresses {
+        return .{ .allowed = if (self.options.enforce_ssrf) self.options.ssrf_policy else null, .check = self.options.address_check };
+    }
+
+    /// Ends the TLS stream. Not after a failure or an early response, where a
+    /// peer that stopped reading could hold the write.
+    fn end(self: *Exchange) void {
+        if (self.url.scheme == .https) self.conn.end() catch {};
+    }
+
+    /// Runs the request on a connection that belongs to `store`, then keeps or
+    /// closes it.
+    fn requestKeeping(self: *Exchange, store: *IdleConnections) anyerror!root.ClientResponse {
+        const response = self.request() catch |err| {
+            self.conn.close();
+            store.free(self.conn);
+            return err;
+        };
+        const reusable = root.responseAllowsKeepAlive(.{ .method = self.options.method, .keep_alive = true }, response) and
+            self.conn.isIdle();
+        if (reusable) {
+            store.keep(self.io, self.key(), self.conn);
+        } else {
+            if (!response.early_upload_response) self.end();
+            self.conn.close();
+            store.free(self.conn);
+        }
+        return response;
+    }
+
+    fn open(self: *Exchange) !void {
+        try self.conn.open(self.io, self.gpa, self.url, .{
             .trust = self.options.trust,
             .ssrf_policy = self.options.ssrf_policy,
             .enforce_ssrf = self.options.enforce_ssrf,
@@ -373,9 +479,13 @@ const Exchange = struct {
             .min_tls_version = self.options.min_tls_version,
             .spki_pins = self.options.spki_pins,
         });
-        defer self.conn.close();
+    }
+
+    /// Runs the exchange on the open connection `conn`.
+    fn request(self: *Exchange) anyerror!root.ClientResponse {
+        const io = self.io;
         const stream = self.conn.stream;
-        self.tcp_stream = .{ .stream = stream, .peer_addr = .fromPeer(stream.socket.address) };
+        self.tcp_stream = .{ .stream = stream, .peer_addr = .fromPeer(self.conn.peer) };
         self.tcp = .{ .io = io, .stream = &self.tcp_stream };
 
         var host_buf: [HostName.max_len + ":65535".len]u8 = undefined;
@@ -390,7 +500,7 @@ const Exchange = struct {
             .{ .reader = &body_reader, .length = self.options.body.len }
         else
             null;
-        const response = try root.executeOnTransport(self.transport(), .{
+        return root.executeOnTransport(self.transport(), .{
             .method = self.options.method,
             .path = self.url.target,
             .host = host,
@@ -400,13 +510,8 @@ const Exchange = struct {
             .max_body_bytes = self.options.max_body_bytes,
             .content_decoding = if (self.options.content_decoding) |options| .{ .gpa = self.gpa, .options = options } else null,
             .framing = self.options.framing,
+            .keep_alive = self.options.connections != null and self.options.spki_pins == null,
         }, &self.scratch, self.response_buf);
-        if (self.url.scheme == .https and !response.early_upload_response) {
-            // Not sent after a failure or an early response, where a peer that
-            // stopped reading could hold the write.
-            self.conn.end() catch {};
-        }
-        return response;
     }
 
     fn transport(self: *Exchange) root.Transport {
@@ -519,6 +624,7 @@ const Exchange = struct {
         const n = @min(available.len, buf.len);
         @memcpy(buf[0..n], available[0..n]);
         reader.toss(n);
+        self.answered = true;
         return n;
     }
 };
@@ -566,11 +672,14 @@ pub const Addresses = struct {
         if (!resolved) return error.UnknownHostName;
     }
 
-    const Dialed = net.IpAddress.ConnectError!net.Stream;
+    /// A connection and the address it was dialed with. `stream.socket.address`
+    /// is our own end.
+    pub const Connected = struct { stream: net.Stream, peer: net.IpAddress };
+    const Dialed = net.IpAddress.ConnectError!Connected;
 
     /// Dials all addresses at once and returns the first connection, so an
     /// unreachable address does not use up the connect timeout.
-    pub fn connect(self: *const Addresses, io: Io) !net.Stream {
+    pub fn connect(self: *const Addresses, io: Io) !Connected {
         var results: [addresses_max]Dialed = undefined;
         var queue: Io.Queue(Dialed) = .init(&results);
         var group: Io.Group = .init;
@@ -578,7 +687,7 @@ pub const Addresses = struct {
             group.cancel(io);
             queue.close(io);
             while (queue.getOneUncancelable(io)) |loser| {
-                if (loser) |stream| stream.close(io) else |_| {}
+                if (loser) |late| late.stream.close(io) else |_| {}
             } else |_| {}
         }
         for (self.items[0..self.len]) |address| group.async(io, dial, .{ io, address, &queue });
@@ -588,13 +697,16 @@ pub const Addresses = struct {
                 error.Canceled => |e| return e,
                 error.Closed => unreachable,
             };
-            failure = if (result) |stream| return stream else |err| err;
+            failure = if (result) |first| return first else |err| err;
         }
         return failure;
     }
 
     fn dial(io: Io, address: net.IpAddress, queue: *Io.Queue(Dialed)) Io.Cancelable!void {
-        const result: Dialed = address.connect(io, .{ .mode = .stream });
+        const result: Dialed = if (address.connect(io, .{ .mode = .stream })) |stream|
+            .{ .stream = stream, .peer = address }
+        else |err|
+            err;
         if (result) |_| {} else |err| if (err == error.Canceled) return error.Canceled;
         // The queue holds every result and closes after the group ends.
         queue.putOneUncancelable(io, result) catch unreachable;

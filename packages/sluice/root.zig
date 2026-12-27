@@ -87,6 +87,7 @@ pub const CircuitBreaker = client.CircuitBreaker;
 pub const ConnectionPool = client.ConnectionPool;
 pub const SsrfPolicy = client.SsrfPolicy;
 pub const AddressCheck = client.AddressCheck;
+pub const IdleConnections = client.IdleConnections;
 pub const Transport = client.Transport;
 pub const Upload = client.Upload;
 pub const ResponseSink = client.ResponseSink;

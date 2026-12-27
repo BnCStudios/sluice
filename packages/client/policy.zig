@@ -24,7 +24,8 @@ pub const SsrfPolicy = struct {
 };
 
 /// Lets the caller decide which addresses may be reached. `check` runs for an
-/// IP literal and for each address of a resolved name, before anything is dialed.
+/// IP literal, for each address of a resolved name and for the peer of a kept
+/// connection that would serve the call, always before anything is sent there.
 /// An error refuses the whole call and is returned from it, so one bad address
 /// among several refuses the name. `SsrfPolicy` applies in addition.
 pub const AddressCheck = struct {

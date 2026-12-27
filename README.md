@@ -142,7 +142,21 @@ const reply = try sluice.fetch(io, gpa, "https://example.com/items?limit=2", .{
 - `.content_decoding = .{}` decodes compressed responses; see
   [Compressed responses](#compressed-responses). Without it a body arrives as
   sent.
-- Redirects are returned, not followed. Each call uses its own connection.
+- Redirects are returned, not followed.
+- Each call uses its own connection unless `connections` points to an
+  `IdleConnections`, which keeps up to 32 of them for later calls:
+
+  ```zig
+  var connections: sluice.IdleConnections = .{ .gpa = gpa };
+  defer connections.deinit(io);
+  // .{ .connections = &connections } in the options of each call
+  ```
+
+  Only `GET`, `HEAD` and `OPTIONS` without a body go out on a kept connection.
+  If it turns out to be closed before any byte of the response, the request is
+  sent again on a new one. Trust, TLS version and address rules apply to a kept
+  connection too, and a connection is closed instead of kept after a response
+  with doubtful framing.
 - `io` must support concurrency, as `std.Io.Threaded` does.
 
 `sluice.Connection` opens the same authenticated stream for another protocol.

@@ -85,6 +85,7 @@ const connection_mod = @import("connection.zig");
 pub const Connection = connection_mod.Connection;
 pub const ConnectionOptions = connection_mod.Options;
 pub const MinTlsVersion = connection_mod.MinTlsVersion;
+pub const IdleConnections = @import("idle_connections.zig").IdleConnections;
 /// One-call HTTP and HTTPS client for a URL; pure Zig in every profile.
 pub const fetch = fetch_mod.fetch;
 

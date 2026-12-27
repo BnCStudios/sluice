@@ -1,8 +1,9 @@
 //! Test-only driver for `tests/tls_client.py`, built by `zig build tls-client-test`.
 //!
-//! `tls-client-fixture fetch|open|echo|duplex [--ca PEM] [--pin HEX]... [--tls13] [--alpn A,B] [--upload LEN] URL`
+//! `tls-client-fixture fetch|open|echo|duplex [--ca PEM] [--pin HEX]... [--tls13] [--alpn A,B] [--upload LEN] [--repeat N] URL`
 //!
-//! `fetch` runs one `client.fetch`; `--upload` posts LEN bytes from stdin. `open` drives a `client.Connection` the way
+//! `fetch` runs one `client.fetch`; `--upload` posts LEN bytes from stdin and
+//! `--repeat` runs N of them that share their connections. `open` drives a `client.Connection` the way
 //! another protocol would: it offers the `--alpn` list and, unless the server
 //! chose `h2`, sends one HTTP/1.1 request on the raw stream. `echo` returns each
 //! line the server sends. `duplex` numbers the lines it sends in one task while
@@ -36,6 +37,7 @@ fn run(init: std.process.Init, args: []const [:0]const u8, out: *std.Io.Writer) 
     var protocols: [8][]const u8 = undefined;
     var protocol_count: usize = 0;
     var upload_len: ?u64 = null;
+    var repeat: ?u32 = null;
     var i: usize = 2;
     while (i < args.len - 1) : (i += 1) {
         if (std.mem.eql(u8, args[i], "--tls13")) {
@@ -54,6 +56,8 @@ fn run(init: std.process.Init, args: []const [:0]const u8, out: *std.Io.Writer) 
             while (names.next()) |name| : (protocol_count += 1) protocols[protocol_count] = name;
         } else if (std.mem.eql(u8, args[i], "--upload")) {
             upload_len = try std.fmt.parseInt(u64, value, 10);
+        } else if (std.mem.eql(u8, args[i], "--repeat")) {
+            repeat = try std.fmt.parseInt(u32, value, 10);
         } else return error.Usage;
         i += 1;
     }
@@ -72,16 +76,21 @@ fn run(init: std.process.Init, args: []const [:0]const u8, out: *std.Io.Writer) 
         defer gpa.free(response);
         var stdin_buf: [4096]u8 = undefined;
         var stdin = std.Io.File.stdin().readerStreaming(io, &stdin_buf);
-        const reply = try client.fetch(io, gpa, url, .{
-            .method = if (upload_len == null) .GET else .POST,
-            .upload = if (upload_len) |length| .{ .reader = &stdin.interface, .length = length } else null,
-            .trust = .{ .roots = &roots },
-            .min_tls_version = min_tls_version,
-            .spki_pins = if (pin_count == 0) null else pins[0..pin_count],
-            .ssrf_policy = .{ .allow_loopback = true },
-        }, response);
-        try out.print("ok status={d}\n", .{reply.status});
-        try out.writeAll(reply.body);
+        var connections: client.IdleConnections = .{ .gpa = gpa };
+        defer connections.deinit(io);
+        for (0..repeat orelse 1) |_| {
+            const reply = try client.fetch(io, gpa, url, .{
+                .method = if (upload_len == null) .GET else .POST,
+                .upload = if (upload_len) |length| .{ .reader = &stdin.interface, .length = length } else null,
+                .trust = .{ .roots = &roots },
+                .min_tls_version = min_tls_version,
+                .spki_pins = if (pin_count == 0) null else pins[0..pin_count],
+                .ssrf_policy = .{ .allow_loopback = true },
+                .connections = if (repeat == null) null else &connections,
+            }, response);
+            try out.print("ok status={d}\n", .{reply.status});
+            try out.writeAll(reply.body);
+        }
         return;
     }
 
