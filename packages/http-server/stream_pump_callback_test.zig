@@ -74,7 +74,7 @@ fn Body(comptime Pump: type) type {
     return struct {
         const Self = @This();
         const Gives = enum { data, end, failure };
-        const Action = enum { none, close, replace, replace_same, abort_other };
+        const Action = enum { none, close, close_only, replace, replace_same, abort_other };
 
         pump: *Pump,
         conn: ConnId,
@@ -104,6 +104,7 @@ fn Body(comptime Pump: type) type {
                     while (self.pump.pollEvent()) |_| {}
                     self.opened = self.pump.openConnWithFdAndPeer(self.fd, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 1 }, 20);
                 },
+                .close_only => self.pump.closeConn(self.conn),
                 .replace => try self.pump.respondRaw(self.conn, "own"),
                 // Another body with the same callbacks, which has nothing to send.
                 .replace_same => {
@@ -597,34 +598,170 @@ test "an upload does not go on after a callback closed its connection" {
     try server.expectClean();
 }
 
-test "an event of a closed socket does not close the connection that took the slot" {
+/// Two connections in one poll set. While the events are handled, the release of
+/// the second one's body closes the first and opens another, which gets the same
+/// slot and the same descriptors. The first one's event is still to come.
+const Reuse = struct {
+    const linux = std.os.linux;
+    const Pump = stream_pump.HttpPump(3, 16);
+    const upgrade = "GET / HTTP/1.1\r\nHost: a\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n" ++
+        "Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n";
+    const route: http_server.proxy.ProxyRoute = .{ .allow_websocket = true };
+
+    pump: *Pump,
+    listener: *core_io.os_driver.TcpListener,
+    tunnel: bool,
+    old: ConnId,
+    fd: std.posix.fd_t,
+    opened: ?anyerror!ConnId = null,
+
+    fn open(self: *Reuse, fd: std.posix.fd_t) !ConnId {
+        const conn = try self.pump.openConnWithFdAndPeer(fd, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 1 }, 10);
+        if (!self.tunnel) return conn;
+        try t.expectEqual(upgrade.len, try self.pump.feedRaw(conn, upgrade, 10));
+        while (self.pump.pollEvent()) |ev| if (ev == .http_request) try self.pump.proxyWebSocket(ev.http_request, .{
+            .route = &route,
+            .address = self.listener.boundIp(),
+            .connect_timeout_ns = std.time.ns_per_s,
+            .io_timeout_ns = std.time.ns_per_s,
+            .deadline_ns = std.time.ns_per_s,
+            .tunnel_idle_ns = std.time.ns_per_s,
+            .completion = .{ .ctx = self, .finish = finished },
+        }, 10);
+        return conn;
+    }
+
+    fn finished(_: *anyopaque, _: ?u16, _: bool) void {}
+
+    fn next(_: *anyopaque, out: []u8) anyerror!?u32 {
+        @memset(out, 'S');
+        return @intCast(out.len);
+    }
+
+    fn release(raw: *anyopaque) void {
+        const self: *Reuse = @ptrCast(@alignCast(raw));
+        self.opened = self.replace();
+    }
+
+    fn replace(self: *Reuse) !ConnId {
+        // The second connection's own descriptor is free by now.
+        const filler = linux.dup(self.fd);
+        defer _ = linux.close(@intCast(filler));
+        self.pump.closeConn(self.old);
+        while (self.pump.pollEvent()) |_| {}
+        const fd: std.posix.fd_t = @intCast(linux.dup(self.fd));
+        return self.open(fd);
+    }
+};
+
+test "an event of a closed connection does not reach the one that has its slot and descriptors" {
     if (builtin.os.tag != .linux) return error.SkipZigTest;
     const linux = std.os.linux;
-    const Pump = stream_pump.HttpPump(2, 16);
-    const pump = try t.allocator.create(Pump);
-    defer t.allocator.destroy(pump);
-    try pump.initInPlace(t.io, .{});
-    defer pump.deinit();
-    var pairs: [3][2]i32 = undefined;
-    for (&pairs) |*pair| try t.expectEqual(0, linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM, 0, pair));
-    defer for (&pairs) |*pair| {
-        _ = linux.close(pair[1]);
-    };
-    var listener = try core_io.os_driver.TcpListener.bind(t.io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 }, 1);
-    defer listener.close(t.io);
-    const peer: core_io.Address = .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 1 };
-    // Added to the poll set first, then closed by the callback of the second.
-    const idle = try pump.openConnWithFdAndPeer(pairs[0][0], peer, 10);
-    const busy = try pump.openConnWithFdAndPeer(pairs[1][0], peer, 10);
-    _ = try pump.feedRaw(busy, "GET / HTTP/1.1\r\nHost: a\r\n\r\n", 10);
-    while (pump.pollEvent()) |_| {}
-    var body: Body(Pump) = .{ .pump = pump, .conn = idle, .on_next = .close, .at = 0, .fd = pairs[2][0] };
-    try pump.respond(busy, &body.response());
-    body.at = body.calls + 1;
-    pump.rr_cursor = 0;
-    pump.stepPoll(t.io, &listener, 0, 20);
-    try t.expectEqual(body.at, @min(body.calls, body.at));
-    const opened = try body.opened.?;
-    try t.expectEqual(opened, pump.slots[0].conn_id);
-    try t.expect(pump.slots[0].active);
+    for (std.enums.values(enum { hangup, origin })) |event| {
+        errdefer std.debug.print("{t}\n", .{event});
+        var listener = try core_io.os_driver.TcpListener.bind(t.io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 }, 8);
+        defer listener.close(t.io);
+        const pump = try t.allocator.create(Reuse.Pump);
+        defer t.allocator.destroy(pump);
+        try pump.initInPlace(t.io, .{});
+        defer pump.deinit();
+        pump.accept_enabled = false;
+        var pairs: [3][2]i32 = undefined;
+        for (&pairs) |*pair| try t.expectEqual(0, linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.NONBLOCK, 0, pair));
+        defer {
+            for (&pairs) |*pair| _ = linux.close(pair[1]);
+            _ = linux.close(pairs[2][0]);
+        }
+        var reuse: Reuse = .{ .pump = pump, .listener = &listener, .tunnel = event == .origin, .old = 0, .fd = pairs[2][0] };
+        reuse.old = try reuse.open(pairs[0][0]);
+        const old = &pump.slots[0];
+        try t.expectEqual(reuse.old, old.conn_id);
+        const get = "GET / HTTP/1.1\r\nHost: a\r\n\r\n";
+        switch (event) {
+            .hangup => {
+                // Its request waits for an answer, so only the state of the
+                // socket is watched.
+                pump.setApplicationBodyPolicy(noUploads);
+                _ = try pump.feedRaw(reuse.old, get, 10);
+            },
+            .origin => {
+                for (0..100) |_| {
+                    if (old.upstream.phase == .head) break;
+                    pump.stepPoll(t.io, &listener, 1, 20);
+                }
+                try t.expectEqual(.head, old.upstream.phase);
+                const accepted = core_io.poller.acceptPeerNonBlocking(listener.handle());
+                core_io.poller.closeSocket(accepted.accepted.handle);
+            },
+        }
+        const old_origin = old.upstream.fd;
+        const busy = try pump.openConnWithFdAndPeer(pairs[1][0], .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 1 }, 10);
+        _ = try pump.feedRaw(busy, get, 10);
+        while (pump.pollEvent()) |_| {}
+        try pump.respond(busy, &.{ .status = 200, .body = .{ .stream = .{ .ctx = &reuse, .nextFn = Reuse.next, .releaseFn = Reuse.release } } });
+        if (event != .origin) _ = linux.shutdown(pairs[0][1], linux.SHUT.RDWR);
+        _ = linux.shutdown(pairs[1][1], linux.SHUT.RDWR);
+        // The origin's end of stream arrives by itself.
+        if (event == .origin) {
+            var poller: core_io.poller.Poller(1) = .{};
+            try t.expect(poller.add(old_origin, 0, true, false));
+            try t.expect(poller.wait(1000) > 0);
+        }
+        pump.rr_cursor = 1;
+        pump.stepPoll(t.io, &listener, 0, 20);
+        const opened = try reuse.opened.?;
+        try t.expectEqual(pairs[0][0], old.fd);
+        try t.expectEqual(old_origin, old.upstream.fd);
+        try t.expectEqual(opened, old.conn_id);
+        try t.expect(old.active and !old.poll_hangup and !old.close_after_flush);
+        try t.expectEqual(1, pump.activeCount());
+    }
+}
+
+fn noUploads(_: []const u8, _: []const u8) bool {
+    return false;
+}
+
+test "an event of a closed socket does not close the connection that took the slot" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    for ([_]bool{ false, true }) |accepts| {
+        errdefer std.debug.print("accepts: {}\n", .{accepts});
+        const linux = std.os.linux;
+        // One slot stays free, because a full pump does not accept.
+        const Pump = stream_pump.HttpPump(3, 16);
+        const pump = try t.allocator.create(Pump);
+        defer t.allocator.destroy(pump);
+        try pump.initInPlace(t.io, .{});
+        defer pump.deinit();
+        var pairs: [3][2]i32 = undefined;
+        for (&pairs) |*pair| try t.expectEqual(0, linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM, 0, pair));
+        defer for (&pairs) |*pair| {
+            _ = linux.close(pair[1]);
+        };
+        var listener = try core_io.os_driver.TcpListener.bind(t.io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 }, 1);
+        defer listener.close(t.io);
+        const peer: core_io.Address = .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 1 };
+        // Added to the poll set first, then closed by the callback of the second.
+        const idle = try pump.openConnWithFdAndPeer(pairs[0][0], peer, 10);
+        const busy = try pump.openConnWithFdAndPeer(pairs[1][0], peer, 10);
+        _ = try pump.feedRaw(busy, "GET / HTTP/1.1\r\nHost: a\r\n\r\n", 10);
+        while (pump.pollEvent()) |_| {}
+        var body: Body(Pump) = .{ .pump = pump, .conn = idle, .on_next = if (accepts) .close_only else .close, .at = 0, .fd = pairs[2][0] };
+        try pump.respond(busy, &body.response());
+        body.at = body.calls + 1;
+        pump.rr_cursor = 0;
+        // The next client gets the slot and the descriptor before the old event.
+        var client: ?core_io.os_driver.TcpStream = if (accepts) try .connect(t.io, listener.bound_addr) else null;
+        defer if (client) |*stream| stream.close(t.io);
+        defer if (accepts) {
+            _ = linux.close(pairs[2][0]);
+        };
+        pump.stepPoll(t.io, &listener, if (accepts) 1000 else 0, 20);
+        try t.expectEqual(body.at, @min(body.calls, body.at));
+        if (accepts) {
+            try t.expectEqual(pairs[0][0], pump.slots[0].fd);
+            try t.expect(pump.slots[0].conn_id != idle);
+        } else try t.expectEqual(try body.opened.?, pump.slots[0].conn_id);
+        try t.expect(pump.slots[0].active);
+    }
 }

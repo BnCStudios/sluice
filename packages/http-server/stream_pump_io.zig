@@ -1528,6 +1528,9 @@ pub fn Ops(comptime Self: type) type {
                 break :blk @intCast(@max(@as(i64, 1), @min(@as(i64, poll_timeout_ms), rem_ms)));
             } else poll_timeout_ms;
 
+            // The connection of each slot when it was added. Its number may be
+            // different by the time of the event, while the descriptor is not.
+            var polled: [max_conns]ConnId = @splat(0);
             if (partial) |set| set.* = .empty;
             const start_cursor: usize = self.rr_cursor;
             const want_read_all = self.ev_count < max_events;
@@ -1550,6 +1553,7 @@ pub fn Ops(comptime Self: type) type {
                     self.releaseSlot(slot, true, reason);
                     continue;
                 }
+                polled[idx] = slot.conn_id;
                 if (core_io.poller.isValid(slot.upstream.fd) and !slot.close_after_flush) {
                     // Tokens [0, max_conns) belong to clients, the next range to origins.
                     Self.tunnel_ops.prepare(self, slot, &p, max_conns + idx, before_wait_ns);
@@ -1656,24 +1660,22 @@ pub fn Ops(comptime Self: type) type {
                             }
                             continue;
                         }
+                        // The slot may have a new connection since it was added.
+                        const slot = &self.slots[ev.token % max_conns];
+                        if (!slot.active or slot.conn_id != polled[ev.token % max_conns]) continue;
                         // HUP alone can be a half-close. Suppress repeated HUP without
                         // claiming EOF before buffered input has been drained.
                         if (ev.token < max_conns and p.fds[fi].events == 0 and !ev.err) {
-                            if (p.fds[fi].revents != 0) self.slots[ev.token].poll_hangup = true;
+                            if (p.fds[fi].revents != 0) slot.poll_hangup = true;
                             continue;
                         }
                         if (!ev.readable and !ev.writable and !ev.err) continue;
                         if (ev.token >= max_conns) {
-                            const idx = ev.token - max_conns;
-                            Self.tunnel_ops.ready(self, &self.slots[idx], ev, now_ns);
+                            Self.tunnel_ops.ready(self, slot, ev, now_ns);
                             made_progress = true;
-                            self.rr_cursor = @intCast((idx + 1) % max_conns);
+                            self.rr_cursor = @intCast((ev.token - max_conns + 1) % max_conns);
                             continue;
                         }
-                        const slot = &self.slots[ev.token];
-                        // The slot may have a new connection since it was added.
-                        if (!slot.active or slot.fd != ev.sock) continue;
-
                         if (ev.err) {
                             made_progress = true;
                             self.releaseSlot(slot, true, .peer_eof);
