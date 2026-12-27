@@ -82,7 +82,7 @@ class Bogo(Case):
             {end}
             sys.exit({status})
             """, 0o755)
-        return self.run_script(good, "bash", self.path("bogo.sh"), "source", "shim", "zig", "out", *flags, shows=shows, RUNNER=runner, **environment)
+        return self.run_script(good, "bash", self.path("bogo.sh"), "source", "shim", "zig", "out", *flags, shows=shows, RUNNER=os.path.basename(runner), **environment)
 
     def test_expected(self):
         self.bogo(True, self.GOOD, shows=["known FAIL [bad error, remote error: illegal parameter]: A-Known (an old difference)"])
@@ -265,6 +265,14 @@ class Tlsfuzzer(Case):
     def test_passing_conversation_is_gone(self):
         self.fuzz(False, self.PASSED[:2], shows=["2 conversations passed, expected 3"])
 
+    def test_repeats(self):
+        often = self.PASSED + ["one"] * 5
+        self.fuzz(False, often, shows=["8 conversations passed, expected 3"])
+        once = self.variant(**{"pass": 2}, repeats="until it is lucky")
+        self.fuzz(True, often, expected=once)
+        self.fuzz(True, expected=once)
+        self.fuzz(False, ["sanity"] * 2, expected=once, shows=["1 conversations passed, expected 2"])
+
     def test_nothing_passes(self):
         nothing = self.variant(**{"pass": 0})
         self.fuzz(False, [], expected=nothing, shows=["no conversation passed"])
@@ -282,6 +290,36 @@ class Tlsfuzzer(Case):
     def test_script_breaks(self):
         self.fuzz(False, end="os.kill(os.getpid(), 9)", shows=["the script broke down"])
         self.fuzz(False, fail_count=2, shows=["the script broke down"])
+
+    def test_last_exception_counts(self):
+        def chained(last):
+            return ("TimeoutError: timed out\n\nDuring handling of the above exception, another exception occurred:\n\n"
+                    f"Traceback (most recent call last):\n  File \"x\", line 2\n{last}\n\nand more\n")
+
+        expected = self.variant(failures=[{**self.EXPECTED["a"]["failures"][0], "outcome": "AssertionError: x"}])
+        for more in {}, {"two": "ValueError: y"}:  # last and not last in the log
+            failures = expected["a"]["failures"] + [{"kind": "known", "reason": "so", "outcome": e, "conversations": [n]} for n, e in more.items()]
+            self.fuzz(True, failed={"insecure renegotiation": chained("AssertionError: x"), **more}, expected=self.variant(failures=failures))
+            self.fuzz(False, failed={"insecure renegotiation": chained("RuntimeError: x"), **more}, expected=self.variant(failures=failures),
+                      shows=["unexpected failure: insecure renegotiation: RuntimeError: x"])
+
+    def updated(self):
+        with open(self.path("expected.json")) as f:
+            return json.load(f)
+
+    def test_update(self):
+        changed = {"insecure renegotiation": "AssertionError: other"}
+        self.fuzz(False, self.PASSED, changed, self.EXPECTED, "--update", shows=["no reason for"])
+        self.assertEqual(self.updated()["a"]["failures"], [{"kind": "known", "reason": "?", "outcome": "AssertionError: other", "conversations": ["insecure renegotiation"]}])
+        # A script that is no longer in the list leaves nothing behind.
+        self.fuzz(True, self.PASSED, self.REFUSED, {**self.EXPECTED, "b": {"pass": 1}}, "--update")
+        self.assertEqual(self.updated(), self.EXPECTED)
+
+    def test_update_keeps_what_broke_down(self):
+        self.fuzz(False, [], {}, self.EXPECTED, "--update", shows=["the script broke down"])
+        self.assertEqual(self.updated(), self.EXPECTED)
+        self.fuzz(False, self.PASSED[:1], {}, self.EXPECTED, "--update", end="os.kill(os.getpid(), 9)", shows=["the script broke down"])
+        self.assertEqual(self.updated(), self.EXPECTED)
 
     def test_no_expectation(self):
         self.fuzz(False, expected={}, shows=["there is no expectation"])
@@ -314,6 +352,8 @@ class Quic(Case):
         with socket.create_server(("127.0.0.1", 0)) as listener:
             command = [SHIM, "-port", str(listener.getsockname()[1]), "-shim-id", "1", "-quic", "-quic-transport-params", "AQI=", "-advertise-alpn", "\x03foo"]
             process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            self.addCleanup(process.wait)
+            self.addCleanup(process.kill)
             listener.settimeout(20)
             peer, _ = listener.accept()
             with peer:

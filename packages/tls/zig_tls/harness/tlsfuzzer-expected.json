@@ -62,7 +62,8 @@
   ]
  },
  "tls13-dhe-shared-secret-padding": {
-  "pass": 1420,
+  "pass": 3,
+  "repeats": "until a shared secret starts with a zero byte",
   "failures": [
    {
     "kind": "outside",
@@ -176,7 +177,7 @@
    {
     "kind": "known",
     "reason": "the answer to a KeyUpdate goes out with the next write, as with AWS-LC",
-    "outcome": "TimeoutError: timed out",
+    "outcome": "AssertionError: Timeout when waiting for peer message",
     "conversations": [
      "app data split, conversation with KeyUpdate msg"
     ]
@@ -1104,7 +1105,8 @@
   ]
  },
  "ecdhe-padded-shared-secret": {
-  "pass": 1532,
+  "pass": 4,
+  "repeats": "until a shared secret starts with a zero byte",
   "failures": [
    {
     "kind": "outside",
@@ -1866,7 +1868,7 @@
    {
     "kind": "outside",
     "reason": "the script fails before it connects",
-    "outcome": "OverflowError: int too big to convert",
+    "outcome": "ValueError: Can't represent value in specified length",
     "conversations": [
      "16383 extensions",
      "16383 extensions last empty"

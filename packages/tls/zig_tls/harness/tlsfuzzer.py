@@ -24,7 +24,10 @@ differences that stay. Every difference from that file makes the exit status
 1: a new failure, another outcome, a listed failure that passes or is gone,
 another number of passes. So does a script without any pass and one that lists
 "sanity", its own control, unless it has a "whole" reason to be out of scope.
---update writes what happened, with the reason "?" where it is up to you.
+A script that repeats its conversations until chance has it right has a
+"repeats" reason, and each of its conversations counts as one pass.
+--update writes what happened, with the reason "?" where it is up to you. A
+script that broke down keeps its entry. Update from one run at a time.
 """
 import argparse
 import ast
@@ -109,29 +112,45 @@ COUNTS = ("SKIP", "PASS", "XFAIL", "FAIL", "XPASS")
 
 def read_log(text):
     """Returns the counts at the end of a script's output and a list with the
-    name and the outcome of each conversation that failed."""
+    name and the outcome of each conversation that failed. "once" is how many
+    different conversations passed."""
     counts = {}
     for name in COUNTS:
         found = re.findall(rf"^{name}: (\d+)", text, re.M)
         counts[name] = int(found[-1]) if found else 0
-    failed = []
+    failed, passed = [], set()
     name, error, trace = None, None, False
-    for line in text.splitlines():
-        if start := re.fullmatch(r'"(.*)" repeat \d+\.\.\.|(\S.*) \.\.\.', line):
-            name, error, trace = start[1] or start[2], None, False
+    # The end counts as a last conversation.
+    for line in text.splitlines() + ["end ..."]:
+        if (start := re.fullmatch(r'"(.*)" repeat \d+\.\.\.|(\S.*) \.\.\.', line)) or line == "Test end":
+            if name is not None and error:
+                failed.append([name, error])
+            name, error, trace = start and (start[1] or start[2]), None, False
+        elif line == "OK" and name is not None:
+            passed.add(name)
         elif line == "Traceback (most recent call last):":
             error, trace = None, True
         elif trace and line and not line.startswith(" "):
-            # The first line of the message, without addresses.
+            # The first line of the message, without addresses. An exception
+            # that came while handling another one has a traceback of its own
+            # below, and the last one is what the script reports.
             error, trace = re.sub(r"0x[0-9a-f]{6,}", "0x?", line)[:300], False
-        elif name is not None and error and line == "":
-            failed.append([name, error])
-            name = None
     # The script's own list; what does not agree with it is not understood.
     listed = text.rsplit("FAILED:\n", 1)[1] if "FAILED:\n" in text else ""
     names = [ast.literal_eval(line.strip()) for line in listed.splitlines() if line.startswith("\t")]
     understood = sorted(names) == sorted(n for n, _ in failed) and len(names) == counts["FAIL"]
-    return {"counts": counts, "failed": sorted(failed), "understood": understood}
+    return {"counts": counts, "once": len(passed), "failed": sorted(failed), "understood": understood}
+
+
+def broke_down(result):
+    """Whether the results of a script cannot be used, not even as failures."""
+    counts = result["counts"]
+    return (result["code"] not in (0, 1) or not result["understood"] or counts["XFAIL"] or counts["XPASS"]
+            or not counts["PASS"] + counts["FAIL"])
+
+
+def passes(result, entry):
+    return result["once"] if "repeats" in entry else result["counts"]["PASS"]
 
 
 def expectation(result, old):
@@ -140,9 +159,8 @@ def expectation(result, old):
     grouped = {}
     for (name, outcome), times in collections.Counter(map(tuple, result["failed"])).items():
         grouped.setdefault((*reasons.get((name, outcome), ("known", "?")), outcome, times), []).append(name)
-    new = {"pass": result["counts"]["PASS"]}
-    if "whole" in old:
-        new["whole"] = old["whole"]
+    new = {"pass": passes(result, old)}
+    new.update({key: old[key] for key in ("whole", "repeats") if key in old})
     if grouped:
         new["failures"] = [{"kind": k, "reason": r, "outcome": o, **({"times": t} if t > 1 else {}), "conversations": c}
                            for (k, r, o, t), c in sorted(grouped.items())]
@@ -154,15 +172,15 @@ def judge(result, expected):
     of one script."""
     counts = result["counts"]
     wrong = []
-    if result["code"] not in (0, 1) or not result["understood"] or counts["XFAIL"] or counts["XPASS"] or not counts["PASS"] + counts["FAIL"]:
+    if broke_down(result):
         wrong.append(f"the script broke down: exit {result['code']}, {counts}")
     if expected is None:
         return [], wrong + ["there is no expectation for this script"]
     whole = expected.get("whole")
     if not counts["PASS"] and not whole:
         wrong.append("no conversation passed")
-    if counts["PASS"] != expected["pass"]:
-        wrong.append(f"{counts['PASS']} conversations passed, expected {expected['pass']}")
+    if passes(result, expected) != expected["pass"]:
+        wrong.append(f"{passes(result, expected)} conversations passed, expected {expected['pass']}")
     listed = collections.Counter()
     why = {}
     for failure in expected.get("failures", ()):
@@ -270,10 +288,12 @@ for group in groups:
 
 if options.update:
     for r in results:
-        expected[r["key"]] = expectation(r, expected.get(r["key"], {}))
+        if not broke_down(r):
+            expected[r["key"]] = expectation(r, expected.get(r["key"], {}))
     # In the order of the scripts, so that changes stay where they are.
+    expected = {key: expected[key] for key in keys if key in expected}
     with open(options.expected, "w", newline="\n") as f:
-        json.dump({key: expected[key] for key in keys if key in expected}, f, indent=1)
+        json.dump(expected, f, indent=1)
         f.write("\n")
 bad = sorted(expected.keys() - set(keys))
 for key in bad:
@@ -281,7 +301,7 @@ for key in bad:
 total = collections.Counter()
 for r in results:
     excused, wrong = judge(r, expected.get(r["key"]))
-    total["passed"] += r["counts"]["PASS"]
+    total["passed"] += passes(r, expected.get(r["key"], {}))
     for name, outcome, reason in excused:
         total[reason.split(":")[0]] += 1
         print(f"excused {r['key']}: {name}: {outcome} ({reason})")

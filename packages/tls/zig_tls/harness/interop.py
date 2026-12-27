@@ -6,7 +6,7 @@ usage: interop.py <zig-tls-peer> <gopeer> <out dir> [--openssl PATH] [--jobs J] 
 gopeer is built from gopeer/main.go with Go 1.27:
   zig build zig-tls-harness -Dprofile=tls -Dtls-backend=zig -Doptimize=ReleaseSafe
   go build -o gopeer packages/tls/zig_tls/harness/gopeer/main.go
-  interop.py zig-out/bin/zig-tls-peer gopeer out
+  python3 packages/tls/zig_tls/harness/interop.py zig-out/bin/zig-tls-peer gopeer out
 Prints every failure and the totals; exits 1 if anything failed or no case
 ran. The work dir gets throwaway certificates. Needs OpenSSL 3.
 """
@@ -378,8 +378,10 @@ def key_update_openssl():
     with openssl_server(13, *cert("rsa"), "-msg") as server:
         code, text = our_client(server, "-ca", "ca.pem", "-key-update")
         expect(code == 0, code, text)
+        # The last message of each side; all others are there by then.
+        ended = seen(server, "close_notify", 2)
         shown = server.output.decode(errors="replace")
-        expect(key_updates(shown) == [1, 1], key_updates(shown), shown)
+        expect(ended and key_updates(shown) == [1, 1], key_updates(shown), shown)
 
 
 @over([()])
