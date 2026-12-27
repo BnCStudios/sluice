@@ -665,7 +665,16 @@ pub const H2StreamSlot = struct {
     trailer_len: u16 = 0,
     trailers_submitted: bool = false,
 
+    pub fn takeBody(self: *H2StreamSlot) BodyStreamState {
+        defer self.body_stream = .none;
+        return self.body_stream;
+    }
+
+    /// Releases the body last, because that runs code of the caller, which may
+    /// have the next request take this slot.
     pub fn reset(self: *H2StreamSlot) void {
+        var body = self.takeBody();
+        defer body.clear();
         if (self.upload) |block| {
             assert(block.occupied);
             std.crypto.secureZero(u8, &block.data);
@@ -723,7 +732,6 @@ pub const H2StreamSlot = struct {
         std.crypto.secureZero(u8, &self.trailer_buf);
         self.trailer_len = 0;
         self.trailers_submitted = false;
-        self.body_stream.clear();
     }
 
     pub fn recordAuthority(self: *H2StreamSlot, value: []const u8, source: enum { pseudo, host }) void {
@@ -1128,8 +1136,7 @@ fn finishPushedBody(st: *H2StreamSlot, session: ?*h2.Session, stream_id: h2.Stre
 /// Reads response body octets for the session. `st.body_stream` callbacks may
 /// close the stream or its connection, so `st` is checked after each of them.
 /// An empty `out` asks whether the body ends here.
-pub fn readH2Body(st: *H2StreamSlot, current: *const ?*h2.Session, stream_id: h2.StreamId, out: []u8) h2.Read {
-    const session = current.*;
+pub fn readH2Body(st: *H2StreamSlot, session: ?*h2.Session, stream_id: h2.StreamId, out: []u8) h2.Read {
     if (!st.active or st.stream_id != stream_id) return .failed;
     if (st.resp_off < st.resp_len) {
         const n = @min(out.len, st.resp_len - st.resp_off);
@@ -1196,9 +1203,8 @@ pub fn readH2Body(st: *H2StreamSlot, current: *const ?*h2.Session, stream_id: h2
                 break :blk null;
             } orelse 0;
             if (len > buffer.len) failed = true;
-            // The callback may have released this stream and its body already,
-            // and another connection may use the slot with the same stream ID.
-            const live = current.* == session and st.active and st.stream_id == stream_id;
+            // The callback may have released this stream and its body already.
+            const live = st.active and st.stream_id == stream_id;
             if (!failed and len > 0) {
                 if (!ahead) return .{ .data = .{ .len = len, .end = .more } };
                 if (!live) return .failed;

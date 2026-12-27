@@ -59,7 +59,8 @@ pub fn Ops(comptime Self: type) type {
             ) catch return error.BufferTooSmall;
 
             try queueRecord(self, slot, resp);
-            slot.body_stream.clear();
+            var previous = slot.takeBody();
+            defer slot.releaseBody(&previous);
             std.crypto.secureZero(u8, &slot.req_buf);
             slot.req_len = 0;
             slot.expected_req_len = null;
@@ -152,7 +153,8 @@ pub fn Ops(comptime Self: type) type {
                 "Cache-Control: no-cache\r\n" ++
                 "Connection: keep-alive\r\n\r\n";
             try queueRecord(self, slot, hdr);
-            slot.body_stream.clear();
+            var previous = slot.takeBody();
+            defer slot.releaseBody(&previous);
             std.crypto.secureZero(u8, &slot.req_buf);
             slot.req_len = 0;
             slot.expected_req_len = null;

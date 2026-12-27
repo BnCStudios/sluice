@@ -99,6 +99,11 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
 
         pub const ConnSlot = struct {
             active: bool = false,
+            /// Calls that still use this slot while code of the caller runs. That
+            /// code may close the connection and open another one, which must not
+            /// get this slot meanwhile. So after such a call `active` tells whether
+            /// the connection is still there.
+            holds: u32 = 0,
             mode: ConnMode = .http1,
             conn_id: ConnId = 0,
             fd: core_io.poller.SocketHandle = core_io.poller.invalid_socket,
@@ -178,6 +183,34 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                 self.client_is_loopback = if (client) |addr| addr.isLoopback() else false;
                 if (client) |addr| self.peer_addr = addr;
                 self.proxy_v2_done = true;
+            }
+
+            pub fn hold(self: *ConnSlot) void {
+                self.holds += 1;
+            }
+
+            pub fn unhold(self: *ConnSlot) void {
+                self.holds -= 1;
+            }
+
+            pub fn takeBody(self: *ConnSlot) BodyStreamState {
+                defer self.body_stream = .none;
+                return self.body_stream;
+            }
+
+            /// Releases a body that nothing refers to any more. Its owner may close
+            /// this connection.
+            pub fn releaseBody(self: *ConnSlot, body: *BodyStreamState) void {
+                self.hold();
+                defer self.unhold();
+                body.clear();
+            }
+
+            /// Releases the body of a response that is not sent.
+            pub fn releaseResponse(self: *ConnSlot, resp: *const http_server.Response) void {
+                self.hold();
+                defer self.unhold();
+                wire.releaseResponseBodyIfStream(resp);
             }
 
             // Inactive streams are only inspected for activity. Seed the two
@@ -340,6 +373,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
 
         /// Borrowed for the pump lifetime. Bind the route owner and selector
         /// together so a callback cannot accidentally use a different table.
+        /// It only classifies and must not call the pump.
         pub const H2BodyPolicy = struct {
             ctx: *const anyopaque,
             select: *const fn (*const anyopaque, []const u8, []const u8) bool,
@@ -379,6 +413,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
             @memset(&self.slot_hint, 0);
             for (&self.slots) |*slot| {
                 slot.active = false;
+                slot.holds = 0;
                 slot.mode = .http1;
                 slot.conn_id = 0;
                 slot.fd = core_io.poller.invalid_socket;
@@ -516,6 +551,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
         }
 
         /// Install before negotiation. The selector borrows the wire method and target including query.
+        /// It only classifies and must not call the pump.
         pub fn setApplicationBodyPolicy(self: *Self, select: *const fn ([]const u8, []const u8) bool) void {
             self.application_body_policy = select;
             self.delegateHttp1StreamedBodyDeadline();
@@ -971,8 +1007,12 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
 
         pub fn releaseSlot(self: *Self, slot: *ConnSlot, emit_event: bool, reason: CloseReason) void {
             if (!slot.active) return;
+            slot.hold();
+            defer slot.unhold();
             const cid = slot.conn_id;
             var bs = slot.body_stream;
+            // Released last, once nothing refers to the connection any more.
+            var h2_bodies: [if (use_h2) h2_streams_max else 0]BodyStreamState = @splat(.none);
             if (self.upload_notice) |*notice| {
                 // A bodyless upload stays with its driver until answered.
                 if (slot.request_dispatched and (slot.req_body_streaming or bs == .none)) notice.ended = true;
@@ -988,8 +1028,9 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                     slot.h2_sess = null;
                     hs.release();
                 }
-                for (&slot.h2_streams) |*st| {
+                for (&slot.h2_streams, &h2_bodies) |*st, *body| {
                     if (!st.active) continue;
+                    body.* = st.takeBody();
                     if (self.upload_notice) |*notice| {
                         if (st.request_dispatched and (st.body_streaming or !st.response_submitted)) notice.ended = true;
                     }
@@ -1036,6 +1077,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
             slot.close_after_flush = false;
             slot.peer_read_eof = false;
             bs.clear();
+            for (&h2_bodies) |*body| body.clear();
 
             if (emit_event and !had_pending_connected) {
                 if (!slot.pending_close and self.tryPushEvent(.{ .closed = .{ .conn_id = cid, .reason = reason } })) {
@@ -1095,6 +1137,8 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
             return self.openConnWithFdAndPeer(core_io.poller.invalid_socket, peer_addr, now_ns);
         }
 
+        /// A connection that ends while its body callback or release callback runs
+        /// keeps its slot until that returns, so a full pump has no room before.
         pub fn openConnWithFdAndPeer(self: *Self, fd: core_io.poller.SocketHandle, peer_addr: core_io.Address, now_ns: i64) !ConnId {
             const peer_trusted = self.isTrustedProxyPeer(peer_addr);
             if (self.proxy_v2_mode.requiredHeader() and !peer_trusted) {
@@ -1102,7 +1146,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
             }
             self.flushPendingEvents();
             for (&self.slots, 0..) |*slot, idx| {
-                if (slot.active or slot.pending_close) continue;
+                if (slot.active or slot.pending_close or slot.holds > 0) continue;
 
                 const filter_state = try ByteFilter.ConnState.init(&self.filter_ctx);
 
@@ -1667,6 +1711,7 @@ pub fn HttpPump(comptime max_conns: u32, comptime max_events: u32) type {
 test {
     _ = wire;
     _ = @import("stream_pump_test.zig");
+    _ = @import("stream_pump_callback_test.zig");
 }
 
 test "connection hints tolerate collisions, closed IDs and slot reuse" {
@@ -3045,7 +3090,7 @@ test "reopened H2 slots expose no previous request, response or upload" {
         try std.testing.expect(st.upload == null and st.body_stream == .none);
         try std.testing.expect(!st.request_ready and st.raw_req_len == 0 and st.trailer_len == 0);
         var out = [_]u8{'x'};
-        const body = wire.readH2Body(st, &null, @intCast(id), &out);
+        const body = wire.readH2Body(st, null, @intCast(id), &out);
         try std.testing.expectEqual(0, body.data.len);
         try std.testing.expectEqual(.stream, body.data.end);
         try std.testing.expectEqual('x', out[0]);

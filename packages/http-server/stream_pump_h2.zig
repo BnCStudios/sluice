@@ -28,7 +28,8 @@ const releaseResponseBodyIfStream = wire.releaseResponseBodyIfStream;
 const response_head_bytes_max = 64 * 1024;
 
 // Sessions outlive no pump, but a pump has no allocator of its own.
-const session_allocator = if (builtin.single_threaded) std.heap.page_allocator else std.heap.smp_allocator;
+// In tests a use after free faults, because the pages are unmapped.
+const session_allocator = if (builtin.single_threaded or builtin.is_test) std.heap.page_allocator else std.heap.smp_allocator;
 
 const session_settings = [_]http_wire.h2_frame.SettingValue{
     .{ .id = .max_concurrent_streams, .value = h2_streams_max },
@@ -226,10 +227,11 @@ pub fn Ops(comptime Self: type) type {
             st.resp_off = 0;
             st.trailer_len = 0;
             st.trailers_submitted = false;
-            st.body_stream.clear();
             // A release callback can invalidate response storage or close the
-            // session. Finish using the borrowed fields before calling it.
-            defer if (suppress_body) releaseResponseBodyIfStream(resp);
+            // connection. Finish using all of it before calling one.
+            var previous = st.takeBody();
+            defer slot.releaseBody(&previous);
+            defer if (suppress_body) slot.releaseResponse(resp);
             if (!suppress_body) switch (resp.body) {
                 .empty => {},
                 .slice => |s| {
@@ -245,10 +247,7 @@ pub fn Ops(comptime Self: type) type {
                         if (fr.len > 0) {
                             st.request_dispatched = false;
                             resetStream(h2_sess, stream_id, .internal_error);
-                            if (flush_now) {
-                                flushH2Tx(self, slot);
-                                Self.io_ops.drainFilterIntoTx(self, slot);
-                            }
+                            if (flush_now) flushH2Tx(self, slot);
                             return error.UnsupportedBodySource;
                         }
                     }
@@ -260,15 +259,13 @@ pub fn Ops(comptime Self: type) type {
             };
 
             h2_sess.respond(@intCast(stream_id), fields[0..nv_count], if (suppress_body) .none else .source) catch {
-                st.body_stream.clear();
+                var body = st.takeBody();
+                slot.releaseBody(&body);
                 return error.H2SubmitFailed;
             };
             st.response_submitted = true;
 
-            if (flush_now) {
-                flushH2Tx(self, slot);
-                Self.io_ops.drainFilterIntoTx(self, slot);
-            }
+            if (flush_now) flushH2Tx(self, slot);
             self.flushPendingEvents();
             return status;
         }
@@ -343,18 +340,19 @@ pub fn Ops(comptime Self: type) type {
 
             st.resp_len = 0;
             st.resp_off = 0;
-            st.body_stream.clear();
+            var previous = st.takeBody();
+            defer slot.releaseBody(&previous);
             if (!suppress_body) {
                 st.body_stream = .{ .push = .{ .chunked = false, .eof = false } };
             }
 
             h2_sess.respond(@intCast(stream_id), fields[0..nv_count], if (suppress_body) .none else .source) catch {
-                st.body_stream.clear();
+                var body = st.takeBody();
+                slot.releaseBody(&body);
                 return error.H2SubmitFailed;
             };
             st.response_submitted = true;
             flushH2Tx(self, slot);
-            Self.io_ops.drainFilterIntoTx(self, slot);
             self.flushPendingEvents();
         }
 
@@ -395,7 +393,10 @@ pub fn Ops(comptime Self: type) type {
 
             if (st.resp_off < st.resp_len) {
                 flushH2Tx(self, slot);
+                // Another body's callback may have closed the connection or this stream.
                 if (!slot.active) return error.UnknownConn;
+                if (slot.findH2Stream(stream_id) != st) return error.UnknownStream;
+                if (st.body_stream != .push or st.body_stream.push.eof) return error.InvalidStreamState;
                 if (st.resp_off < st.resp_len) return 0;
             }
             Self.io_ops.drainFilterIntoTx(self, slot);
@@ -445,7 +446,8 @@ pub fn Ops(comptime Self: type) type {
             if (slot.mode != .http2) return;
             const h2_sess = slot.h2_sess orelse return;
             const st = slot.findH2Stream(stream_id) orelse return;
-            st.body_stream.clear();
+            var body = st.takeBody();
+            defer slot.releaseBody(&body);
             st.resp_len = 0;
             st.resp_off = 0;
             st.trailer_len = 0;
@@ -533,7 +535,6 @@ pub fn Ops(comptime Self: type) type {
                 if (slot.h2_sess) |hs| {
                     submitBodyReset(hs, st, slot.h2_state.now_ns);
                     flushH2Tx(self, slot);
-                    Self.io_ops.drainFilterIntoTx(self, slot);
                 }
             }
         }
@@ -548,15 +549,15 @@ pub fn Ops(comptime Self: type) type {
             if (st.response_submitted or st.rst_submitted or st.body_aborted) return;
             h2_sess.respondInterim(@intCast(stream_id), &.{.{ .name = ":status", .value = "100" }}) catch return;
             flushH2Tx(self, slot);
-            Self.io_ops.drainFilterIntoTx(self, slot);
         }
 
         fn rejectOversizedHead(self: *Self, slot: *ConnSlot, st: *H2StreamSlot) void {
             // Streaming admission can add a framing field which did not exist
             // in the incoming list. Never dispatch a second time at END_STREAM.
-            abortRequestBodyH2(self, slot.conn_id, st.stream_id);
+            const stream_id = st.stream_id;
+            abortRequestBodyH2(self, slot.conn_id, stream_id);
             const resp = http_server.Response{ .status = 431, .body = .{ .slice = "headers too large" } };
-            submitH2Response(self, slot.conn_id, st.stream_id, &resp, false) catch {};
+            submitH2Response(self, slot.conn_id, stream_id, &resp, false) catch {};
         }
 
         pub fn continueAndBufferRequestH2(self: *Self, conn_id: ConnId, stream_id: i32) !void {
@@ -579,6 +580,7 @@ pub fn Ops(comptime Self: type) type {
                 hs.consumeStream(@intCast(stream_id), st.body_len) catch return error.InvalidStreamState;
             }
             sendH2Continue(self, conn_id, stream_id);
+            if (slot.findH2Stream(stream_id) != st) return error.UnknownConn;
             st.body_streaming = false;
             st.expect_continue = false;
             st.local_buffered_only = true;
@@ -933,7 +935,7 @@ pub fn Ops(comptime Self: type) type {
             pub fn read(source: BodySource, id: h2.StreamId, out: []u8) h2.Read {
                 if (source.slot.h2_sess != source.session) return .failed;
                 const st = source.slot.findH2Stream(id) orelse return .failed;
-                const read_result = wire.readH2Body(st, &source.slot.h2_sess, id, out);
+                const read_result = wire.readH2Body(st, source.session, id, out);
                 if (read_result == .data and read_result.data.len > 0 and source.slot.h2_sess == source.session and source.slot.findH2Stream(id) == st) {
                     // This frame goes out behind everything queued so far.
                     const slot = source.slot;
@@ -951,6 +953,8 @@ pub fn Ops(comptime Self: type) type {
             // Callbacks can release the slot, which drops its session.
             session.retain();
             defer session.release();
+            slot.hold();
+            defer slot.unhold();
             session.now_ns = slot.h2_state.now_ns;
             while (true) {
                 Self.io_ops.drainFilterIntoTx(self, slot);
@@ -1036,6 +1040,8 @@ pub fn Ops(comptime Self: type) type {
             const session = slot.h2_sess orelse return false;
             session.retain();
             defer session.release();
+            slot.hold();
+            defer slot.unhold();
             slot.h2_state.now_ns = now_ns;
             session.now_ns = now_ns;
 

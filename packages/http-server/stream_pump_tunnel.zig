@@ -21,7 +21,7 @@ pub const Options = struct {
 
 const Completion = struct {
     ctx: *anyopaque,
-    // Null means the client disconnected before the response.
+    // Null means the client disconnected before the response. Must not call the pump.
     finish: *const fn (*anyopaque, ?u16, bool) void,
 };
 

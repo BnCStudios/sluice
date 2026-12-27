@@ -827,7 +827,7 @@ test "an HTTP/2 body fails its stream on producer error and short file_region" {
         } },
     };
     var out_buf: [64]u8 = undefined;
-    try std.testing.expect(readH2Body(&st, &null, 1, &out_buf) == .failed);
+    try std.testing.expect(readH2Body(&st, null, 1, &out_buf) == .failed);
     try std.testing.expectEqual(@as(u32, 1), ctx.released);
     try std.testing.expect(st.body_stream == .none);
 
@@ -844,15 +844,15 @@ test "an HTTP/2 body fails its stream on producer error and short file_region" {
             .stream_id = 3,
             .body_stream = .{ .file_region = .{ .fd = file.handle, .offset = 0, .remaining = 10 } },
         };
-        const first = readH2Body(&st_file, &null, 3, &out_buf);
+        const first = readH2Body(&st_file, null, 3, &out_buf);
         try std.testing.expectEqual(2, first.data.len);
         try std.testing.expectEqual(.more, first.data.end);
-        try std.testing.expect(readH2Body(&st_file, &null, 3, &out_buf) == .failed);
+        try std.testing.expect(readH2Body(&st_file, null, 3, &out_buf) == .failed);
         try std.testing.expect(st_file.body_stream == .none);
     }
 }
 
-const BodyProducer = struct {
+pub const BodyProducer = struct {
     body: []const u8,
     /// Fails at the end of the body instead of ending there.
     fails: bool = false,
@@ -861,7 +861,7 @@ const BodyProducer = struct {
     /// Calls after the end, an error or the release.
     late: u32 = 0,
 
-    fn source(self: *BodyProducer) http_server.BodySource {
+    pub fn source(self: *BodyProducer) http_server.BodySource {
         return .{ .stream = .{ .ctx = self, .nextFn = next, .releaseFn = release } };
     }
 
@@ -958,77 +958,6 @@ test "a callback body that was read ahead ends once, and its slot is clean for t
     }
 }
 
-test "a callback that makes way for another connection does not write into its response" {
-    if (comptime !build_options.enable_h2) return;
-    const t = std.testing;
-    const Pump = StreamPump(H2PlainFilter, 1, 32);
-    const Closer = struct {
-        pump: *Pump,
-        conn_id: ConnId,
-        /// What the next client sends first.
-        request: []const u8,
-        body: http_server.BodySource,
-        gives: enum { data, end, failure },
-        next_conn: ?ConnId = null,
-        calls: u32 = 0,
-
-        fn next(raw: *anyopaque, out: []u8) anyerror!?u32 {
-            const self: *@This() = @ptrCast(@alignCast(raw));
-            self.calls += 1;
-            self.pump.closeConn(self.conn_id);
-            while (self.pump.pollEvent()) |_| {}
-            const cid = try self.pump.openConn(20);
-            self.next_conn = cid;
-            try t.expectEqual(self.request.len, try self.pump.feedRaw(cid, self.request, 20));
-            try self.pump.respondStream(cid, 1, &.{ .status = 200, .body = self.body });
-            @memset(out, 'S');
-            return switch (self.gives) {
-                .data => @intCast(out.len),
-                .end => null,
-                .failure => error.StreamBroken,
-            };
-        }
-    };
-    for ([_]@FieldType(Closer, "gives"){ .data, .end, .failure }) |gives| {
-        errdefer std.debug.print("gives: {t}\n", .{gives});
-        const pump = try t.allocator.create(Pump);
-        defer t.allocator.destroy(pump);
-        try pump.initInPlace(t.io, .{ .enable_h2 = true });
-        defer pump.deinit();
-        var clients: [2]*TestClient = undefined;
-        // Neither allows any data, so both bodies wait in the slot.
-        for (&clients) |*client| client.* = try .create(t.allocator, .{
-            .settings = &.{ .{ .id = .enable_push, .value = 0 }, .{ .id = .initial_window_size, .value = 0 } },
-        });
-        defer for (clients) |client| client.destroy();
-        const first = try pump.openConn(10);
-        _ = try clients[0].request("GET", "/", .{});
-        try exchangeH2ForTest(pump, first, clients[0]);
-        _ = try clients[1].request("GET", "/", .{});
-        const bytes = try clients[1].output();
-        const request = try t.allocator.dupe(u8, bytes);
-        defer t.allocator.free(request);
-        try clients[1].sent(request.len);
-
-        // Longer than what is read ahead.
-        const own: [10_000]u8 = @splat('o');
-        var producer: BodyProducer = .{ .body = &own };
-        var closer: Closer = .{ .pump = pump, .conn_id = first, .request = request, .body = producer.source(), .gives = gives };
-        pump.respondStream(first, 1, &.{ .status = 200, .body = .{ .stream = .{ .ctx = &closer, .nextFn = Closer.next } } }) catch {};
-        try t.expectEqual(1, closer.calls);
-        const second = closer.next_conn.?;
-        try exchangeH2ForTest(pump, second, clients[1]);
-        try t.expectEqual(200, clients[1].exchange(1).status);
-        try clients[1].session.enlargeWindow(1, own.len);
-        try exchangeH2ForTest(pump, second, clients[1]);
-        try t.expectEqualStrings(&own, clients[1].exchange(1).body.items);
-        try t.expectEqual(1, closer.calls);
-        try t.expect(clients[1].exchange(1).ended);
-        try t.expectEqual(1, producer.released);
-        try t.expectEqual(0, producer.late);
-    }
-}
-
 test "an HTTP/2 response of every kind ends when it used up the window" {
     if (comptime !build_options.enable_h2) return;
     const t = std.testing;
@@ -1104,7 +1033,7 @@ test "an HTTP/2 response of every kind ends when it used up the window" {
     }
 }
 
-fn exchangeH2ForTest(pump: anytype, conn_id: ConnId, client: *TestClient) !void {
+pub fn exchangeH2ForTest(pump: anytype, conn_id: ConnId, client: *TestClient) !void {
     var buffer: [4096]u8 = undefined;
     for (0..1000) |_| {
         const got = pump.drainRaw(conn_id, &buffer);

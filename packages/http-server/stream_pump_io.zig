@@ -249,9 +249,9 @@ pub fn Ops(comptime Self: type) type {
             slot.close_reason = .response_sent;
             var first = head;
             var body: wire.BodyStreamState = .none;
-            if (bodyless) {
-                releaseResponseBodyIfStream(resp);
-            } else switch (resp.body) {
+            // Releasing it may close the connection.
+            defer if (bodyless) slot.releaseResponse(resp);
+            if (!bodyless) switch (resp.body) {
                 .empty => {},
                 .slice => |s| if (s.len <= inline_body_bytes) {
                     @memcpy(buf[head.len..][0..s.len], s);
@@ -261,7 +261,7 @@ pub fn Ops(comptime Self: type) type {
                 },
                 .file_region => |fr| body = .{ .file_region = .{ .fd = fr.fd, .offset = fr.offset, .remaining = fr.len } },
                 .stream => |st| body = .{ .stream = .{ .ctx = st.ctx, .nextFn = st.nextFn, .releaseFn = st.releaseFn } },
-            }
+            };
             slot.body_stream = body;
             try writePush(self, slot, first);
             if (body == .none) finishBodyStream(slot);
@@ -297,7 +297,8 @@ pub fn Ops(comptime Self: type) type {
                 return 500;
             };
 
-            slot.body_stream.clear();
+            var previous = slot.takeBody();
+            defer slot.releaseBody(&previous);
             if (resp.status >= 100 and resp.status < 200) {
                 releaseResponseBodyIfStream(resp);
                 const err_500_wire = if (is_head_req)
@@ -307,8 +308,9 @@ pub fn Ops(comptime Self: type) type {
                 try self.respondRaw(conn_id, err_500_wire);
                 return 500;
             }
-            if (is_head_req or isBodylessStatus(resp.status)) {
-                releaseResponseBodyIfStream(resp);
+            const bodyless = is_head_req or isBodylessStatus(resp.status);
+            defer if (bodyless) slot.releaseResponse(resp);
+            if (bodyless) {
                 slot.filter.writePlain(head);
                 slot.filter.shutdown();
                 slot.close_after_flush = true;
@@ -383,7 +385,8 @@ pub fn Ops(comptime Self: type) type {
             const idx = self.findSlotIndex(conn_id) orelse return error.UnknownConn;
             const slot = &self.slots[idx];
             if (!slot.handshake_done) return error.HandshakeIncomplete;
-            slot.body_stream.clear();
+            var previous = slot.takeBody();
+            defer slot.releaseBody(&previous);
             slot.body_stream = .{ .slice = .{ .data = raw_wire, .off = 0, .owner = .{ .ctx = ctx, .releaseFn = releaseFn } } };
             slot.close_reason = .response_sent;
             slot.retained_for_drain = false;
@@ -435,7 +438,8 @@ pub fn Ops(comptime Self: type) type {
                 offset += n;
             }
 
-            slot.body_stream.clear();
+            var previous = slot.takeBody();
+            defer slot.releaseBody(&previous);
             std.crypto.secureZero(u8, &slot.req_buf);
             slot.req_len = 0;
             slot.expected_req_len = null;
@@ -494,7 +498,8 @@ pub fn Ops(comptime Self: type) type {
             if (slot.mode != .http1) return error.InvalidConnMode;
             if (raw_head.len > tx_buf_bytes) return error.BufferTooSmall;
 
-            slot.body_stream.clear();
+            var previous = slot.takeBody();
+            defer slot.releaseBody(&previous);
             slot.retained_for_drain = false;
             slot.clearReqBodyStream();
             slot.close_reason = .response_sent;
@@ -878,7 +883,8 @@ pub fn Ops(comptime Self: type) type {
                 std.crypto.secureZero(u8, slot.req_buf[trailing_len..]);
             }
 
-            slot.body_stream.clear();
+            var previous = slot.takeBody();
+            defer slot.releaseBody(&previous);
             slot.clearReqBodyStream();
             slot.req_len = trailing_len;
             slot.req_body_off = 0;
@@ -990,29 +996,27 @@ pub fn Ops(comptime Self: type) type {
         }
 
         pub fn finishBodyStream(slot: *ConnSlot) void {
-            var bs = slot.body_stream;
-            slot.body_stream = .none;
+            var bs = slot.takeBody();
             if (slot.http1_reuse == .pushing) {
                 slot.http1_reuse = .flushing;
-                bs.clear();
+                slot.releaseBody(&bs);
                 return;
             }
             clearHttp1Request(slot);
             slot.filter.shutdown();
             slot.close_after_flush = true;
-            bs.clear();
+            slot.releaseBody(&bs);
         }
 
         pub fn abortBodyStream(self: *Self, slot: *ConnSlot) void {
-            var bs = slot.body_stream;
-            slot.body_stream = .none;
+            var bs = slot.takeBody();
             clearHttp1Request(slot);
             self.body_stream_errors +|= 1;
             slot.close_reason = .body_stream_error;
             slot.close_after_flush = true;
             // A close-delimited HTTP/1 response has no other end marker.
             // Flush pending bytes, but never certify an abort with close_notify.
-            bs.clear();
+            slot.releaseBody(&bs);
         }
 
         pub fn pumpBodyStream(self: *Self, slot: *ConnSlot) void {
@@ -1071,7 +1075,12 @@ pub fn Ops(comptime Self: type) type {
                 },
                 .stream => |st| {
                     var payload: [4096]u8 = undefined;
-                    const maybe_n = st.nextFn(st.ctx, &payload) catch {
+                    slot.hold();
+                    const next = st.nextFn(st.ctx, &payload);
+                    slot.unhold();
+                    // The callback may have closed the connection or ended this response.
+                    if (!slot.active or slot.body_stream != .stream or slot.body_stream.stream.ctx != st.ctx) return;
+                    const maybe_n = next catch {
                         abortBodyStream(self, slot);
                         return;
                     };
@@ -1125,8 +1134,7 @@ pub fn Ops(comptime Self: type) type {
         }
 
         pub fn sendImmediateError(self: *Self, slot: *ConnSlot, raw_wire: []const u8, reason: CloseReason) void {
-            var bs = slot.body_stream;
-            slot.body_stream = .none;
+            var bs = slot.takeBody();
             std.crypto.secureZero(u8, &slot.req_buf);
             slot.req_len = 0;
             slot.expected_req_len = null;
@@ -1144,7 +1152,7 @@ pub fn Ops(comptime Self: type) type {
             slot.close_after_flush = true;
             slot.close_reason = reason;
             drainFilterIntoTx(self, slot);
-            bs.clear();
+            slot.releaseBody(&bs);
         }
 
         fn publishRequest(self: *Self, idx: usize, raw_len: u32, now_ns: i64) void {
@@ -1663,7 +1671,8 @@ pub fn Ops(comptime Self: type) type {
                             continue;
                         }
                         const slot = &self.slots[ev.token];
-                        if (!slot.active or !core_io.poller.isValid(slot.fd)) continue;
+                        // The slot may have a new connection since it was added.
+                        if (!slot.active or slot.fd != ev.sock) continue;
 
                         if (ev.err) {
                             made_progress = true;
