@@ -6,6 +6,8 @@
 # Modes: zig and aws-lc name the backend the shim is built with; in zig-store
 # and aws-lc-store the shim checks certificates through the X509_STORE, with
 # the runner's roots, instead of a callback that decides on its own.
+# The other three lists build on bogo-zig.txt: after --update for zig, run
+# their modes again.
 # The Zig engine gets -loose-errors, since the runner compares libssl's reason
 # codes; alerts are still checked. No mode runs the tests that bogo.json turns
 # off, so that both backends have the same ones. The source is what the build

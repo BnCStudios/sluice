@@ -196,6 +196,19 @@ class Bogo(Case):
             self.assertEqual(f.read(), "# A comment.\nSKIP A-New\nPASS A-One\nPASS B-One\n")
         self.bogo(False, {**self.GOOD, "B-One": "PASS"}, "--update", shows=["NO REASON"])
 
+    def test_update_replaces_the_list(self):
+        # The new list is written next to the old one, which does not work here.
+        os.mkdir(self.path("bogo-zig.txt.new"))
+        self.bogo(False, {**self.GOOD, "A-Two": "PASS"}, "--update", shows=["IsADirectoryError"])
+        with open(self.path("bogo-zig.txt")) as f:
+            self.assertEqual(f.read(), textwrap.dedent(self.LIST))
+
+    def test_update_names_the_lists_that_include_it(self):
+        self.assertNotIn("run these again", self.bogo(True, self.GOOD, "--update"))
+        self.write("bogo-b.txt", "include bogo-zig.txt\n")
+        self.write("bogo-a.txt", "include bogo-b.txt\n")
+        self.bogo(True, self.GOOD, "--update", shows=["run these again, which include it: bogo-a.txt, bogo-b.txt\n"])
+
     def test_include(self):
         os.rename(self.path("bogo-zig.txt"), self.path("base.txt"))
         lines = "include base.txt\nPASS A-Known\nABSENT A-Two\n"
@@ -209,15 +222,28 @@ class Bogo(Case):
 
 
 class Anvil(Case):
-    """anvil.sh with a container that only pretends."""
+    """anvil.sh with a container that runs its commands right here, with a
+    peer and a TLS-Anvil that only pretend."""
+
+    PODMAN = """\
+        #!/usr/bin/env python3
+        import os, sys
+        at = sys.argv.index("-c")
+        run = sys.argv[at + 1]
+        for path, real in ("/w/", "./"), ("/output", "out"), ("/tmp/connect", "./connect"):
+            run = run.replace(path, real)
+        os.environ["PATH"] = os.getcwd() + "/bin:" + os.environ["PATH"]
+        os.execvp("bash", ["bash", "-c", run] + sys.argv[at + 2:])
+        """
 
     GOOD = {"One.a": "STRICTLY_SUCCEEDED", "One.b": "FULLY_FAILED", "One.c": "DISABLED", "One.d": "CONCEPTUALLY_SUCCEEDED", "One.e": "STRICTLY_SUCCEEDED"}
 
-    def anvil(self, good, results, status=0, finished=None, said="listening", shows=(), listed="PASS One.a\nFAIL One.b [why]  # known\nDISABLED One.c\nCONCEPTUAL One.d\nPASS One.e\n"):
+    def anvil(self, good, results, status=0, finished=None, role="server", peer="echo listening; exec sleep 60", then="", shows=(), listed="PASS One.a\nFAIL One.b [why]  # known\nDISABLED One.c\nCONCEPTUAL One.d\nPASS One.e\n"):
         for name in ("anvil.sh", "baseline.py"):
             shutil.copy(os.path.join(HERE, name), self.dir)
-        self.write("anvil-server.txt", listed)
+        self.write(f"anvil-{role}.txt", listed)
         self.write("file", "")
+        self.write("peer", f"#!/bin/sh\n{peer}\n", 0o755)
         shutil.rmtree(self.path("ready"), ignore_errors=True)
         for name, result in results.items():
             kind, method = name.split(".")
@@ -226,8 +252,9 @@ class Anvil(Case):
         count = len(results)
         report = {"TotalTests": count, "FinishedTests": count if finished is None else finished, "TestSuiteErrorTests": 0}
         self.write("ready/report.json", json.dumps(report))
-        podman = self.write("podman", f"#!/bin/sh\ncp -r ready out/results\necho '{said}' > out/peer.log\nexit {status}\n", 0o755)
-        self.run_script(good, "bash", self.path("anvil.sh"), "server", "file", "file", "file", "out", shows=shows, PODMAN=podman)
+        connect = "./connect; ./connect\n" if role == "client" else ""
+        self.write("bin/java", f"#!/bin/sh\n{connect}cp -r ready out/results\n{then}\nexit {status}\n", 0o755)
+        self.run_script(good, "bash", self.path("anvil.sh"), role, "peer", "file", "file", "out", shows=shows, PODMAN=self.write("podman", self.PODMAN, 0o755))
 
     def test_all(self):
         self.anvil(True, self.GOOD, shows=["known FAIL [why]: One.b (known)"])
@@ -237,8 +264,17 @@ class Anvil(Case):
         self.anvil(False, {**self.GOOD, "One.b": "STRICTLY_SUCCEEDED"}, shows=["FIXED One.b"])
         self.anvil(False, {n: r for n, r in self.GOOD.items() if n != "One.c"}, shows=["MISSING One.c"])
         self.anvil(False, self.GOOD, status=1, shows=["ended with status 1"])
-        self.anvil(False, self.GOOD, said="thread 1 panic: reached unreachable code", shows=["the peer crashed"])
         self.anvil(False, self.GOOD, finished=2, shows=["2 of 5 tests finished"])
+
+    def test_server_ends(self):
+        self.anvil(False, self.GOOD, peer="echo listening; echo $$ > pid; exec sleep 60", then="kill -9 $(cat pid)", shows=["the peer ended with status 137"])
+        self.anvil(False, self.GOOD, peer="echo listening", shows=["the peer ended with status 0"])
+        self.anvil(False, self.GOOD, peer="echo thread 1 panic: oh; exec sleep 60", shows=["the peer crashed"])
+        self.anvil(True, self.GOOD)
+
+    def test_client_ends(self):
+        self.anvil(True, self.GOOD, role="client", peer="echo refused; exit 1")
+        self.anvil(False, self.GOOD, role="client", peer="echo refused; kill -9 $$", shows=["the peer ended with status 137"])
 
 
 class Tlsfuzzer(Case):
@@ -343,6 +379,11 @@ class Tlsfuzzer(Case):
         self.assertEqual(self.updated()["a"]["failures"], [{"kind": "known", "reason": "?", "outcome": "AssertionError: other", "conversations": ["insecure renegotiation"]}])
         # A script that is no longer in the list leaves nothing behind.
         self.fuzz(True, self.PASSED, self.REFUSED, {**self.EXPECTED, "b": {"pass": 1}}, "--update")
+        self.assertEqual(self.updated(), self.EXPECTED)
+
+    def test_update_replaces_the_file(self):
+        os.mkdir(self.path("expected.json.new"))
+        self.fuzz(False, self.PASSED + ["two"], self.REFUSED, self.EXPECTED, "--update", shows=["IsADirectoryError"])
         self.assertEqual(self.updated(), self.EXPECTED)
 
     def test_update_keeps_what_broke_down(self):

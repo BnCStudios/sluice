@@ -16,21 +16,29 @@ here=$(cd "$(dirname "$0")" && pwd)
 case "$*" in "" | --update) ;; *) echo "unknown flags $*" >&2; exit 2 ;; esac
 image=ghcr.io/tls-attacker/tlsanvil@sha256:7137ab5b38cde07c697b9950a55bb1361e367b67cb328a11f7581d6f9272042a
 groups=X25519:P-256:P-384
+# To a test that expects a refusal, a crash can look like one. So "ended" gets
+# the status of a server that is gone before it is stopped here, and of each
+# client that a signal ended.
 case $role in
-  server) run="/w/peer server -port 4433 -cert /w/cert -key /w/key -groups $groups > /output/peer.log 2>&1 & sleep 1
-exec java -jar /apps/TLS-Anvil.jar \"\$@\" server -connect localhost:4433" ;;
-  client) run="printf '#!/bin/sh\nexec /w/peer client -port 4433 -groups $groups >> /output/peer.log 2>&1\n' > /tmp/connect; chmod +x /tmp/connect
+  server) run="/w/peer server -port 4433 -cert /w/cert -key /w/key -groups $groups > /output/peer.log 2>&1 & peer=\$!; sleep 1
+java -jar /apps/TLS-Anvil.jar \"\$@\" server -connect localhost:4433; status=\$?
+sleep 0.2; if kill -0 \$peer; then kill \$peer; else wait \$peer; echo \$? > /output/ended; fi
+exit \$status" ;;
+  client) run="printf '#!/bin/sh\n/w/peer client -port 4433 -groups $groups >> /output/peer.log 2>&1\nstatus=\$?\n[ \$status -lt 128 ] || echo \$status >> /output/ended\nexit \$status\n' > /tmp/connect; chmod +x /tmp/connect
 exec java -jar /apps/TLS-Anvil.jar \"\$@\" client -port 4433 -triggerScript /tmp/connect" ;;
   *) echo "server or client" >&2; exit 2 ;;
 esac
-rm -rf "$out/results" "$out/peer.log"
+rm -rf "$out/results" "$out/peer.log" "$out/ended"
 status=0
 ${PODMAN:-podman} run --rm --network=none --memory "${MEMORY:-4g}" --cpus "${CPUS:-4}" \
   -v "$peer:/w/peer:ro" -v "$cert:/w/cert:ro" -v "$key:/w/key:ro" -v "$out:/output" \
   --entrypoint bash "$image" -c "$run" anvil \
   -disableTcpDump -strength 1 -parallelHandshakes 4 -parallelTests 4 -outputFolder /output/results \
   > "$out/anvil.log" 2>&1 || status=$?
-# To a test that expects a refusal, a crash can look like one.
+if [ -e "$out/ended" ]; then
+  echo "the peer ended with status $(sort -u "$out/ended" | xargs), see $out/peer.log" >&2
+  exit 1
+fi
 if grep -aE 'panic: |^(Segmentation fault|Illegal instruction|Bus error|Arithmetic exception|General protection)' "$out/peer.log" >&2; then
   echo "the peer crashed, see $out/peer.log" >&2
   exit 1

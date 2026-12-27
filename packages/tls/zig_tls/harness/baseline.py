@@ -8,6 +8,8 @@ bogo.sh and anvil.sh call this. Any difference makes the exit status 1: a test
 that is new, that is gone, that fails, and also one that passes or is skipped
 when the list says otherwise. --only limits a run and the comparison to the
 tests with matching names. --update writes the results to the list instead.
+It also changes what the lists that include this one expect, so their modes
+have to run again: all others after bogo-zig.txt.
 
 A list has one line for each test, sorted by name: the result, the name, for a
 failed test also how it failed, and after "  # " the reason. A failure without
@@ -84,12 +86,24 @@ def save(path, actual, selected):
         new[name] = (result, reason if known == result else "" if result in QUIET else "?")
     changed = {name: entry for name, entry in new.items() if base.get(name) != entry}
     changed.update({name: ("ABSENT", "") for name in base if name not in new})
-    with open(path, "w", newline="\n") as f:
+    # Whatever stops this leaves the old list whole.
+    with open(path + ".new", "w", newline="\n") as f:
         for line in head:
             f.write(line + "\n")
         for name, (result, reason) in sorted(changed.items()):
             result, _, how = result.partition(" ")
             f.write(f"{result} {name}{how and ' ' + how}" + (f"  # {reason}" if reason else "") + "\n")
+    os.replace(path + ".new", path)
+
+
+def including(path):
+    """The names of the lists that include this one, also through another."""
+    found = []
+    for other in sorted(glob.glob(os.path.join(glob.escape(os.path.dirname(path)), "*.txt"))):
+        with open(other) as f:
+            if f"include {os.path.basename(path)}" in f.read().splitlines():
+                found += [os.path.basename(other)] + including(other)
+    return sorted(set(found))
 
 
 def matches(expected, result):
@@ -118,6 +132,8 @@ def judge(path, actual, selected=lambda name: True, update=False):
     if update:
         save(path, actual, selected)
         print("wrote " + path)
+        if others := including(path):
+            print("run these again, which include it: " + ", ".join(others))
     entries = {name: entry for name, entry in load(path)[2].items() if selected(name)}
     good = True
     for name, (result, reason) in sorted(entries.items()):

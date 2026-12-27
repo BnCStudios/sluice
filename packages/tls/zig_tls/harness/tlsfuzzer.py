@@ -304,9 +304,11 @@ if options.update:
             expected[r["key"]] = expectation(r, expected.get(r["key"], {}))
     # In the order of the scripts, so that changes stay where they are.
     expected = {key: expected[key] for key in keys if key in expected}
-    with open(options.expected, "w", newline="\n") as f:
+    # Whatever stops this leaves the old file whole.
+    with open(options.expected + ".new", "w", newline="\n") as f:
         json.dump(expected, f, indent=1)
         f.write("\n")
+    os.replace(options.expected + ".new", options.expected)
 bad = sorted(expected.keys() - set(keys))
 for key in bad:
     print(f"WRONG {key}: not a script of the list")
