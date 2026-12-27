@@ -39,8 +39,11 @@ fn checkHeader(header: *const [header_length]u8, limit: Limit) Error!usize {
         _ => return error.UnexpectedMessage,
     }
     const version = std.mem.readInt(u16, header[1..3], .big);
-    // A first ClientHello may say TLS 1.0 (RFC 8446 section 5.1).
-    if (version != record_version and !(limit == .plaintext and version == 0x0301)) return error.ProtocolVersion;
+    // RFC 8446 section 5.1 has receivers ignore the version, and first
+    // ClientHellos do come with others. The major version still tells TLS
+    // apart from something else entirely.
+    const plausible = if (limit == .plaintext) version >> 8 == 3 else version == record_version;
+    if (!plausible) return error.ProtocolVersion;
     const length = std.mem.readInt(u16, header[3..5], .big);
     if (length > bodyLimit(limit)) return error.RecordOverflow;
     return length;
@@ -72,6 +75,10 @@ pub const Protection = struct {
     /// Number of the next record. Public so that tests can set it. The last
     /// value is never used: reaching it means that the numbers are used up.
     sequence: u64,
+    /// With a provider the key lives only in `context`, which this struct
+    /// owns: move it, never use two copies.
+    provider: ?*const aead.Provider = null,
+    context: ?*anyopaque = null,
 
     const Mode = enum { cleartext, tls12, tls13 };
 
@@ -106,8 +113,47 @@ pub const Protection = struct {
         return p;
     }
 
-    /// Leaves a protection that refuses to seal or open anything.
+    /// The same as `initTls13`, but sealing and opening go through `provider`
+    /// if there is one. Release the result with `wipe`.
+    pub fn createTls13(provider: ?*const aead.Provider, suite: CipherSuite, traffic_secret: []const u8) Error!Protection {
+        var p = initTls13(suite, traffic_secret);
+        try p.adopt(provider);
+        return p;
+    }
+
+    /// See `createTls13`.
+    pub fn createTls12(provider: ?*const aead.Provider, suite: CipherSuite, key: []const u8, fixed_iv: []const u8) Error!Protection {
+        var p = initTls12(suite, key, fixed_iv);
+        try p.adopt(provider);
+        return p;
+    }
+
+    fn adopt(p: *Protection, provider: ?*const aead.Provider) Error!void {
+        const chosen = provider orelse return;
+        defer std.crypto.secureZero(u8, &p.key);
+        p.context = try chosen.createFn(chosen.ptr, p.algorithm, p.key[0..p.algorithm.keyLength()]);
+        p.provider = chosen;
+    }
+
+    fn encrypt(p: *const Protection, nonce: [aead.nonce_length]u8, additional: []const u8, text: []u8, tag: *[tag_length]u8) Error!void {
+        const provider = p.provider orelse return aead.seal(p.algorithm, &p.key, nonce, additional, text, text, tag);
+        const context = p.context orelse return error.InternalError;
+        provider.sealFn(provider.ptr, context, &nonce, additional, text, text, tag) catch return error.InternalError;
+    }
+
+    fn decrypt(p: *const Protection, nonce: [aead.nonce_length]u8, additional: []const u8, text: []u8, tag: *const [tag_length]u8) Error!void {
+        const provider = p.provider orelse return aead.open(p.algorithm, &p.key, nonce, additional, text, tag.*, text);
+        const context = p.context orelse return error.InternalError;
+        provider.openFn(provider.ptr, context, &nonce, additional, text, tag, text) catch return error.BadRecordMac;
+    }
+
+    /// Leaves a protection that refuses to seal or open anything. Safe to
+    /// repeat.
     pub fn wipe(p: *Protection) void {
+        if (p.context) |context| {
+            p.context = null;
+            p.provider.?.destroyFn(p.provider.?.ptr, context);
+        }
         std.crypto.secureZero(u8, &p.key);
         std.crypto.secureZero(u8, &p.iv);
         p.sequence = std.math.maxInt(u64);
@@ -145,7 +191,7 @@ pub const Protection = struct {
                 const inner = body[0 .. content.len + 1];
                 @memcpy(inner[0..content.len], content);
                 inner[content.len] = @backingInt(content_type);
-                try aead.seal(p.algorithm, &p.key, p.xorNonce(), record[0..header_length], inner, inner, body[inner.len..][0..tag_length]);
+                try p.encrypt(p.xorNonce(), record[0..header_length], inner, body[inner.len..][0..tag_length]);
             },
             .tls12 => {
                 const explicit = p.algorithm.tls12ExplicitNonceLength();
@@ -155,7 +201,7 @@ pub const Protection = struct {
                 const ciphertext = body[explicit..][0..content.len];
                 @memcpy(ciphertext, content);
                 const additional = p.additionalData12(content_type, content.len);
-                try aead.seal(p.algorithm, &p.key, p.nonce12(body), &additional, ciphertext, ciphertext, body[explicit + content.len ..][0..tag_length]);
+                try p.encrypt(p.nonce12(body), &additional, ciphertext, body[explicit + content.len ..][0..tag_length]);
             },
         }
         p.sequence += 1;
@@ -183,7 +229,7 @@ pub const Protection = struct {
                 if (outer_type != .application_data) return error.UnexpectedMessage;
                 if (body.len < tag_length) return error.BadRecordMac;
                 const inner = body[0 .. body.len - tag_length];
-                try aead.open(p.algorithm, &p.key, p.xorNonce(), record[0..header_length], inner, body[inner.len..][0..tag_length].*, inner);
+                try p.decrypt(p.xorNonce(), record[0..header_length], inner, body[inner.len..][0..tag_length]);
                 break :blk try parseInner(inner);
             },
             .tls12 => blk: {
@@ -191,7 +237,7 @@ pub const Protection = struct {
                 if (body.len < explicit + tag_length) return error.BadRecordMac;
                 const content = body[explicit .. body.len - tag_length];
                 const additional = p.additionalData12(outer_type, content.len);
-                try aead.open(p.algorithm, &p.key, p.nonce12(body), &additional, content, body[body.len - tag_length ..][0..tag_length].*, content);
+                try p.decrypt(p.nonce12(body), &additional, content, body[body.len - tag_length ..][0..tag_length]);
                 if (content.len > limits.plaintext) return error.RecordOverflow;
                 break :blk .{ .content_type = outer_type, .content = content };
             },

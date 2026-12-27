@@ -646,7 +646,7 @@ test "missing judges the header alone" {
         }
         for (0..65536) |version| {
             const header = [_]u8{ 22, @intCast(version >> 8), @truncate(version), 0, 1 };
-            if (version == 0x0303 or (version == 0x0301 and limit == .plaintext)) {
+            if (version == 0x0303 or (version >> 8 == 3 and limit == .plaintext)) {
                 try expectEqual(1, try record.missing(&header, limit));
             } else try expectError(error.ProtocolVersion, record.missing(&header, limit));
         }
