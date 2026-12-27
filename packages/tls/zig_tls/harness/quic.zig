@@ -172,7 +172,7 @@ pub const Transport = struct {
             try t.provide(record);
             if (c.SSL_in_init(t.ssl) != 0) {
                 const result = c.SSL_do_handshake(t.ssl);
-                if (result < 0 and c.SSL_get_error(t.ssl, result) != c.SSL_ERROR_WANT_READ) return error.Handshake;
+                if (result != 1 and (result == 0 or c.SSL_get_error(t.ssl, result) != c.SSL_ERROR_WANT_READ)) return error.Handshake;
             } else if (c.SSL_process_quic_post_handshake(t.ssl) != 1) return error.Handshake;
         }
         const count = @min(out.len, t.left.len);

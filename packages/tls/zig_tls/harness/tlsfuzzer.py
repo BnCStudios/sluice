@@ -145,7 +145,7 @@ def read_log(text):
 def broke_down(result):
     """Whether the results of a script cannot be used, not even as failures."""
     counts = result["counts"]
-    return (result["code"] not in (0, 1) or not result["understood"] or counts["XFAIL"] or counts["XPASS"]
+    return (result["code"] != int(bool(counts["FAIL"])) or not result["understood"] or counts["XFAIL"] or counts["XPASS"]
             or not counts["PASS"] + counts["FAIL"])
 
 
@@ -231,7 +231,7 @@ for group in groups:
 
 
 def start_server(flags):
-    with open(os.path.join(out, "server.log"), "a") as log:
+    with open(server_log, "a") as log:
         server = subprocess.Popen(
             [os.path.abspath(options.peer), "server"] + flags,
             cwd=source, stdout=subprocess.PIPE, stderr=log, text=True)
@@ -265,6 +265,10 @@ def run(index, port, test, group):
 # Stopping this script must stop its server too.
 signal.signal(signal.SIGTERM, lambda *_: sys.exit("stopped"))
 
+# How Zig begins to report a crash.
+CRASH = re.compile(r"panic: |^(Segmentation fault|Illegal instruction|Bus error|Arithmetic exception|General protection)", re.M)
+server_log = os.path.join(out, "server.log")
+log_start = os.path.getsize(server_log) if os.path.exists(server_log) else 0
 shard, shards = map(int, options.shard.split("/"))
 results = []
 index = 0
@@ -281,8 +285,15 @@ for group in groups:
         with concurrent.futures.ThreadPoolExecutor(options.jobs) as pool:
             jobs = [pool.submit(run, i, port, test, group) for i, test in chosen]
             results += [job.result() for job in jobs]
-        if server.poll() is not None:
-            sys.exit(f"the server died with {server.returncode}")
+        # It goes on until it is stopped here, so any other end is a crash. One
+        # that still writes its trace has at least begun with it.
+        time.sleep(0.1)
+        server.terminate()
+        ended = server.wait(20)
+        with open(server_log, errors="replace") as f:
+            f.seek(log_start)
+            if ended != -signal.SIGTERM or CRASH.search(f.read()):
+                sys.exit(f"the server died with {ended}, see {server_log}")
     finally:
         server.kill()
 

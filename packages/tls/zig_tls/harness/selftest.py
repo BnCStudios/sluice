@@ -52,13 +52,14 @@ class Bogo(Case):
 
     LIST = """\
         # A comment.
-        FAIL A-Known [bad error, remote error: illegal parameter]  # an old difference
+        FAIL A-Known [bad error, remote error: illegal parameter, exit status 1]  # an old difference
         PASS A-One
         SKIP A-Two
         PASS B-One
         """
     GOOD = {"A-Known": "FAIL", "A-One": "PASS", "A-Two": "SKIP", "B-One": "PASS"}
     LOG = "FAILED (A-Known)\nbad error (wanted ':X:' / ''): local error 'remote error: illegal parameter', child error 'exit status 1', stdout:\n"
+    HOW = "[bad error, remote error: illegal parameter, exit status 1]"
 
     def setUp(self):
         super().setUp()
@@ -85,7 +86,7 @@ class Bogo(Case):
         return self.run_script(good, "bash", self.path("bogo.sh"), "source", "shim", "zig", "out", *flags, shows=shows, RUNNER=os.path.basename(runner), **environment)
 
     def test_expected(self):
-        self.bogo(True, self.GOOD, shows=["known FAIL [bad error, remote error: illegal parameter]: A-Known (an old difference)"])
+        self.bogo(True, self.GOOD, shows=[f"known FAIL {self.HOW}: A-Known (an old difference)"])
 
     def test_only_skips(self):
         self.bogo(False, dict.fromkeys(self.GOOD, "SKIP"), shows=["no test passed"])
@@ -108,10 +109,26 @@ class Bogo(Case):
 
     def test_known_failure_changes(self):
         log = self.LOG.replace("bad error (wanted ':X:' / '')", "unexpected success").replace("remote error: illegal parameter", "none")
-        self.bogo(False, self.GOOD, log=log, shows=["got FAIL [unexpected success, none]"])
+        self.bogo(False, self.GOOD, log=log, shows=["got FAIL [unexpected success, none, exit status 1]"])
+        self.bogo(False, self.GOOD, log=self.LOG.replace("exit status 1", "none"), shows=["got FAIL [bad error, remote error: illegal parameter, none]"])
+
+    def test_shim_breaks_down(self):
+        # The same failure otherwise, and also where any failure is allowed.
+        for listed in self.LIST, self.LIST.replace(" " + self.HOW, ""):
+            self.write("bogo-zig.txt", listed)
+            self.bogo(True, self.GOOD)
+            for child in "exit status 90", "exit status 2", "signal: aborted":
+                self.bogo(False, self.GOOD, log=self.LOG.replace("exit status 1", child), shows=[f"the shim of A-Known broke down: {child}"])
+
+    def test_failures_stay_apart(self):
+        unclear = "FAILED (A-Known)\nsomething else\n"
+        both = {**self.GOOD, "B-One": "FAIL"}
+        self.bogo(False, both, log=unclear + self.LOG.replace("A-Known", "B-One"), shows=["the log does not tell how A-Known failed"])
+        self.bogo(False, both, log=self.LOG + self.LOG.replace("A-Known", "B-One").replace("bad error", "worse"),
+                  shows=[f"known FAIL {self.HOW}: A-Known", "CHANGED B-One: expected PASS, got FAIL [worse,"])
 
     def test_new_failure(self):
-        self.bogo(False, {**self.GOOD, "B-One": "FAIL"}, shows=["CHANGED B-One"])
+        self.bogo(False, {**self.GOOD, "B-One": "FAIL"}, log=self.LOG + self.LOG.replace("A-Known", "B-One"), shows=["CHANGED B-One"])
 
     def test_missing(self):
         self.bogo(False, {n: r for n, r in self.GOOD.items() if n != "B-One"}, shows=["MISSING B-One"])
@@ -158,7 +175,7 @@ class Bogo(Case):
         self.bogo(False, some, "--only", "")
 
     def test_race(self):
-        listed = self.LIST.replace("FAIL A-Known [bad error, remote error: illegal parameter]", "FAIL|PARTIAL A-Known")
+        listed = self.LIST.replace(f"FAIL A-Known {self.HOW}", "FAIL|PARTIAL A-Known")
         self.write("bogo-zig.txt", listed)
         self.bogo(True, self.GOOD)
         self.bogo(True, self.GOOD, "--update")
@@ -196,7 +213,7 @@ class Anvil(Case):
 
     GOOD = {"One.a": "STRICTLY_SUCCEEDED", "One.b": "FULLY_FAILED", "One.c": "DISABLED", "One.d": "CONCEPTUALLY_SUCCEEDED", "One.e": "STRICTLY_SUCCEEDED"}
 
-    def anvil(self, good, results, status=0, finished=None, shows=(), listed="PASS One.a\nFAIL One.b [why]  # known\nDISABLED One.c\nCONCEPTUAL One.d\nPASS One.e\n"):
+    def anvil(self, good, results, status=0, finished=None, said="listening", shows=(), listed="PASS One.a\nFAIL One.b [why]  # known\nDISABLED One.c\nCONCEPTUAL One.d\nPASS One.e\n"):
         for name in ("anvil.sh", "baseline.py"):
             shutil.copy(os.path.join(HERE, name), self.dir)
         self.write("anvil-server.txt", listed)
@@ -209,7 +226,7 @@ class Anvil(Case):
         count = len(results)
         report = {"TotalTests": count, "FinishedTests": count if finished is None else finished, "TestSuiteErrorTests": 0}
         self.write("ready/report.json", json.dumps(report))
-        podman = self.write("podman", f"#!/bin/sh\ncp -r ready out/results\nexit {status}\n", 0o755)
+        podman = self.write("podman", f"#!/bin/sh\ncp -r ready out/results\necho '{said}' > out/peer.log\nexit {status}\n", 0o755)
         self.run_script(good, "bash", self.path("anvil.sh"), "server", "file", "file", "file", "out", shows=shows, PODMAN=podman)
 
     def test_all(self):
@@ -220,6 +237,7 @@ class Anvil(Case):
         self.anvil(False, {**self.GOOD, "One.b": "STRICTLY_SUCCEEDED"}, shows=["FIXED One.b"])
         self.anvil(False, {n: r for n, r in self.GOOD.items() if n != "One.c"}, shows=["MISSING One.c"])
         self.anvil(False, self.GOOD, status=1, shows=["ended with status 1"])
+        self.anvil(False, self.GOOD, said="thread 1 panic: reached unreachable code", shows=["the peer crashed"])
         self.anvil(False, self.GOOD, finished=2, shows=["2 of 5 tests finished"])
 
 
@@ -231,13 +249,13 @@ class Tlsfuzzer(Case):
     EXPECTED = {"a": {"pass": 3, "failures": [
         {"kind": "outside", "reason": "never", "outcome": REFUSED["insecure renegotiation"], "conversations": ["insecure renegotiation"]}]}}
 
-    def fuzz(self, good, passed=PASSED, failed=REFUSED, expected=EXPECTED, *flags, shows=(), end="", fail_count=None):
-        self.write("peer", "#!/usr/bin/env python3\nimport time\nprint('listening on 1', flush=True)\ntime.sleep(60)\n", 0o755)
+    def fuzz(self, good, passed=PASSED, failed=REFUSED, expected=EXPECTED, *flags, shows=(), end="", fail_count=None, status=None, peer="time.sleep(60)"):
+        self.write("peer", f"#!/usr/bin/env python3\nimport os, time\nprint('listening on 1', flush=True)\n{peer}\n", 0o755)
         log = "".join(f"{name} ...\nOK\n\n" for name in passed)
         log += "".join(f"{name} ...\nError encountered\nError while processing\nTraceback (most recent call last):\n  File \"x\", line 1\n    raise\n{error}\n\n" for name, error in failed.items())
         log += f"Test end\nTOTAL: 9\nSKIP: 0\nPASS: {len(passed)}\nXFAIL: 0\nFAIL: {len(failed) if fail_count is None else fail_count}\nXPASS: 0\n"
         log += "FAILED:\n\t" + "\n\t".join(map(repr, failed)) + "\n" if failed else ""
-        self.write("scripts/test-a.py", f"import os, sys\nprint({log!r}, flush=True)\n{end}\nsys.exit({int(bool(failed))})\n")
+        self.write("scripts/test-a.py", f"import os, sys, time\nprint({log!r}, flush=True)\n{end}\nsys.exit({int(bool(failed)) if status is None else status})\n")
         self.write("list.json", json.dumps({"scripts": {}, "groups": [{"server": [], "tests": [["test-a.py"]]}]}))
         self.write("expected.json", json.dumps(expected))
         return self.run_script(good, sys.executable, "-I", os.path.join(HERE, "tlsfuzzer.py"), self.dir, sys.executable, "peer", "out",
@@ -291,6 +309,17 @@ class Tlsfuzzer(Case):
         self.fuzz(False, end="os.kill(os.getpid(), 9)", shows=["the script broke down"])
         self.fuzz(False, fail_count=2, shows=["the script broke down"])
 
+    def test_status_without_its_failures(self):
+        clean = {"a": {"pass": 3}}
+        self.fuzz(True, failed={}, expected=clean)
+        self.fuzz(False, failed={}, expected=clean, status=1, shows=["the script broke down: exit 1"])
+        self.fuzz(False, status=0, shows=["the script broke down: exit 0"])
+
+    def test_server_dies(self):
+        self.fuzz(True)
+        self.fuzz(False, peer="os.abort()", end="time.sleep(1)", shows=["the server died with -6"])
+        self.fuzz(False, peer="os.write(2, b'thread 1 panic: oh'); time.sleep(60)", shows=["the server died with -15"])
+
     def test_last_exception_counts(self):
         def chained(last):
             return ("TimeoutError: timed out\n\nDuring handling of the above exception, another exception occurred:\n\n"
@@ -342,6 +371,13 @@ class Interop(Case):
 
     def test_empty_message(self):
         self.interop(False, "raise AssertionError", ["FAILED planted", "0 pass, 1 fail"])
+
+    def test_crashes(self):
+        self.interop(True, "client(['sh', '-c', 'exit 1'])")
+        self.interop(False, "client(['sh', '-c', 'kill -ABRT $$'])", ["the client crashed with -6"])
+        for end, status in ("exec sleep 60", None), ("kill -ABRT $$", -6), ("exit 0", 0), ("echo thread 1 panic: oh; exec sleep 60", -15):
+            self.interop(status is None, f"with Server(['sh', '-c', 'echo on 1; {end}'], rb'on (1)'): time.sleep(1)",
+                         [] if status is None else [f"the server ended with {status}:"])
 
 
 @unittest.skipUnless(sys.argv[1:], "needs a shim")

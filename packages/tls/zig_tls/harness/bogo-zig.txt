@@ -653,7 +653,7 @@ SKIP ChannelID-Server-TLS13-TLS-Sync
 SKIP ChannelID-Server-TLS13-TLS-Sync-ImplicitHandshake
 SKIP ChannelID-Server-TLS13-TLS-Sync-PackHandshake
 SKIP ChannelID-Server-TLS13-TLS-Sync-SplitHandshakeRecords
-FAIL CheckClientCertificateTypes [unexpected success, none]  # the client sends an empty certificate when no signature scheme fits, libssl stops
+FAIL CheckClientCertificateTypes [unexpected success, none, none]  # the client sends an empty certificate when no signature scheme fits, libssl stops
 PASS CheckLeafCurve
 PASS CheckLeafCurve-TLS13
 PASS CheckRecordVersion-TLS12
@@ -678,19 +678,19 @@ PASS Client-InvalidSignature-RSA_PSS_SHA384-TLS12
 PASS Client-InvalidSignature-RSA_PSS_SHA384-TLS13
 PASS Client-InvalidSignature-RSA_PSS_SHA512-TLS12
 PASS Client-InvalidSignature-RSA_PSS_SHA512-TLS13
-FAIL Client-Multiple-Cert-Strict-Alg-ECDSA_P256_SHA256-TLS12 [bad error, tls: client didn't provide a certificate]  # the client sends an empty certificate when no signature scheme fits, libssl stops
-FAIL Client-Multiple-Cert-Strict-Alg-ECDSA_P256_SHA256-TLS13 [bad error, tls: client didn't provide a certificate]  # the client sends an empty certificate when no signature scheme fits, libssl stops
+FAIL Client-Multiple-Cert-Strict-Alg-ECDSA_P256_SHA256-TLS12 [bad error, tls: client didn't provide a certificate, exit status 1]  # the client sends an empty certificate when no signature scheme fits, libssl stops
+FAIL Client-Multiple-Cert-Strict-Alg-ECDSA_P256_SHA256-TLS13 [bad error, tls: client didn't provide a certificate, exit status 1]  # the client sends an empty certificate when no signature scheme fits, libssl stops
 PASS Client-Multiple-Cert-Strict-Alg-Ed25519-TLS12
 PASS Client-Multiple-Cert-Strict-Alg-Ed25519-TLS13
-FAIL Client-Multiple-Cert-Strict-Alg-RSA_PKCS1_SHA256-TLS12 [bad error, tls: client didn't provide a certificate]  # the client sends an empty certificate when no signature scheme fits, libssl stops
-FAIL Client-Multiple-Cert-Strict-Alg-RSA_PKCS1_SHA384-TLS12 [bad error, tls: client didn't provide a certificate]  # the client sends an empty certificate when no signature scheme fits, libssl stops
-FAIL Client-Multiple-Cert-Strict-Alg-RSA_PKCS1_SHA512-TLS12 [bad error, tls: client didn't provide a certificate]  # the client sends an empty certificate when no signature scheme fits, libssl stops
-FAIL Client-Multiple-Cert-Strict-Alg-RSA_PSS_SHA256-TLS12 [bad error, tls: client didn't provide a certificate]  # the client sends an empty certificate when no signature scheme fits, libssl stops
-FAIL Client-Multiple-Cert-Strict-Alg-RSA_PSS_SHA256-TLS13 [bad error, tls: client didn't provide a certificate]  # the client sends an empty certificate when no signature scheme fits, libssl stops
-FAIL Client-Multiple-Cert-Strict-Alg-RSA_PSS_SHA384-TLS12 [bad error, tls: client didn't provide a certificate]  # the client sends an empty certificate when no signature scheme fits, libssl stops
-FAIL Client-Multiple-Cert-Strict-Alg-RSA_PSS_SHA384-TLS13 [bad error, tls: client didn't provide a certificate]  # the client sends an empty certificate when no signature scheme fits, libssl stops
-FAIL Client-Multiple-Cert-Strict-Alg-RSA_PSS_SHA512-TLS12 [bad error, tls: client didn't provide a certificate]  # the client sends an empty certificate when no signature scheme fits, libssl stops
-FAIL Client-Multiple-Cert-Strict-Alg-RSA_PSS_SHA512-TLS13 [bad error, tls: client didn't provide a certificate]  # the client sends an empty certificate when no signature scheme fits, libssl stops
+FAIL Client-Multiple-Cert-Strict-Alg-RSA_PKCS1_SHA256-TLS12 [bad error, tls: client didn't provide a certificate, exit status 1]  # the client sends an empty certificate when no signature scheme fits, libssl stops
+FAIL Client-Multiple-Cert-Strict-Alg-RSA_PKCS1_SHA384-TLS12 [bad error, tls: client didn't provide a certificate, exit status 1]  # the client sends an empty certificate when no signature scheme fits, libssl stops
+FAIL Client-Multiple-Cert-Strict-Alg-RSA_PKCS1_SHA512-TLS12 [bad error, tls: client didn't provide a certificate, exit status 1]  # the client sends an empty certificate when no signature scheme fits, libssl stops
+FAIL Client-Multiple-Cert-Strict-Alg-RSA_PSS_SHA256-TLS12 [bad error, tls: client didn't provide a certificate, exit status 1]  # the client sends an empty certificate when no signature scheme fits, libssl stops
+FAIL Client-Multiple-Cert-Strict-Alg-RSA_PSS_SHA256-TLS13 [bad error, tls: client didn't provide a certificate, exit status 1]  # the client sends an empty certificate when no signature scheme fits, libssl stops
+FAIL Client-Multiple-Cert-Strict-Alg-RSA_PSS_SHA384-TLS12 [bad error, tls: client didn't provide a certificate, exit status 1]  # the client sends an empty certificate when no signature scheme fits, libssl stops
+FAIL Client-Multiple-Cert-Strict-Alg-RSA_PSS_SHA384-TLS13 [bad error, tls: client didn't provide a certificate, exit status 1]  # the client sends an empty certificate when no signature scheme fits, libssl stops
+FAIL Client-Multiple-Cert-Strict-Alg-RSA_PSS_SHA512-TLS12 [bad error, tls: client didn't provide a certificate, exit status 1]  # the client sends an empty certificate when no signature scheme fits, libssl stops
+FAIL Client-Multiple-Cert-Strict-Alg-RSA_PSS_SHA512-TLS13 [bad error, tls: client didn't provide a certificate, exit status 1]  # the client sends an empty certificate when no signature scheme fits, libssl stops
 PASS Client-RejectJDK11DowngradeRandom
 PASS Client-Sign-ECDSA_P256_SHA256-TLS12
 PASS Client-Sign-ECDSA_P256_SHA256-TLS13
@@ -698,7 +698,7 @@ PASS Client-Sign-ECDSA_P384_SHA384-TLS12
 PASS Client-Sign-ECDSA_P384_SHA384-TLS13
 SKIP Client-Sign-ECDSA_P521_SHA512-TLS12
 PASS Client-Sign-ECDSA_P521_SHA512-TLS13
-FAIL Client-Sign-ECDSA_SHA1-TLS13 [bad error, tls: client didn't provide a certificate]  # the client sends an empty certificate when no signature scheme fits, libssl stops
+FAIL Client-Sign-ECDSA_SHA1-TLS13 [bad error, tls: client didn't provide a certificate, exit status 1]  # the client sends an empty certificate when no signature scheme fits, libssl stops
 PASS Client-Sign-Ed25519-TLS12
 PASS Client-Sign-Ed25519-TLS13
 PASS Client-Sign-Negotiate-ECDSA_P256_SHA256-TLS12
@@ -718,13 +718,13 @@ PASS Client-Sign-Negotiate-RSA_PSS_SHA384-TLS12
 PASS Client-Sign-Negotiate-RSA_PSS_SHA384-TLS13
 PASS Client-Sign-Negotiate-RSA_PSS_SHA512-TLS12
 PASS Client-Sign-Negotiate-RSA_PSS_SHA512-TLS13
-FAIL Client-Sign-RSA_PKCS1_SHA1-TLS13 [bad error, tls: client didn't provide a certificate]  # the client sends an empty certificate when no signature scheme fits, libssl stops
+FAIL Client-Sign-RSA_PKCS1_SHA1-TLS13 [bad error, tls: client didn't provide a certificate, exit status 1]  # the client sends an empty certificate when no signature scheme fits, libssl stops
 PASS Client-Sign-RSA_PKCS1_SHA256-TLS12
-FAIL Client-Sign-RSA_PKCS1_SHA256-TLS13 [bad error, tls: client didn't provide a certificate]  # the client sends an empty certificate when no signature scheme fits, libssl stops
+FAIL Client-Sign-RSA_PKCS1_SHA256-TLS13 [bad error, tls: client didn't provide a certificate, exit status 1]  # the client sends an empty certificate when no signature scheme fits, libssl stops
 PASS Client-Sign-RSA_PKCS1_SHA384-TLS12
-FAIL Client-Sign-RSA_PKCS1_SHA384-TLS13 [bad error, tls: client didn't provide a certificate]  # the client sends an empty certificate when no signature scheme fits, libssl stops
+FAIL Client-Sign-RSA_PKCS1_SHA384-TLS13 [bad error, tls: client didn't provide a certificate, exit status 1]  # the client sends an empty certificate when no signature scheme fits, libssl stops
 PASS Client-Sign-RSA_PKCS1_SHA512-TLS12
-FAIL Client-Sign-RSA_PKCS1_SHA512-TLS13 [bad error, tls: client didn't provide a certificate]  # the client sends an empty certificate when no signature scheme fits, libssl stops
+FAIL Client-Sign-RSA_PKCS1_SHA512-TLS13 [bad error, tls: client didn't provide a certificate, exit status 1]  # the client sends an empty certificate when no signature scheme fits, libssl stops
 PASS Client-Sign-RSA_PSS_SHA256-TLS12
 PASS Client-Sign-RSA_PSS_SHA256-TLS13
 PASS Client-Sign-RSA_PSS_SHA384-TLS12
@@ -1163,7 +1163,7 @@ PASS EmptyCertificateList
 PASS EmptyCertificateList-TLS13
 SKIP EmptyECDHEPSKHint
 PASS EmptyEncryptedExtensions-TLS13
-FAIL EmptyExtensions-ServerHello-TLS12 [unexpected failure, EOF]  # no resumption without extended master secret
+FAIL EmptyExtensions-ServerHello-TLS12 [unexpected failure, EOF, exit status 1]  # no resumption without extended master secret
 SKIP EmptyPSKHint-Client-TLS-Async
 SKIP EmptyPSKHint-Client-TLS-Async-ImplicitHandshake
 SKIP EmptyPSKHint-Client-TLS-Async-PackHandshake
@@ -1181,8 +1181,8 @@ SKIP EmptyPSKHint-Server-TLS-Sync-ImplicitHandshake
 SKIP EmptyPSKHint-Server-TLS-Sync-PackHandshake
 SKIP EmptyPSKHint-Server-TLS-Sync-SplitHandshakeRecords
 PASS EmptySessionID
-FAIL EmptySessionID-TLS13 [unexpected failure, tls: error invalid TLS 1.3 ChangeCipherSpec: ...]  # no change_cipher_spec for a client with an empty session ID, which libssl sends
-FAIL EncryptedExtensionsWithKeyShare-TLS13 [bad error, remote error: illegal parameter]  # refused with illegal_parameter, libssl sends another alert
+FAIL EmptySessionID-TLS13 [unexpected failure, tls: error invalid TLS 1.3 ChangeCipherSpec: ..., exit status 1]  # no change_cipher_spec for a client with an empty session ID, which libssl sends
+FAIL EncryptedExtensionsWithKeyShare-TLS13 [bad error, remote error: illegal parameter, exit status 1]  # refused with illegal_parameter, libssl sends another alert
 PASS ExpectOmitExtensions
 SKIP ExplicitEmptyPSKHint
 PASS ExportKeyingMaterial-EmptyContext-TLS12
@@ -1198,8 +1198,8 @@ PASS ExportKeyingMaterial-TLS12
 PASS ExportKeyingMaterial-TLS13
 SKIP ExportTrafficSecrets-AEAD-AES128-GCM-SHA256
 SKIP ExportTrafficSecrets-AEAD-AES256-GCM-SHA384
-FAIL ExtendedMasterSecret-NoToNo-Client [unexpected failure, EOF]  # no resumption without extended master secret
-FAIL ExtendedMasterSecret-NoToNo-Server [unexpected failure, didResume is false, but we expected the opposite]  # no resumption without extended master secret
+FAIL ExtendedMasterSecret-NoToNo-Client [unexpected failure, EOF, exit status 1]  # no resumption without extended master secret
+FAIL ExtendedMasterSecret-NoToNo-Server [unexpected failure, didResume is false, but we expected the opposite, exit status 1]  # no resumption without extended master secret
 PASS ExtendedMasterSecret-NoToYes-Client
 PASS ExtendedMasterSecret-NoToYes-Server
 SKIP ExtendedMasterSecret-Renego-Downgrade
@@ -1404,7 +1404,7 @@ PASS NoClientCertificateRequested-Server-TLS13
 PASS NoCommonAlgorithms
 PASS NoCommonAlgorithms-TLS13
 SKIP NoEarlyKeyingMaterial-Client-InEarlyData-TLS13
-FAIL NoExtendedMasterSecret-TLS12-Client [unexpected failure, EOF]  # no resumption without extended master secret
+FAIL NoExtendedMasterSecret-TLS12-Client [unexpected failure, EOF, exit status 1]  # no resumption without extended master secret
 PASS NoExtendedMasterSecret-TLS12-Server
 PASS NoExtendedMasterSecret-TLS13-Client
 PASS NoExtendedMasterSecret-TLS13-Server
@@ -1456,7 +1456,7 @@ SKIP OCSPStapling-Server-TLS13-TLS-Sync
 SKIP OCSPStapling-Server-TLS13-TLS-Sync-ImplicitHandshake
 SKIP OCSPStapling-Server-TLS13-TLS-Sync-PackHandshake
 SKIP OCSPStapling-Server-TLS13-TLS-Sync-SplitHandshakeRecords
-FAIL OmitExtensions-ServerHello-TLS12 [unexpected failure, EOF]  # no resumption without extended master secret
+FAIL OmitExtensions-ServerHello-TLS12 [unexpected failure, EOF, exit status 1]  # no resumption without extended master secret
 PASS PackedEncryptedHandshake-TLS13
 PASS PartialClientFinishedWithClientHello
 PASS PartialClientFinishedWithClientHello-TLS12-Resume
@@ -1673,8 +1673,8 @@ PASS Resume-Client-PRFMismatch-TLS13
 PASS Resume-Client-TLS12-TLS12-TLS
 PASS Resume-Client-TLS13-TLS13-QUIC
 PASS Resume-Client-TLS13-TLS13-TLS
-FAIL Resume-Server-BinderWrongLength [bad error, remote error: error decoding message]  # refused with decode_error, libssl sends another alert
-FAIL Resume-Server-BinderWrongLength-SecondBinder [bad error, remote error: error decoding message]  # refused with decode_error, libssl sends another alert
+FAIL Resume-Server-BinderWrongLength [bad error, remote error: error decoding message, exit status 1]  # refused with decode_error, libssl sends another alert
+FAIL Resume-Server-BinderWrongLength-SecondBinder [bad error, remote error: error decoding message, exit status 1]  # refused with decode_error, libssl sends another alert
 SKIP Resume-Server-CipherNotPreferred
 SKIP Resume-Server-CipherNotPreferred-TLS13
 SKIP Resume-Server-DeclineBadCipher
@@ -1845,13 +1845,13 @@ PASS Server-JDK11-NoWorkaround-0
 PASS Server-JDK11-NoWorkaround-1
 PASS Server-JDK11-NoWorkaround-10
 PASS Server-JDK11-NoWorkaround-2
-FAIL Server-JDK11-NoWorkaround-3 [unexpected failure, tls: error invalid TLS 1.3 ChangeCipherSpec: ...]  # no change_cipher_spec for a client with an empty session ID, which libssl sends
+FAIL Server-JDK11-NoWorkaround-3 [unexpected failure, tls: error invalid TLS 1.3 ChangeCipherSpec: ..., exit status 1]  # no change_cipher_spec for a client with an empty session ID, which libssl sends
 PASS Server-JDK11-NoWorkaround-4
 PASS Server-JDK11-NoWorkaround-5
 PASS Server-JDK11-NoWorkaround-6
 PASS Server-JDK11-NoWorkaround-7
 PASS Server-JDK11-NoWorkaround-8
-FAIL Server-JDK11-NoWorkaround-9 [unexpected failure, remote error: illegal parameter]  # refuses a second ClientHello whose session ID changed, which libssl lets through
+FAIL Server-JDK11-NoWorkaround-9 [unexpected failure, remote error: illegal parameter, exit status 1]  # refuses a second ClientHello whose session ID changed, which libssl lets through
 SKIP Server-JDK11-TLS12-0
 SKIP Server-JDK11-TLS12-1
 SKIP Server-JDK11-TLS12-10
@@ -2155,7 +2155,7 @@ PASS SkipEarlyData-HRR-TooMuchData-TLS13
 PASS SkipEarlyData-Interleaved-TLS13
 PASS SkipEarlyData-OmitEarlyDataExtension-HelloRetryRequest-TLS13
 PASS SkipEarlyData-OmitEarlyDataExtension-TLS13
-FAIL SkipEarlyData-SecondClientHelloEarlyData-TLS13 [bad error, remote error: illegal parameter]  # refused with illegal_parameter, libssl sends another alert
+FAIL SkipEarlyData-SecondClientHelloEarlyData-TLS13 [bad error, remote error: illegal parameter, exit status 1]  # refused with illegal_parameter, libssl sends another alert
 PASS SkipEarlyData-TLS13
 PASS SkipEarlyData-TooMuchData-TLS13
 PASS SkipHelloRetryRequest-TLS13
@@ -2343,7 +2343,7 @@ PASS TLS13-Empty-Client-CA-List
 PASS TLS13-EmptyRecords
 PASS TLS13-ExpectNoSessionTicketOnBadKEMode-Server
 SKIP TLS13-ExpectTicketEarlyDataSupport
-FAIL TLS13-HRR-InvalidCompressionMethod [bad error, remote error: illegal parameter]  # refused with illegal_parameter, libssl sends another alert
+FAIL TLS13-HRR-InvalidCompressionMethod [bad error, remote error: illegal parameter, exit status 1]  # refused with illegal_parameter, libssl sends another alert
 PASS TLS13-HelloRetryRequest-Client-QUIC-Async
 PASS TLS13-HelloRetryRequest-Client-QUIC-Sync
 PASS TLS13-HelloRetryRequest-Client-TLS-Async
@@ -2439,13 +2439,13 @@ SKIP TrailingMessageData-CertificateStatus-TLS
 PASS TrailingMessageData-CertificateVerify-TLS
 SKIP TrailingMessageData-ChannelID-TLS
 PASS TrailingMessageData-ClientCertificate-TLS
-FAIL TrailingMessageData-ClientFinished-TLS [bad error, remote error: error decoding message]  # refused with decode_error, libssl sends another alert
+FAIL TrailingMessageData-ClientFinished-TLS [bad error, remote error: error decoding message, exit status 1]  # refused with decode_error, libssl sends another alert
 PASS TrailingMessageData-ClientHello-TLS
 PASS TrailingMessageData-ClientKeyExchange-TLS
 PASS TrailingMessageData-NewSessionTicket-TLS
 SKIP TrailingMessageData-NextProtocol-TLS
 PASS TrailingMessageData-ServerCertificate-TLS
-FAIL TrailingMessageData-ServerFinished-TLS [bad error, remote error: error decoding message]  # refused with decode_error, libssl sends another alert
+FAIL TrailingMessageData-ServerFinished-TLS [bad error, remote error: error decoding message, exit status 1]  # refused with decode_error, libssl sends another alert
 PASS TrailingMessageData-ServerHello-TLS
 PASS TrailingMessageData-ServerHelloDone-TLS
 PASS TrailingMessageData-ServerKeyExchange-TLS
@@ -2455,8 +2455,8 @@ PASS TrailingMessageData-TLS13-ClientCertificate-QUIC
 PASS TrailingMessageData-TLS13-ClientCertificate-TLS
 PASS TrailingMessageData-TLS13-ClientCertificateVerify-QUIC
 PASS TrailingMessageData-TLS13-ClientCertificateVerify-TLS
-FAIL TrailingMessageData-TLS13-ClientFinished-QUIC [bad error, remote error: error decoding message]  # refused with decode_error, libssl sends another alert
-FAIL TrailingMessageData-TLS13-ClientFinished-TLS [bad error, remote error: error decoding message]  # refused with decode_error, libssl sends another alert
+FAIL TrailingMessageData-TLS13-ClientFinished-QUIC [bad error, remote error: error decoding message, exit status 1]  # refused with decode_error, libssl sends another alert
+FAIL TrailingMessageData-TLS13-ClientFinished-TLS [bad error, remote error: error decoding message, exit status 1]  # refused with decode_error, libssl sends another alert
 PASS TrailingMessageData-TLS13-ClientHello-QUIC
 PASS TrailingMessageData-TLS13-ClientHello-TLS
 PASS TrailingMessageData-TLS13-EncryptedExtensions-QUIC
@@ -2466,8 +2466,8 @@ PASS TrailingMessageData-TLS13-ServerCertificate-QUIC
 PASS TrailingMessageData-TLS13-ServerCertificate-TLS
 PASS TrailingMessageData-TLS13-ServerCertificateVerify-QUIC
 PASS TrailingMessageData-TLS13-ServerCertificateVerify-TLS
-FAIL TrailingMessageData-TLS13-ServerFinished-QUIC [bad error, remote error: error decoding message]  # refused with decode_error, libssl sends another alert
-FAIL TrailingMessageData-TLS13-ServerFinished-TLS [bad error, remote error: error decoding message]  # refused with decode_error, libssl sends another alert
+FAIL TrailingMessageData-TLS13-ServerFinished-QUIC [bad error, remote error: error decoding message, exit status 1]  # refused with decode_error, libssl sends another alert
+FAIL TrailingMessageData-TLS13-ServerFinished-TLS [bad error, remote error: error decoding message, exit status 1]  # refused with decode_error, libssl sends another alert
 PASS TrailingMessageData-TLS13-ServerHello-QUIC
 PASS TrailingMessageData-TLS13-ServerHello-TLS
 PASS UnauthenticatedECDH

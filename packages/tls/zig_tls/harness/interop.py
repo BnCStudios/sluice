@@ -14,6 +14,7 @@ import argparse
 import concurrent.futures
 import os
 import re
+import signal
 import subprocess
 import sys
 import threading
@@ -31,6 +32,8 @@ options = parser.parse_args()
 peer, gopeer, out = map(os.path.abspath, (options.peer, options.gopeer, options.out))
 os.makedirs(out, exist_ok=True)
 openssl = options.openssl
+# How Zig begins to report one.
+CRASH = re.compile(r"panic: |^(Segmentation fault|Illegal instruction|Bus error|Arithmetic exception|General protection)", re.M)
 
 SUITES = {
     13: {name: name for name in ("TLS_AES_128_GCM_SHA256", "TLS_AES_256_GCM_SHA384", "TLS_CHACHA20_POLY1305_SHA256")},
@@ -87,7 +90,8 @@ class Server:
                     ready.set()
             ready.set()
 
-        threading.Thread(target=read, daemon=True).start()
+        self.reader = threading.Thread(target=read, daemon=True)
+        self.reader.start()
         ready.wait(20)
         if self.port is None:
             raise AssertionError("the server did not start: " + self.output.decode(errors="replace"))
@@ -95,9 +99,19 @@ class Server:
     def __enter__(self):
         return self
 
-    def __exit__(self, *_):
-        self.process.kill()
-        self.process.wait()
+    def __exit__(self, kind, *_):
+        # A server goes on until it is stopped here, so any other end is a
+        # crash. One that still writes its trace has at least begun with it.
+        time.sleep(0.1)
+        self.process.terminate()
+        try:
+            ended = self.process.wait(20)
+        finally:
+            self.process.kill()
+        self.reader.join(5)
+        text = self.output.decode(errors="replace")
+        if kind is None and (ended != -signal.SIGTERM or CRASH.search(text)):
+            raise AssertionError(f"the server ended with {ended}: {text}")
 
 
 def our_server(*flags):
@@ -135,7 +149,10 @@ def client(command, lines=None, until=None):
     finally:
         process.kill()
     reader.join(5)
-    return code, b"".join(output).decode(errors="replace")
+    text = b"".join(output).decode(errors="replace")
+    # Some cases expect a failure, which a crash is not.
+    expect(0 <= code < 128, f"the client crashed with {code}", text)
+    return code, text
 
 
 def seen(server, text, count=1):

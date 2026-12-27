@@ -23,11 +23,17 @@ exec java -jar /apps/TLS-Anvil.jar \"\$@\" server -connect localhost:4433" ;;
 exec java -jar /apps/TLS-Anvil.jar \"\$@\" client -port 4433 -triggerScript /tmp/connect" ;;
   *) echo "server or client" >&2; exit 2 ;;
 esac
-rm -rf "$out/results"
+rm -rf "$out/results" "$out/peer.log"
 status=0
 ${PODMAN:-podman} run --rm --network=none --memory "${MEMORY:-4g}" --cpus "${CPUS:-4}" \
   -v "$peer:/w/peer:ro" -v "$cert:/w/cert:ro" -v "$key:/w/key:ro" -v "$out:/output" \
   --entrypoint bash "$image" -c "$run" anvil \
   -disableTcpDump -strength 1 -parallelHandshakes 4 -parallelTests 4 -outputFolder /output/results \
   > "$out/anvil.log" 2>&1 || status=$?
+# To a test that expects a refusal, a crash can look like one.
+if grep -aE 'panic: |^(Segmentation fault|Illegal instruction|Bus error|Arithmetic exception|General protection)' "$out/peer.log" >&2; then
+  echo "the peer crashed, see $out/peer.log" >&2
+  exit 1
+fi
+[ -s "$out/peer.log" ] || { echo "the peer left no log" >&2; exit 1; }
 python3 -I "$here/baseline.py" anvil "$out/results" "$status" "$here/anvil-$role.txt" "$@"
