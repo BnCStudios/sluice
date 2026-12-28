@@ -470,14 +470,14 @@ func verify(dir string) {
 }
 
 func judge(chainPath, rootsPath, asked, role string) error {
+	// Go refuses some certificates when it parses them, which is its judgement.
+	// A file that cannot be read ends the program instead.
 	chain, err := readChain(chainPath)
 	if err != nil {
 		return err
 	}
 	trusted, err := readChain(rootsPath)
-	if err != nil {
-		return err
-	}
+	check(err)
 	options := x509.VerifyOptions{Roots: x509.NewCertPool(), Intermediates: x509.NewCertPool()}
 	for _, cert := range trusted {
 		options.Roots.AddCert(cert)

@@ -17,8 +17,10 @@ import difflib
 import json
 import os
 import random
+import shutil
 import subprocess
 import sys
+import tempfile
 
 parser = argparse.ArgumentParser()
 parser.add_argument("reference")
@@ -74,6 +76,12 @@ def difference(ours, theirs):
     return lines
 
 
+def tls13(name):
+    """The case of the backends that a verdict of Go or OpenSSL is compared with."""
+    _, role, case = name.split("/")
+    return f"x509/{role}/tls13/{case}"
+
+
 def go_verdicts():
     text = subprocess.run([options.corpus, "verify", certificates], check=True, capture_output=True, text=True).stdout
     return {f"x509/{name}": verdict for name, verdict, _ in (line.split("\t") for line in text.splitlines())}
@@ -86,8 +94,13 @@ def openssl_verdicts():
         if role == "server":
             address = host.strip("[]")
             command += ["-verify_ip" if ":" in host or address.replace(".", "").isdigit() else "-verify_hostname", address]
-        code = subprocess.run(command + [chain], cwd=certificates, capture_output=True).returncode
-        return f"x509/{role}/{name}", "refused" if code else "accepted"
+        done = subprocess.run(command + [chain], cwd=certificates, capture_output=True, text=True, errors="replace")
+        verdict = "accepted" if done.returncode == 0 else "refused"
+        # Other failures are not a verdict: a crash, a wrong option, a file that cannot be read.
+        if done.returncode and not (done.returncode == 2 and "verification failed" in done.stderr):
+            verdict = None
+            problems.append(f"openssl: no verdict on {role}/{name}: exit {done.returncode}: {done.stderr.strip()[-300:]}")
+        return f"x509/{role}/{name}", verdict
 
     with open(os.path.join(certificates, "corpus.tsv")) as f:
         rows = [line.rstrip("\n").split("\t") for line in f]
@@ -114,16 +127,17 @@ for judge, verdicts in (("go", go_verdicts()), ("openssl", openssl_verdicts())):
     compared = 0
     for name, verdict in verdicts.items():
         # TLS 1.2 is more lenient about key usage than any verifier.
-        role, case = name.split("/")[1:]
-        seen = reference.get(f"x509/{role}/tls13/{case}")
+        seen = reference.get(tls13(name))
         if seen is None:
             continue
         compared += 1
         ours = "accepted" if "accepted" in seen else "refused"
-        if ours != verdict:
+        if verdict and ours != verdict:
             found[judge][name] = ["-" + ours, "+" + verdict]
     if compared != sum(name.startswith("x509/") and "/tls13/" in name for name in reference):
         problems.append(f"{judge} judged {compared} chains")
+
+incomplete = bool(problems)
 
 with open(LIST, encoding="utf-8") as f:
     listed = json.load(f)
@@ -144,12 +158,14 @@ for judge, differences in found.items():
         elif known[judge][name][1] in ("", "?"):
             problems.append(f"{judge}: {name} is listed without a reason")
     for name in known[judge]:
-        if name not in differences and options.only in name:
+        if name not in differences and options.only in (name if judge == "zig" else tls13(name)):
             problems.append(f"{judge}: {name} is listed but does not differ")
 
 if options.write:
     if options.only:
         sys.exit("--write needs all cases")
+    if incomplete:
+        sys.exit("\n".join(["FAILED " + problem for problem in problems] + ["nothing written, because the run is not complete"]))
     for judge, differences in found.items():
         groups = {}
         for name, lines in differences.items():
@@ -157,9 +173,11 @@ if options.write:
             reason = old[1] if old and old[0] == lines else "?"
             groups.setdefault((reason, tuple(lines)), []).append(name)
         listed[judge] = [{"reason": reason, "difference": lines, "cases": names} for (reason, lines), names in groups.items()]
-    with open(LIST, "w", encoding="utf-8", newline="\n") as f:
+    with tempfile.NamedTemporaryFile("w", encoding="utf-8", newline="\n", dir=os.path.dirname(LIST), delete=False) as f:
         json.dump(listed, f, indent=2)
         f.write("\n")
+    shutil.copymode(LIST, f.name)
+    os.replace(f.name, LIST)
 
 for problem in problems:
     print("FAILED", problem)

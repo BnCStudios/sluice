@@ -437,6 +437,8 @@ fn misuse(trace: *Trace, files: *const oracle.Files, role: Role, stage: Stage, w
             const peer = if (role == .client) &pair.server else &pair.client;
             const at: Level = if (stage == .start) c.ssl_encryption_initial else c.ssl_encryption_handshake;
             if (role == .client and stage == .start) _ = pair.server.take(&pair.client, unlimited);
+            // The client answers with its Finished.
+            if (role == .server and stage == .handshake) _ = pair.client.take(&pair.server, unlimited);
             peer.out[at].appendSlice(gpa, "\x04\x00") catch oracle.fatal("no memory", .{});
             break :blk end.provide(at, peer.out[at].items);
         },
