@@ -182,7 +182,7 @@ PASS client.tls13.rfc8446.CertificateVerify.invalidSignature
 DISABLED client.tls13.rfc8446.CertificateVerify.selectLegacyECDSASignatureAlgorithm
 PASS client.tls13.rfc8446.CertificateVerify.selectLegacyRSASignatureAlgorithm
 PASS client.tls13.rfc8446.ClientAuthentication.clientSendsCertificateAndFinMessage
-FAIL client.tls13.rfc8446.ClientAuthentication.serverSendsCertificateRequestWithNonZeroPostHandshakeAuthInHandshake [Expected a fatal alert but received CERTIFICATE,FINISHED and socket is still open.]  # fails with AWS-LC too; the client refuses a context that is not empty, which BoGo's RequestContextInHandshake-TLS13 checks
+FAIL client.tls13.rfc8446.ClientAuthentication.serverSendsCertificateRequestWithNonZeroPostHandshakeAuthInHandshake  # fails with AWS-LC too; the client refuses a context that is not empty, which BoGo's RequestContextInHandshake-TLS13 checks; how it fails names whatever else of the client had arrived by then
 PASS client.tls13.rfc8446.ClientAuthentication.serverSendsCertificateRequestWithoutPostHandshakeAuthExtension
 PASS client.tls13.rfc8446.ClientHello.checkExtensionsValidity
 PASS client.tls13.rfc8446.ClientHello.checkLegacySessionId
