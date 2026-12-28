@@ -487,3 +487,44 @@ jobs:
           name: ${{ matrix.suite }}
           path: ${{ runner.temp }}/results
           retention-days: 14
+
+  zig-quic-backend:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Zig 0.17.1
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+
+      - name: Run all package tests on the Zig QUIC backend
+        run: zig build test -Dprofile=full -Dquic-backend=zig --summary all
+
+      - name: Run the HTTP/3 and simulation tests on both Zig backends (ReleaseSafe)
+        run: zig build test-http-wire test-quic-abi -Dprofile=full -Dquic-backend=zig -Dtls-backend=zig -Doptimize=ReleaseSafe --summary all
+
+      - name: Run seeded simulations of two connections
+        run: zig build quic-sim -Dprofile=core -Doptimize=ReleaseSafe -- --connections --count 300
+
+      - name: Verify HTTP/3, shutdown and provisioned mTLS with either TLS backend
+        run: |
+          python3 -m venv "$RUNNER_TEMP/quic-tests"
+          "$RUNNER_TEMP/quic-tests/bin/pip" install aioquic==1.9.2
+          for backend in aws-lc zig; do
+            zig build -Dprofile=full -Dquic-backend=zig -Dtls-backend="$backend"
+            "$RUNNER_TEMP/quic-tests/bin/python" tests/h3_abuse.py zig-out/bin/sluice-server
+            "$RUNNER_TEMP/quic-tests/bin/python" tests/route_metrics_h3.py zig-out/bin/sluice-server
+            "$RUNNER_TEMP/quic-tests/bin/python" tests/udp_idle_shutdown.py zig-out/bin/sluice-server
+            python3 tests/managed_routes.py zig-out/bin/sluice-server --http3
+            zig build provisioned-mtls -Dprofile=full -Dquic-backend=zig -Dtls-backend="$backend"
+          done
+
+      - name: Exchange files with ngtcp2 and aioquic
+        run: |
+          zig build quic-interop -Dprofile=full -Dquic-backend=zig -Doptimize=ReleaseSafe --prefix "$RUNNER_TEMP/zig"
+          zig build quic-interop -Dprofile=full -Dquic-backend=ngtcp2 -Doptimize=ReleaseSafe --prefix "$RUNNER_TEMP/ngtcp2"
+          "$RUNNER_TEMP/quic-tests/bin/python" packages/quic_zig/interop/interop.py \
+            zig="$RUNNER_TEMP/zig/bin/quic-interop" ngtcp2="$RUNNER_TEMP/ngtcp2/bin/quic-interop"

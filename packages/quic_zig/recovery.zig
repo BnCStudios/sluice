@@ -573,7 +573,14 @@ pub fn Recovery(comptime Meta: type) type {
                 return .{ .at = since +| duration, .space = if (self.handshake_keys) .handshake else .initial };
             }
             const s = &self.spaces[@backingInt(Space.application)];
-            if (s.ack_eliciting_packets == 0 or !self.handshake_confirmed) return null;
+            if (s.ack_eliciting_packets == 0) return null;
+            // The peer may be unable to read these packets for want of a
+            // handshake message that was lost and that a full window now holds
+            // back. Nothing else would ever end that, so probe the handshake.
+            if (!self.handshake_confirmed) return if (self.handshake_keys) .{
+                .at = s.last_ack_eliciting_at +| duration,
+                .space = .handshake,
+            } else null;
             return .{
                 .at = s.last_ack_eliciting_at +| duration +| self.backoff(self.options.max_ack_delay),
                 .space = .application,
