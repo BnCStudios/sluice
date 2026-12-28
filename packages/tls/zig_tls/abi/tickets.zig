@@ -53,15 +53,21 @@ pub const Keys = struct {
     }
 
     pub fn sealing(keys: *Keys, now_ms: i64, random: RandomFn) Key {
-        keys.lock.acquire();
-        defer keys.lock.release();
-        if (keys.newest) |*key| {
-            if (key.current(now_ms)) return key.*;
+        {
+            keys.lock.acquire();
+            defer keys.lock.release();
+            if (keys.newest) |*key| if (key.current(now_ms)) return key.*;
         }
-        keys.previous = keys.newest;
+        // Drawn without the lock, since that may be slow. When threads get here
+        // together, the first one's key counts.
         var fresh: Key = .{ .name = undefined, .secret = undefined, .created_ms = now_ms };
+        defer std.crypto.secureZero(u8, std.mem.asBytes(&fresh));
         random(&fresh.name);
         random(&fresh.secret);
+        keys.lock.acquire();
+        defer keys.lock.release();
+        if (keys.newest) |*key| if (key.current(now_ms)) return key.*;
+        keys.previous = keys.newest;
         keys.newest = fresh;
         return fresh;
     }

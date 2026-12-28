@@ -367,7 +367,7 @@ PASS server.tls13.rfc8446.ClientHello.includeUnknownExtension
 PASS server.tls13.rfc8446.ClientHello.invalidCompression
 DISABLED server.tls13.rfc8446.ClientHello.invalidLegacyVersion_higher
 DISABLED server.tls13.rfc8446.ClientHello.invalidLegacyVersion_lower
-FAIL server.tls13.rfc8446.ClientHello.invalidLegacyVersion_ssl30 [Expected a fatal alert but received SERVER_HELLO,ENCRYPTED_EXTENSIONS,CERTIFICATE,CERTIFICATE_VERIFY,FINISHED and socket is still open.]  # legacy_version is ignored when supported_versions is there, as with AWS-LC
+FAIL server.tls13.rfc8446.ClientHello.invalidLegacyVersion_ssl30 [Expected a fatal alert but received SERVER_HELLO,CHANGE_CIPHER_SPEC,ENCRYPTED_EXTENSIONS,CERTIFICATE,CERTIFICATE_VERIFY,FINISHED and socket is still open.]  # legacy_version is ignored when supported_versions is there, as with AWS-LC
 PASS server.tls13.rfc8446.ClientHello.omitKeyShare
 PASS server.tls13.rfc8446.ClientHello.omitKeyShareAndSupportedGroups
 PASS server.tls13.rfc8446.ClientHello.omitSupportedGroups

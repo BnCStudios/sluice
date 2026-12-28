@@ -34,16 +34,16 @@ fn bodyLimit(limit: Limit) usize {
 
 /// Returns the body length.
 fn checkHeader(header: *const [header_length]u8, limit: Limit) Error!usize {
-    switch (@as(ContentType, @fromBackingInt(header[0]))) {
-        .change_cipher_spec, .alert, .handshake, .application_data => {},
-        _ => return error.UnexpectedMessage,
-    }
     const version = std.mem.readInt(u16, header[1..3], .big);
     // RFC 8446 section 5.1 has receivers ignore the version, and first
     // ClientHellos do come with others. The major version still tells TLS
     // apart from something else entirely.
     const plausible = if (limit == .plaintext) version >> 8 == 3 else version == record_version;
-    if (!plausible) return error.ProtocolVersion;
+    if (!plausible) return error.WrongVersionNumber;
+    switch (@as(ContentType, @fromBackingInt(header[0]))) {
+        .change_cipher_spec, .alert, .handshake, .application_data => {},
+        _ => return error.UnexpectedMessage,
+    }
     const length = std.mem.readInt(u16, header[3..5], .big);
     if (length > bodyLimit(limit)) return error.RecordOverflow;
     return length;

@@ -16,6 +16,8 @@
    "expect the server to send before the client asks; the tickets go out with the first answer and KeyUpdate from the server is covered by interop.py",
   "renegotiation-disabled with an interleaved write, interleaved-*-in-renegotiation":
    "renegotiation is always refused, which other scripts check",
+  "tls13-large-number-of-extensions with random payload":
+   "hellos of random sizes on both sides of 16 KiB, which is the longest that libssl takes too",
   "tls13-minerva, aes-gcm-nonces":
    "need a timing or traffic capture, not a verdict"
  },
@@ -91,8 +93,8 @@
     ]
    },
    {
-    "reason": "versions before TLS 1.2 are left out",
-    "outcome": "AssertionError: Unexpected message from peer: Alert(fatal, unexpected_message)",
+    "reason": "a hello in the format of SSLv2",
+    "outcome": "AssertionError: Unexpected message from peer: Alert(fatal, protocol_version)",
     "times": 32,
     "conversations": [
      "Protocol (3, 0) in SSLv2 compatible ClientHello",
@@ -117,8 +119,8 @@
     ]
    },
    {
-    "reason": "versions before TLS 1.2 are left out",
-    "outcome": "AssertionError: Unexpected message from peer: Alert(fatal, unexpected_message)",
+    "reason": "a hello in the format of SSLv2",
+    "outcome": "AssertionError: Unexpected message from peer: Alert(fatal, protocol_version)",
     "conversations": [
      "Protocol (3, 0) in SSLv2 compatible ClientHello",
      "Protocol (3, 1) in SSLv2 compatible ClientHello",
@@ -193,6 +195,7 @@
     "reason": "old clients that offer neither TLS 1.2 nor an ECDHE suite with AEAD, or send an SSLv2 ClientHello",
     "outcome": "AssertionError: Unexpected message from peer: Alert(fatal, protocol_version)",
     "conversations": [
+     "100: IE 6 on XP",
      "101: IE 8 on XP",
      "10: Chrome 27 on Win 7",
      "113: IE 8-10 on Win 7",
@@ -203,11 +206,13 @@
      "15: Firefox 17.0.7 ESR on Win 7",
      "16: Firefox 21 on Fedora 19",
      "17: Firefox 22 on Win 7",
+     "18: IE 6 on XP",
      "19: IE 7 on Vista",
      "20: IE 8 on XP",
      "21: IE 8 on Win 7",
      "22: IE 9 on Win 7",
      "23: IE 8-10 on Win 7",
+     "25: Java 6u45 on unknown",
      "26: Java 7u25 on unknown",
      "27: OpenSSL 0.9.8y on unknown",
      "29: Opera 12.15 on Win 7",
@@ -234,15 +239,6 @@
      "72: Googlebot Jun 2014 on unknown",
      "74: BingPreview Jun 2014 on unknown",
      "94: Baidu Jan 2015 on unknown"
-    ]
-   },
-   {
-    "reason": "old clients that offer neither TLS 1.2 nor an ECDHE suite with AEAD, or send an SSLv2 ClientHello",
-    "outcome": "AssertionError: Unexpected message from peer: Alert(fatal, unexpected_message)",
-    "conversations": [
-     "100: IE 6 on XP",
-     "18: IE 6 on XP",
-     "25: Java 6u45 on unknown"
     ]
    }
   ],
@@ -368,8 +364,8 @@
     ]
    },
    {
-    "reason": "versions before TLS 1.2 are left out",
-    "outcome": "AssertionError: Unexpected message from peer: Alert(fatal, unexpected_message)",
+    "reason": "a hello in the format of SSLv2",
+    "outcome": "AssertionError: Unexpected message from peer: Alert(fatal, protocol_version)",
     "times": 32,
     "conversations": [
      "Protocol (3, 0) in SSLv2 compatible ClientHello",
@@ -502,7 +498,23 @@
    ["test-tls13-invalid-ciphers.py", "-n", "0"],
    ["test-tls13-keyshare-omitted.py"],
    ["test-tls13-keyupdate.py", "-n", "0"],
-   ["test-tls13-large-number-of-extensions.py", "-n", "0"],
+   ["test-tls13-large-number-of-extensions.py", "-n", "0", "sanity",
+    "empty unassigned extensions, ids in range from 2 to 4119",
+    "empty unassigned extensions, ids in range from 4120 to 8215",
+    "empty unassigned extensions, ids in range from 8216 to 12311",
+    "empty unassigned extensions, ids in range from 12312 to 16407",
+    "empty unassigned extensions, ids in range from 16408 to 20503",
+    "empty unassigned extensions, ids in range from 20504 to 24599",
+    "empty unassigned extensions, ids in range from 24600 to 28695",
+    "empty unassigned extensions, ids in range from 28696 to 32791",
+    "empty unassigned extensions, ids in range from 32792 to 36887",
+    "empty unassigned extensions, ids in range from 36888 to 40983",
+    "empty unassigned extensions, ids in range from 40984 to 45079",
+    "empty unassigned extensions, ids in range from 45080 to 49175",
+    "empty unassigned extensions, ids in range from 49176 to 53271",
+    "empty unassigned extensions, ids in range from 53272 to 57367",
+    "empty unassigned extensions, ids in range from 57368 to 61463",
+    "empty unassigned extensions, ids in range from 61464 to 65535"],
    ["test-tls13-legacy-version.py"],
    ["test-tls13-multiple-ccs-messages.py"],
    ["test-tls13-nociphers.py"],

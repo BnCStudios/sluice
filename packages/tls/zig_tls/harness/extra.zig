@@ -15,7 +15,6 @@ const gpa = std.heap.c_allocator;
 comptime {
     abi.exports.exportAll(.{
         .{ "SSL_peek", peek },
-        .{ "SSL_key_update", keyUpdate },
         .{ "SSL_export_keying_material", exportKeyingMaterial },
         .{ "SSL_set_quiet_shutdown", setQuietShutdown },
         .{ "SSL_set_min_proto_version", setMinVersion },
@@ -91,11 +90,6 @@ fn peek(ssl: ?*c.SSL, out: ?*anyopaque, length: c_int) callconv(.c) c_int {
     const count = @min(plain.len, std.math.cast(usize, length) orelse 0);
     @memcpy(bytes[0..count], plain[0..count]);
     return @intCast(count);
-}
-
-fn keyUpdate(ssl: ?*c.SSL, request: c_int) callconv(.c) c_int {
-    Ssl.from(ssl).connection.requestKeyUpdate(request == c.SSL_KEY_UPDATE_REQUESTED) catch return 0;
-    return 1;
 }
 
 fn exportKeyingMaterial(ssl: ?*c.SSL, out: [*c]u8, out_length: usize, label: [*c]const u8, label_length: usize, extra: [*c]const u8, extra_length: usize, use_extra: c_int) callconv(.c) c_int {

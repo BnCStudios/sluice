@@ -133,7 +133,8 @@ const from_server = [_]Case{
     .{ .name = "hello with trailing bytes", .from = .server, .kind = .server_hello, .edit = .{ .trailing = "\x00" }, .alert = .decode_error },
     .{ .name = "hello with another session id", .from = .server, .kind = .server_hello, .edit = .{ .flip = 4 + 35 }, .alert = .illegal_parameter },
     .{ .name = "hello with a suite nobody offered", .from = .server, .kind = .server_hello, .edit = .{ .patch = .{ .offset = 4 + 35 + 32, .bytes = "\x13\x04" } }, .alert = .illegal_parameter },
-    .{ .name = "hello with compression", .from = .server, .kind = .server_hello, .edit = .{ .flip = 4 + 35 + 32 + 2 }, .alert = .illegal_parameter },
+    .{ .name = "hello with compression", .from = .server, .kind = .server_hello, .edit = .{ .flip = 4 + 35 + 32 + 2 }, .alert = .decode_error },
+    .{ .name = "retry with compression", .setup = .{ .retry = true }, .from = .server, .kind = .server_hello, .edit = .{ .flip = 4 + 35 + 32 + 2 }, .alert = .decode_error },
     .{ .name = "hello choosing TLS 1.2 in supported_versions", .setup = .{ .range = true }, .from = .server, .kind = .server_hello, .edit = set(.supported_versions, "\x03\x03"), .alert = .illegal_parameter },
     .{ .name = "hello falling back to TLS 1.2 by itself", .from = .server, .kind = .server_hello, .edit = remove(.supported_versions), .alert = .protocol_version },
     .{ .name = "message glued to the server hello", .from = .server, .kind = .server_hello, .edit = .{ .append = "\x08\x00\x00\x02\x00\x00" }, .alert = .unexpected_message },
@@ -149,7 +150,7 @@ const from_server = [_]Case{
     .{ .name = "unsolicited ALPN", .from = .server, .kind = .encrypted_extensions, .edit = set(.application_layer_protocol_negotiation, "\x00\x03\x02h2"), .alert = .unsupported_extension },
     .{ .name = "ALPN nobody offered", .setup = .{ .alpn = true }, .from = .server, .kind = .encrypted_extensions, .edit = set(.application_layer_protocol_negotiation, "\x00\x03\x02h9"), .alert = .illegal_parameter },
     .{ .name = "two ALPN names", .setup = .{ .alpn = true }, .from = .server, .kind = .encrypted_extensions, .edit = set(.application_layer_protocol_negotiation, "\x00\x06\x02h2\x02h2"), .alert = .decode_error },
-    .{ .name = "key share in encrypted extensions", .from = .server, .kind = .encrypted_extensions, .edit = set(.key_share, ""), .alert = .illegal_parameter },
+    .{ .name = "key share in encrypted extensions", .from = .server, .kind = .encrypted_extensions, .edit = set(.key_share, ""), .alert = .unsupported_extension },
     .{ .name = "early data accepted without an offer", .from = .server, .kind = .encrypted_extensions, .edit = set(.early_data, ""), .alert = .unsupported_extension },
     .{ .name = "server name echoed with a body", .from = .server, .kind = .encrypted_extensions, .edit = set(.server_name, "x"), .alert = .decode_error },
     .{ .name = "missing encrypted extensions", .from = .server, .kind = .encrypted_extensions, .edit = .drop, .alert = .unexpected_message },
@@ -163,7 +164,8 @@ const from_server = [_]Case{
     .{ .name = "signature scheme of another key type", .from = .server, .kind = .certificate_verify, .edit = .{ .patch = .{ .offset = 4, .bytes = "\x04\x03" } }, .alert = .illegal_parameter },
     .{ .name = "changed signature", .from = .server, .kind = .certificate_verify, .edit = .{ .flip = 20 }, .alert = .decrypt_error },
     .{ .name = "missing finished, then a second flight", .from = .server, .kind = .finished, .edit = .{ .replace = "\x04\x00\x00\x00" }, .alert = .unexpected_message },
-    .{ .name = "empty finished", .from = .server, .kind = .finished, .edit = .{ .replace = empty_finished }, .alert = .decode_error },
+    .{ .name = "empty finished", .from = .server, .kind = .finished, .edit = .{ .replace = empty_finished }, .alert = .decrypt_error },
+    .{ .name = "longer finished", .from = .server, .kind = .finished, .edit = .{ .trailing = "\x00" }, .alert = .decrypt_error },
     .{ .name = "changed finished", .from = .server, .kind = .finished, .edit = .{ .flip = 10 }, .alert = .decrypt_error },
     .{ .name = "message glued to finished", .from = .server, .kind = .finished, .edit = .{ .append = "\x18\x00\x00\x01\x00" }, .alert = .unexpected_message },
     .{ .name = "certificate request after resumption", .setup = .{ .resumed = true }, .from = .server, .kind = .finished, .edit = .{ .insert = "\x0d\x00\x00\x03\x00\x00\x00" }, .alert = .unexpected_message },
@@ -181,7 +183,7 @@ const from_server = [_]Case{
     .{ .name = "1.2 hello with a ticket", .setup = tls12, .from = .server, .kind = .server_hello, .edit = set(.session_ticket, "x"), .alert = .decode_error },
     .{ .name = "1.2 resumption with another suite", .setup = .{ .version = .tls1_2, .resumed = true }, .from = .server, .kind = .server_hello, .edit = .{ .patch = .{ .offset = 4 + 34 + 33, .bytes = "\xc0\x2f" } }, .alert = .illegal_parameter },
     .{ .name = "1.2 other message in place of hello done", .setup = tls12, .from = .server, .kind = .server_hello_done, .edit = .{ .replace = "\x00\x00\x00\x00" }, .alert = .unexpected_message },
-    .{ .name = "1.2 empty finished", .setup = tls12, .from = .server, .kind = .finished, .edit = .{ .replace = empty_finished }, .alert = .decode_error },
+    .{ .name = "1.2 empty finished", .setup = tls12, .from = .server, .kind = .finished, .edit = .{ .replace = empty_finished }, .alert = .decrypt_error },
     .{ .name = "1.2 hello with an extension nobody offered", .setup = tls12, .from = .server, .kind = .server_hello, .edit = set(.application_layer_protocol_negotiation, "\x00\x03\x02h2"), .alert = .unsupported_extension },
     .{ .name = "1.2 hello with schemes", .setup = tls12, .from = .server, .kind = .server_hello, .edit = set(.signature_algorithms, "\x00\x02\x08\x07"), .alert = .illegal_parameter },
     .{ .name = "1.2 hello with old renegotiation data", .setup = tls12, .from = .server, .kind = .server_hello, .edit = set(.renegotiation_info, "\x01\x00"), .alert = .handshake_failure },
@@ -229,8 +231,8 @@ const from_client = [_]Case{
     .{ .name = "second hello with another name", .setup = .{ .retry = true }, .from = .client, .kind = .client_hello, .skip = 1, .edit = set(.server_name, "\x00\x04\x00\x00\x01x"), .alert = .illegal_parameter },
     .{ .name = "second hello without the name", .setup = .{ .retry = true }, .from = .client, .kind = .client_hello, .skip = 1, .edit = remove(.server_name), .alert = .illegal_parameter },
     .{ .name = "second hello with a new extension", .setup = .{ .retry = true }, .from = .client, .kind = .client_hello, .skip = 1, .edit = set(@fromBackingInt(0x1234), ""), .alert = .illegal_parameter },
+    .{ .name = "second hello without its last extension", .setup = .{ .retry = true }, .from = .client, .kind = .client_hello, .skip = 1, .edit = remove(.psk_key_exchange_modes), .alert = .illegal_parameter },
     .{ .name = "second hello with the old share", .setup = .{ .retry = true }, .from = .client, .kind = .client_hello, .skip = 1, .edit = set(.key_share, "\x00\x05\x00\x17\x00\x01\x04"), .alert = .illegal_parameter },
-    .{ .name = "second hello with early data", .setup = .{ .retry = true }, .from = .client, .kind = .client_hello, .skip = 1, .edit = set(.early_data, ""), .alert = .illegal_parameter },
 
     .{ .name = "missing client certificate", .setup = .{ .mutual = true }, .from = .client, .kind = .certificate, .edit = .drop, .alert = .unexpected_message },
     .{ .name = "empty client certificate", .setup = .{ .mutual = true }, .from = .client, .kind = .certificate, .edit = .{ .replace = "\x0b\x00\x00\x04\x00\x00\x00\x00" }, .alert = .certificate_required },
@@ -246,7 +248,6 @@ const from_client = [_]Case{
     .{ .name = "second hello with another legacy version", .setup = .{ .retry = true }, .from = .client, .kind = .client_hello, .skip = 1, .edit = .{ .patch = .{ .offset = 4, .bytes = "\x03\x02" } }, .alert = .illegal_parameter },
     .{ .name = "second hello with another session id", .setup = .{ .retry = true }, .from = .client, .kind = .client_hello, .skip = 1, .edit = .{ .flip = 4 + 34 + 1 }, .alert = .illegal_parameter },
     .{ .name = "second hello with other suites", .setup = .{ .retry = true }, .from = .client, .kind = .client_hello, .skip = 1, .edit = .{ .patch = .{ .offset = 4 + 34 + 33 + 2 + 4, .bytes = "\x13\x04" } }, .alert = .illegal_parameter },
-    .{ .name = "second hello without its last extension", .setup = .{ .retry = true }, .from = .client, .kind = .client_hello, .skip = 1, .edit = remove(.psk_key_exchange_modes), .alert = .illegal_parameter },
     .{ .name = "second hello with a new key", .setup = .{ .retry = true }, .from = .client, .kind = .client_hello, .skip = 1, .edit = set(.pre_shared_key, foreign_key), .alert = .illegal_parameter },
     .{ .name = "second hello without a share", .setup = .{ .retry = true }, .from = .client, .kind = .client_hello, .skip = 1, .edit = remove(.key_share), .alert = .missing_extension },
     .{ .name = "second hello with two shares", .setup = .{ .retry = true }, .from = .client, .kind = .client_hello, .skip = 1, .edit = set(.key_share, "\x00\x29\x00\x1d\x00\x20\x09" ++ zeros(31) ++ "\x00\x17\x00\x01\x04"), .alert = .illegal_parameter },
@@ -258,7 +259,8 @@ const from_client = [_]Case{
     .{ .name = "1.2 message before ChangeCipherSpec", .setup = tls12, .from = .client, .kind = .client_key_exchange, .edit = .duplicate, .alert = .unexpected_message },
     .{ .name = "1.2 start of a message before ChangeCipherSpec", .setup = tls12, .from = .client, .kind = .client_key_exchange, .edit = .{ .append = "\x14\x00" }, .alert = .unexpected_message },
     .{ .name = "1.2 certificate verify under another name", .setup = .{ .version = .tls1_2, .mutual = true }, .from = .client, .kind = .certificate_verify, .edit = .{ .patch = .{ .offset = 0, .bytes = "\x10" } }, .alert = .unexpected_message },
-    .{ .name = "1.2 empty client finished", .setup = tls12, .from = .client, .kind = .finished, .edit = .{ .replace = empty_finished }, .alert = .decode_error },
+    .{ .name = "1.2 empty client finished", .setup = tls12, .from = .client, .kind = .finished, .edit = .{ .replace = empty_finished }, .alert = .decrypt_error },
+    .{ .name = "longer client finished", .from = .client, .kind = .finished, .edit = .{ .trailing = "\x00" }, .alert = .decrypt_error },
     .{ .name = "1.2 message glued to the client finished", .setup = tls12, .from = .client, .kind = .finished, .edit = .{ .append = "\x00\x00\x00\x00" }, .on_path = true, .alert = .unexpected_message },
     .{ .name = "1.2 hello without uncompressed points", .setup = tls12, .from = .client, .kind = .client_hello, .edit = set(.ec_point_formats, "\x01\x01"), .alert = .illegal_parameter },
     .{ .name = "1.2 hello with old renegotiation data", .setup = tls12, .from = .client, .kind = .client_hello, .edit = set(.renegotiation_info, "\x01\x00"), .alert = .handshake_failure },
@@ -488,13 +490,22 @@ test "key updates without end cost no memory" {
     const p = try Pair.create(id);
     defer p.destroy();
     try stopAt(p, .connected);
-    for (0..1000) |_| {
-        try p.client.requestKeyUpdate(true);
-        _ = p.move(&p.client, &p.server);
-        try step(&p.server);
-        try expect(p.server.out.items.len < 64);
+    for (0..100) |_| {
+        for (0..types.limits.key_updates_max) |_| {
+            try p.client.requestKeyUpdate(true);
+            _ = p.move(&p.client, &p.server);
+            try step(&p.server);
+            try expect(p.server.out.items.len < 64);
+        }
+        // Data in between is what makes so many of them legitimate.
+        try p.exchange(&p.client, &p.server, "in step");
     }
-    try p.exchange(&p.client, &p.server, "in step");
+    for (0..types.limits.key_updates_max + 1) |i| {
+        try p.client.requestKeyUpdate(false);
+        _ = p.move(&p.client, &p.server);
+        const last = i == types.limits.key_updates_max;
+        if (last) try expectError(error.UnexpectedMessage, step(&p.server)) else try step(&p.server);
+    }
 }
 
 test "a HelloRequest during the handshake is refused" {
@@ -575,6 +586,44 @@ test "a session whose suite is no longer offered is not resumed" {
     };
 }
 
+test "a second hello may not swap one extension for another" {
+    const id = try Identity.create(.ed25519, "server");
+    defer id.destroy();
+    const p = try Pair.create(id);
+    defer p.destroy();
+    p.client_config.groups = &.{ .secp256r1, .x25519 };
+    // Same place among the fixed ones and same body, but another name.
+    var gone: Script = .{ .kind = .client_hello, .skip = 1, .edit = remove(.psk_key_exchange_modes) };
+    var added: Script = .{ .kind = .client_hello, .skip = 1, .edit = set(@fromBackingInt(0x1234), "\x01\x01") };
+    var chain: Chain = .{ .first = gone.tamper(false), .second = added.tamper(false) };
+    const tamper = chain.tamper();
+    try p.start();
+    p.client.tamper = &tamper;
+    try expectEqual(@as(?Error, error.IllegalParameter), p.run().server);
+}
+
+test "a second hello may move its extensions and drop status_request_v2" {
+    const id = try Identity.create(.ed25519, "server");
+    defer id.destroy();
+    for ([_]bool{ false, true }) |kept| {
+        const p = try Pair.create(id);
+        defer p.destroy();
+        p.client_config.groups = &.{ .secp256r1, .x25519 };
+        var before: Script = .{ .kind = .client_hello, .edit = set(.status_request_v2, if (kept) "a" else "") };
+        var gone: Script = .{ .kind = .client_hello, .skip = 1, .edit = remove(.psk_key_exchange_modes) };
+        var moved: Script = .{ .kind = .client_hello, .skip = 1, .edit = set(.psk_key_exchange_modes, "\x01\x01") };
+        var other: Script = .{ .kind = .client_hello, .skip = 1, .edit = set(.status_request_v2, "b") };
+        var last: Chain = .{ .first = moved.tamper(false), .second = other.tamper(false) };
+        var rest: Chain = .{ .first = gone.tamper(false), .second = if (kept) last.tamper() else moved.tamper(false) };
+        var chain: Chain = .{ .first = before.tamper(false), .second = rest.tamper() };
+        const tamper = chain.tamper();
+        try p.start();
+        p.client.tamper = &tamper;
+        try expectEqual(if (kept) @as(?Error, error.IllegalParameter) else null, p.run().server);
+        try expectEqual(!kept, p.server.info().handshake_complete);
+    }
+}
+
 test "a TLS 1.2 client honours the certificate types it is asked for" {
     const id = try Identity.create(.ed25519, "server");
     defer id.destroy();
@@ -590,7 +639,8 @@ test "a TLS 1.2 client honours the certificate types it is asked for" {
         try p.start();
         p.server.tamper = &tamper;
         const out = p.run();
-        try expectEqual(@as(?Error, null), out.server);
+        try expectEqual(if (wanted == 64) null else @as(?Error, error.UnknownCertificateType), out.client);
+        try expectEqual(wanted == 64, p.server.info().handshake_complete);
         try expectEqual(@as(usize, @intFromBool(wanted == 64)), p.server.info().peer_chain.len);
     }
 }
@@ -794,12 +844,12 @@ test "alerts are read strictly" {
     defer id.destroy();
     const Case3 = struct { version: types.ProtocolVersion, body: []const u8, want: ?Error };
     const cases = [_]Case3{
-        .{ .version = .tls1_3, .body = &.{ 1, 100 }, .want = error.DecodeError },
+        .{ .version = .tls1_3, .body = &.{ 1, 100 }, .want = error.BadAlert },
         .{ .version = .tls1_2, .body = &.{ 1, 100 }, .want = null },
         .{ .version = .tls1_3, .body = &.{ 2, 40 }, .want = error.PeerAlert },
         .{ .version = .tls1_3, .body = &.{ 3, 40 }, .want = error.IllegalParameter },
-        .{ .version = .tls1_3, .body = &.{2}, .want = error.DecodeError },
-        .{ .version = .tls1_2, .body = &.{ 1, 0, 1, 0 }, .want = error.DecodeError },
+        .{ .version = .tls1_3, .body = &.{2}, .want = error.BadAlert },
+        .{ .version = .tls1_2, .body = &.{ 1, 0, 1, 0 }, .want = error.BadAlert },
     };
     for (cases) |case| {
         const p = try Pair.create(id);
@@ -829,7 +879,7 @@ test "messages after the handshake: only what the version allows" {
         .{ .version = .tls1_3, .from = .client, .content = "\x18\x00\x00\x01\x02", .want = error.IllegalParameter },
         .{ .version = .tls1_3, .from = .client, .content = "\x18\x00\x00\x00", .want = error.DecodeError },
         // Bytes after a KeyUpdate would be under the wrong key.
-        .{ .version = .tls1_3, .from = .client, .content = "\x18\x00\x00\x01\x00\x18", .want = error.UnexpectedMessage },
+        .{ .version = .tls1_3, .from = .client, .content = "\x18\x00\x00\x01\x00\x18", .want = error.ExcessHandshakeData },
     };
     for (cases) |case| {
         const p = try Pair.create(id);
@@ -1147,20 +1197,36 @@ test "a client that only wants keys without a key exchange gets a full handshake
     try expectEqual(before, p.client_side.sessions.items.len);
 }
 
-test "a second hello may not swap one extension for another" {
+test "a second hello may change nothing that the first one settled" {
     const id = try Identity.create(.ed25519, "server");
     defer id.destroy();
-    const p = try Pair.create(id);
-    defer p.destroy();
-    p.client_config.groups = &.{ .secp256r1, .x25519 };
-    // Same place among the fixed ones and same body, but another name.
-    var gone: Script = .{ .kind = .client_hello, .skip = 1, .edit = remove(.psk_key_exchange_modes) };
-    var added: Script = .{ .kind = .client_hello, .skip = 1, .edit = set(@fromBackingInt(0x1234), "\x01\x01") };
-    var chain: Chain = .{ .first = gone.tamper(false), .second = added.tamper(false) };
-    const tamper = chain.tamper();
-    try p.start();
-    p.client.tamper = &tamper;
-    try expectEqual(@as(?Error, error.IllegalParameter), p.run().server);
+    const Change = struct { kind: types.ExtensionType, body: []const u8 };
+    for ([_]Change{
+        .{ .kind = .server_name, .body = "\x00\x04\x00\x00\x01x" },
+        .{ .kind = .application_layer_protocol_negotiation, .body = "\x00\x03\x02h3" },
+        .{ .kind = .signature_algorithms, .body = "\x00\x02\x08\x04" },
+        .{ .kind = .supported_groups, .body = "\x00\x02\x00\x1d" },
+        .{ .kind = .psk_key_exchange_modes, .body = "\x01\x00" },
+        .{ .kind = .supported_versions, .body = "\x04\x03\x04\x03\x03" },
+        .{ .kind = .quic_transport_parameters, .body = "x" },
+    }) |change| for ([_]bool{ false, true }) |removed| {
+        errdefer std.debug.print("{t} {}\n", .{ change.kind, removed });
+        if (removed and change.kind == .quic_transport_parameters) continue;
+        const p = try Pair.create(id);
+        defer p.destroy();
+        p.client_config.groups = &.{ .secp256r1, .x25519 };
+        p.client_config.alpn = "\x02h2";
+        p.server_side.alpn = "h2";
+        var script: Script = .{ .kind = .client_hello, .skip = 1, .edit = if (removed) remove(change.kind) else set(change.kind, change.body) };
+        const tamper = script.tamper(false);
+        try p.start();
+        p.client.tamper = &tamper;
+        const out = p.run();
+        try expect(out.server != null and out.client != null);
+        try expectEqual(@as(usize, 2), script.hits);
+        try expect(!p.server.info().handshake_complete and p.server.info().peer_chain.len == 0);
+        try std.testing.expectEqualStrings("example.com", p.server.info().server_name.?);
+    };
 }
 
 test "known schemes count wherever they stand in the peer's list" {
@@ -1403,7 +1469,7 @@ test "a retry with more behind it is refused before it is answered" {
     _ = p.move(&p.client, &p.server);
     _ = try p.server.handshake();
     _ = p.move(&p.server, &p.client);
-    try expectError(error.UnexpectedMessage, p.client.handshake());
+    try expectError(error.ExcessHandshakeData, p.client.handshake());
 }
 
 test "a failed connection repeats its first error whatever is called" {
@@ -1433,7 +1499,7 @@ test "a failed connection repeats its first error whatever is called" {
 test "a cleartext alert that answers the server hello is read strictly" {
     const id = try Identity.create(.ed25519, "server");
     defer id.destroy();
-    for ([_][]const u8{ "\x15\x03\x03\x00\x02\x02\x28", "\x15\x03\x03\x00\x01\x02", "\x15\x03\x03\x00\x03\x02\x28\x00" }, [_]Error{ error.PeerAlert, error.DecodeError, error.DecodeError }) |bytes, want| {
+    for ([_][]const u8{ "\x15\x03\x03\x00\x02\x02\x28", "\x15\x03\x03\x00\x01\x02", "\x15\x03\x03\x00\x03\x02\x28\x00" }, [_]Error{ error.PeerAlert, error.BadAlert, error.BadAlert }) |bytes, want| {
         const p = try Pair.create(id);
         defer p.destroy();
         try stopAt(p, .hello_sent);

@@ -128,6 +128,7 @@ pub const table = .{
     .{ "SSL_read", read },
     .{ "SSL_write", write },
     .{ "SSL_shutdown", shutdown },
+    .{ "SSL_key_update", keyUpdate },
     .{ "SSL_send_fatal_alert", sendFatalAlert },
     .{ "SSL_get_error", getError },
     .{ "SSL_get_shutdown", getShutdown },
@@ -554,6 +555,10 @@ fn shutdown(ssl: ?*c.SSL) callconv(.c) c_int {
     return Ssl.from(ssl).shutdown();
 }
 
+fn keyUpdate(ssl: ?*c.SSL, request: c_int) callconv(.c) c_int {
+    return Ssl.from(ssl).keyUpdate(request);
+}
+
 fn sendFatalAlert(ssl: ?*c.SSL, alert: u8) callconv(.c) c_int {
     return Ssl.from(ssl).sendFatalAlert(alert);
 }
@@ -661,7 +666,8 @@ fn setHostName(pointer: ?*c.SSL, text: [*c]const u8) callconv(.c) c_int {
 }
 
 fn setVerifyHost(ssl: ?*c.SSL, name: [*c]const u8) callconv(.c) c_int {
-    return c.X509_VERIFY_PARAM_set1_host(Ssl.from(ssl).parameters, name, span(name).len);
+    if (c.X509_VERIFY_PARAM_set1_host(Ssl.from(ssl).parameters, name, span(name).len) != 1) return 0;
+    return @intFromBool(Ssl.from(ssl).setIdentity(span(name)));
 }
 
 fn setGroups(ssl: ?*c.SSL, text: [*c]const u8) callconv(.c) c_int {
@@ -679,7 +685,7 @@ fn setVerify(ssl: ?*c.SSL, mode: c_int, callback: context.VerifyCallback) callco
 }
 
 fn verifyResult(ssl: ?*const c.SSL) callconv(.c) c_long {
-    return if (Ssl.from(ssl).has_session) Ssl.from(ssl).verify_result else c.X509_V_ERR_INVALID_CALL;
+    return Ssl.from(ssl).verifyResult();
 }
 
 fn peerCertificate(ssl: ?*const c.SSL) callconv(.c) ?*c.X509 {

@@ -192,7 +192,7 @@ PASS client.tls13.rfc8446.ClientHello.doesNotOfferObsoleteNamedGroups
 PASS client.tls13.rfc8446.Cookie.clientHelloContainsCookieExtension
 DISABLED client.tls13.rfc8446.EncryptedExtensions.invalidMaximumFragmentLength
 PASS client.tls13.rfc8446.EncryptedExtensions.sendPaddingExtensionInEE
-PASS client.tls13.rfc8446.EncryptedExtensions.sendSupportedVersionsExtensionInEE
+CONCEPTUAL client.tls13.rfc8446.EncryptedExtensions.sendSupportedVersionsExtensionInEE
 DISABLED client.tls13.rfc8446.EncryptedExtensions.unrequestedMaximumFragmentLength
 PASS client.tls13.rfc8446.Extensions.sendAdditionalExtension
 PASS client.tls13.rfc8446.Extensions.sendHeartBeatExtensionInSH

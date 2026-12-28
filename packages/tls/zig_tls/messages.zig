@@ -179,7 +179,7 @@ pub const PskOffer = struct {
     fn read(r: *Reader) Error!PskOffer {
         const identities = try r.vectorMin(u16, 7);
         const before = r.rest.len;
-        const binders = try r.vectorMin(u16, 33);
+        const binders = try r.vectorMin(u16, 1);
         const offer: PskOffer = .{ .identities = identities, .binders = binders, .binders_length = before - r.rest.len };
         var ids = Reader.init(identities);
         var macs = Reader.init(binders);
@@ -188,10 +188,11 @@ pub const PskOffer = struct {
             _ = try ids.int(u32);
             // RFC 8446 section 4.2.11: one binder for each identity.
             if (macs.empty()) return error.IllegalParameter;
-            _ = try macs.vectorMin(u8, 32);
+            // One of a wrong length fails its check, like any wrong binder.
+            _ = try macs.vector(u8);
         }
         if (!macs.empty()) {
-            while (!macs.empty()) _ = try macs.vectorMin(u8, 32);
+            while (!macs.empty()) _ = try macs.vector(u8);
             return error.IllegalParameter;
         }
         return offer;
