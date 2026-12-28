@@ -14,6 +14,11 @@ pub const transport_params = @import("transport_params.zig");
 pub const cid = @import("cid.zig");
 pub const token = @import("token.zig");
 pub const reassembly = @import("reassembly.zig");
+pub const send_buffer = @import("send_buffer.zig");
+pub const stream = @import("stream.zig");
+pub const recovery = @import("recovery.zig");
+pub const amplification = @import("amplification.zig");
+pub const connection = @import("connection.zig");
 
 test {
     _ = types;
@@ -29,6 +34,12 @@ test {
     _ = cid;
     _ = token;
     _ = reassembly;
+    _ = send_buffer;
+    _ = stream;
+    _ = recovery;
+    _ = amplification;
+    _ = connection;
+    _ = @import("connection_test.zig");
     _ = @import("vectors_test.zig");
     _ = @import("fuzz_test.zig");
 }

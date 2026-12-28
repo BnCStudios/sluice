@@ -66,6 +66,44 @@ pub fn RangeSet(comptime capacity: usize) type {
             s.len = start + kept;
         }
 
+        /// Like `insert`, but without room it joins the range to its nearer
+        /// neighbor. The set then also covers what lies between them.
+        pub fn insertLoose(s: *Self, smallest: u64, largest: u64) void {
+            s.insert(smallest, largest) catch {
+                const i = s.find(smallest);
+                const below = if (i > 0) smallest - s.items[i - 1].largest else std.math.maxInt(u64);
+                const above = if (i < s.len) s.items[i].smallest - largest else std.math.maxInt(u64);
+                if (below <= above) s.items[i - 1].largest = largest else s.items[i].smallest = smallest;
+            };
+        }
+
+        /// Removes a range. If that would split a range and there is no room
+        /// for the second part, that range stays whole.
+        pub fn removeLoose(s: *Self, smallest: u64, largest: u64) void {
+            assert(smallest <= largest);
+            const i = s.find(smallest);
+            if (i == s.len) return;
+            var end = i;
+            var first = i;
+            const range = s.items[i];
+            if (range.smallest < smallest) {
+                if (range.largest > largest) {
+                    if (s.len == capacity) return;
+                    @memmove(s.items[i + 1 .. s.len + 1], s.items[i..s.len]);
+                    s.len += 1;
+                    s.items[i].largest = smallest - 1;
+                    s.items[i + 1].smallest = largest + 1;
+                    return;
+                }
+                s.items[i].largest = smallest - 1;
+                first += 1;
+                end += 1;
+            }
+            while (end < s.len and s.items[end].largest <= largest) end += 1;
+            s.removeFrom(first, end);
+            if (first < s.len and s.items[first].smallest <= largest) s.items[first].smallest = largest + 1;
+        }
+
         /// Removes the lowest range.
         pub fn removeFirst(s: *Self) Range {
             const first = s.items[0];
@@ -105,6 +143,37 @@ test "ranges agree with a plain set of flags" {
                 }
             }
             for (flags, 0..) |flag, value| try std.testing.expectEqual(flag, set.contains(value));
+            for (set.slice(), 0..) |range, i| {
+                try std.testing.expect(range.smallest <= range.largest);
+                if (i > 0) try std.testing.expect(set.items[i - 1].largest + 1 < range.smallest);
+            }
+        }
+    }
+}
+
+test "loose operations never forget what they should cover" {
+    var prng: std.Random.DefaultPrng = .init(7);
+    const random = prng.random();
+    for (0..2000) |_| {
+        var set: RangeSet(4) = .{};
+        // What the set must have, and what it may have.
+        var must: u64 = 0;
+        for (0..24) |_| {
+            const low = random.uintLessThan(u6, 60);
+            const high = low + random.uintAtMost(u6, 3);
+            const bits = (@as(u64, 2) << high) - (@as(u64, 1) << low);
+            if (random.boolean()) {
+                set.insertLoose(low, high);
+                must |= bits;
+            } else {
+                const full = set.len == 4;
+                set.removeLoose(low, high);
+                must &= ~bits;
+                if (!full) for (low..high + 1) |value| try std.testing.expect(!set.contains(value));
+            }
+            for (0..64) |value| {
+                if (must >> @intCast(value) & 1 != 0) try std.testing.expect(set.contains(value));
+            }
             for (set.slice(), 0..) |range, i| {
                 try std.testing.expect(range.smallest <= range.largest);
                 if (i > 0) try std.testing.expect(set.items[i - 1].largest + 1 < range.smallest);
