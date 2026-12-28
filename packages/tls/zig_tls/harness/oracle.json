@@ -1,0 +1,962 @@
+{
+  "zig": [
+    {
+      "reason": "SSL_shutdown must not cut off a write that is still pending: the Zig backend reports a bad retry and changes nothing. libssl marks the sending side closed, after which the write cannot finish.",
+      "difference": [
+        "-0 shutdown, 0 leave -> -1 SYSCALL pending=0 more=0 shutdown=1",
+        "-0 shutdown, all leave -> -1 SSL BAD_WRITE_RETRY pending=0 more=0 shutdown=1",
+        "-0 write 1000, all leave -> -1 SSL PROTOCOL_IS_SHUTDOWN pending=0 more=0 shutdown=1",
+        "-0 shutdown, all leave -> -1 SSL BAD_WRITE_RETRY pending=0 more=0 shutdown=1",
+        "-0 peer read 0 -> -1 WANT_READ",
+        "+0 shutdown, 0 leave -> -1 SSL BAD_WRITE_RETRY pending=0 more=0 shutdown=0",
+        "+0 shutdown, all leave -> -1 SSL BAD_WRITE_RETRY pending=0 more=0 shutdown=0",
+        "+0 write 1000, all leave -> 1000 pending=0 more=0 shutdown=0",
+        "+0 shutdown, all leave -> 0 SYSCALL pending=0 more=0 shutdown=1",
+        "+0 peer read 1000 -> 0 ZERO_RETURN"
+      ],
+      "cases": [
+        "io/tls12/client/fixed/shutdown_during_write",
+        "io/tls12/server/fixed/shutdown_during_write",
+        "io/tls13/client/fixed/shutdown_during_write",
+        "io/tls13/server/fixed/shutdown_during_write"
+      ]
+    },
+    {
+      "reason": "Our own fatal alert ends the connection, so the Zig backend refuses to read after it; libssl still delivers what arrives.",
+      "difference": [
+        "-0 read 1, all arrive -> 1 pending=2 more=1 shutdown=0",
+        "-0 write 10, all leave -> -1 SSL PROTOCOL_IS_SHUTDOWN pending=2 more=1 shutdown=0",
+        "-0 shutdown, all leave -> -1 SSL PROTOCOL_IS_SHUTDOWN pending=2 more=1 shutdown=0",
+        "+0 read 1, all arrive -> -1 SSL PROTOCOL_IS_SHUTDOWN pending=0 more=0 shutdown=0",
+        "+0 write 10, all leave -> -1 SSL PROTOCOL_IS_SHUTDOWN pending=0 more=0 shutdown=0",
+        "+0 shutdown, all leave -> -1 SSL PROTOCOL_IS_SHUTDOWN pending=0 more=0 shutdown=0"
+      ],
+      "cases": [
+        "io/tls12/client/fixed/alert_then_calls",
+        "io/tls12/client/fixed/alert_blocked",
+        "io/tls12/server/fixed/alert_then_calls",
+        "io/tls12/server/fixed/alert_blocked",
+        "io/tls13/client/fixed/alert_then_calls",
+        "io/tls13/client/fixed/alert_blocked",
+        "io/tls13/server/fixed/alert_then_calls",
+        "io/tls13/server/fixed/alert_blocked"
+      ]
+    },
+    {
+      "reason": "A fatal alert ends the connection, so the Zig backend refuses to write after one; libssl still writes.",
+      "difference": [
+        "-0 write 10, all leave -> 10 pending=0 more=0 shutdown=2",
+        "-0 shutdown, all leave -> 0 SYSCALL pending=0 more=0 shutdown=3",
+        "+0 write 10, all leave -> -1 SSL TLSV1_ALERT_ACCESS_DENIED pending=0 more=0 shutdown=2",
+        "+0 shutdown, all leave -> -1 SSL PROTOCOL_IS_SHUTDOWN pending=0 more=0 shutdown=2"
+      ],
+      "cases": [
+        "io/tls12/client/fixed/alert_from_peer",
+        "io/tls12/server/fixed/alert_from_peer",
+        "io/tls13/client/fixed/alert_from_peer",
+        "io/tls13/server/fixed/alert_from_peer"
+      ]
+    },
+    {
+      "reason": "SSL_shutdown must not cut off a write that is still pending: the Zig backend reports a bad retry and changes nothing. libssl marks the sending side closed, after which the write cannot finish.",
+      "difference": [
+        "-0 shutdown, all leave -> -1 SYSCALL pending=0 more=0 shutdown=1",
+        "-0 read 1, all arrive -> -1 WANT_READ pending=0 more=0 shutdown=1",
+        "+0 shutdown, all leave -> -1 SSL BAD_WRITE_RETRY pending=0 more=0 shutdown=0",
+        "+0 read 1, all arrive -> -1 WANT_READ pending=0 more=0 shutdown=0"
+      ],
+      "cases": [
+        "io/tls12/client/fixed/broken_write",
+        "io/tls12/server/fixed/broken_write",
+        "io/tls13/client/fixed/broken_write",
+        "io/tls13/server/fixed/broken_write"
+      ]
+    },
+    {
+      "reason": "Only the reason code differs; both refuse the input.",
+      "difference": [
+        "--1 SSL APPLICATION_DATA_INSTEAD_OF_HANDSHAKE",
+        "--1 SSL APPLICATION_DATA_INSTEAD_OF_HANDSHAKE",
+        "+-1 SSL UNEXPECTED_MESSAGE",
+        "+-1 SSL UNEXPECTED_MESSAGE"
+      ],
+      "cases": [
+        "io/noise/client/application-data"
+      ]
+    },
+    {
+      "reason": "Handshake records must not be empty (RFC 8446 section 5.1). libssl skips one and then finds the end of the input.",
+      "difference": [
+        "-0 SYSCALL",
+        "-0 SYSCALL",
+        "+-1 SSL UNEXPECTED_MESSAGE",
+        "+-1 SSL UNEXPECTED_MESSAGE"
+      ],
+      "cases": [
+        "io/noise/client/empty-record",
+        "io/noise/server/empty-record"
+      ]
+    },
+    {
+      "reason": "Only the reason code differs; both refuse the input.",
+      "difference": [
+        "--1 SSL DECODE_ERROR",
+        "--1 SSL DECODE_ERROR",
+        "+-1 SSL WRONG_VERSION_NUMBER",
+        "+-1 SSL WRONG_VERSION_NUMBER"
+      ],
+      "cases": [
+        "io/noise/server/sslv2"
+      ]
+    },
+    {
+      "reason": "Only the reason code differs; both refuse the input.",
+      "difference": [
+        "--1 SSL UNEXPECTED_RECORD",
+        "--1 SSL UNEXPECTED_RECORD",
+        "+-1 SSL UNEXPECTED_MESSAGE",
+        "+-1 SSL UNEXPECTED_MESSAGE"
+      ],
+      "cases": [
+        "io/noise/server/application-data"
+      ]
+    },
+    {
+      "reason": "The ticket's client showed no certificate, which the server now requires. libssl resumes anyway; the Zig backend does the whole handshake and asks for one.",
+      "difference": [
+        "-client handshake 1",
+        "-client peer=server-one verdict=0 resumed=1",
+        "-client read 1",
+        "-server handshake 1",
+        "-server peer=none verdict=0 resumed=1",
+        "-server read 1",
+        "+client handshake -1 SSL SSLV3_ALERT_HANDSHAKE_FAILURE",
+        "+server handshake -1 SSL PEER_DID_NOT_RETURN_A_CERTIFICATE"
+      ],
+      "cases": [
+        "swap/tls12/between/in_place/none-to-require/nobody",
+        "swap/tls12/between/in_place/request-to-require/nobody",
+        "swap/tls12/between/another_context/none-to-require/nobody",
+        "swap/tls12/between/another_context/request-to-require/nobody",
+        "swap/tls12/between/by_name/none-to-require/nobody",
+        "swap/tls12/between/by_name/request-to-require/nobody"
+      ]
+    },
+    {
+      "reason": "The ticket's client showed no certificate, which the server now requires. libssl resumes anyway; the Zig backend does the whole handshake and asks for one.",
+      "difference": [
+        "-client peer=server-one verdict=0 resumed=1",
+        "+client peer=server-one verdict=0 resumed=0",
+        "-server peer=none verdict=0 resumed=1",
+        "+server peer=client-one verdict=0 resumed=0"
+      ],
+      "cases": [
+        "swap/tls12/between/in_place/none-to-require/one",
+        "swap/tls12/between/another_context/none-to-require/one",
+        "swap/tls12/between/by_name/none-to-require/one",
+        "swap/tls13/between/in_place/none-to-require/one",
+        "swap/tls13/between/another_context/none-to-require/one",
+        "swap/tls13/between/by_name/none-to-require/one"
+      ]
+    },
+    {
+      "reason": "The ticket's client showed no certificate, which the server now requires. libssl resumes anyway; the Zig backend does the whole handshake and asks for one.",
+      "difference": [
+        "-client handshake 1",
+        "-client peer=server-one verdict=0 resumed=1",
+        "-client read 1",
+        "-server handshake 1",
+        "-server peer=none verdict=0 resumed=1",
+        "-server read 1",
+        "+client handshake -1 SSL TLSV1_ALERT_UNKNOWN_CA",
+        "+server handshake -1 SSL CERTIFICATE_VERIFY_FAILED"
+      ],
+      "cases": [
+        "swap/tls12/between/in_place/none-to-require/two",
+        "swap/tls12/between/another_context/none-to-require/two",
+        "swap/tls12/between/by_name/none-to-require/two"
+      ]
+    },
+    {
+      "reason": "The Zig backend resumes only for the server name of the first connection (RFC 6066 section 3); libssl does not compare them.",
+      "difference": [
+        "-client peer=server-one verdict=0 resumed=1",
+        "+client peer=server-one verdict=0 resumed=0",
+        "-server peer=client-one verdict=0 resumed=1",
+        "+server peer=client-one verdict=0 resumed=0"
+      ],
+      "cases": [
+        "swap/tls12/between/in_place/host/one",
+        "swap/tls12/between/another_context/host/one",
+        "swap/tls12/between/by_name/host/one",
+        "swap/tls12/after_hello_resuming/in_place/host/one",
+        "swap/tls12/after_hello_resuming/another_context/host/one",
+        "swap/tls12/after_hello_resuming/by_name/host/one",
+        "swap/tls12/after_hello_resuming/by_name/everything/one",
+        "swap/tls13/between/in_place/host/one",
+        "swap/tls13/between/another_context/host/one",
+        "swap/tls13/between/by_name/host/one",
+        "swap/tls13/after_hello_resuming/in_place/host/one",
+        "swap/tls13/after_hello_resuming/another_context/host/one",
+        "swap/tls13/after_hello_resuming/by_name/host/one",
+        "swap/tls13/after_hello_resuming/by_name/everything/one",
+        "swap/tls13/after_retry_resuming/in_place/host/one",
+        "swap/tls13/after_retry_resuming/another_context/host/one",
+        "swap/tls13/after_retry_resuming/by_name/host/one",
+        "swap/tls13/after_retry_resuming/by_name/everything/one"
+      ]
+    },
+    {
+      "reason": "The new context requires a client certificate after the server's flight went out. The Zig backend refuses a client that has shown none; libssl lets it in.",
+      "difference": [
+        "-client handshake 1",
+        "-client peer=server-one verdict=0 resumed=0",
+        "-client read 1",
+        "-server handshake 1",
+        "-server peer=none verdict=0 resumed=0",
+        "-server read 1",
+        "+client handshake -1 SSL SSLV3_ALERT_HANDSHAKE_FAILURE",
+        "+server handshake -1 SSL PEER_DID_NOT_RETURN_A_CERTIFICATE"
+      ],
+      "cases": [
+        "swap/tls12/after_hello/another_context/none-to-require/nobody",
+        "swap/tls12/after_hello/another_context/none-to-require/one",
+        "swap/tls12/after_hello/another_context/none-to-require/two"
+      ]
+    },
+    {
+      "reason": "The Zig backend resumes only for the server name of the first connection (RFC 6066 section 3); libssl does not compare them.",
+      "difference": [
+        "-client handshake 1",
+        "-client peer=server-one verdict=0 resumed=1",
+        "-client read 1",
+        "-server handshake 1",
+        "-server peer=client-one verdict=0 resumed=1",
+        "-server read 1",
+        "+client handshake -1 SSL TLSV1_ALERT_UNKNOWN_CA",
+        "+server handshake -1 SSL CERTIFICATE_VERIFY_FAILED"
+      ],
+      "cases": [
+        "swap/tls12/after_hello_resuming/in_place/everything/one",
+        "swap/tls12/after_hello_resuming/another_context/everything/one"
+      ]
+    },
+    {
+      "reason": "The new context requires a client certificate after the server's flight went out. The Zig backend refuses a client that has shown none; libssl lets it in.",
+      "difference": [
+        "-client read 1",
+        "-server handshake 1",
+        "-server peer=none verdict=0 resumed=1",
+        "-server read 1",
+        "+client read -1 SSL SSLV3_ALERT_HANDSHAKE_FAILURE",
+        "+server handshake -1 SSL PEER_DID_NOT_RETURN_A_CERTIFICATE"
+      ],
+      "cases": [
+        "swap/tls12/after_hello_resuming/another_context/none-to-require/nobody",
+        "swap/tls12/after_hello_resuming/another_context/none-to-require/one",
+        "swap/tls12/after_hello_resuming/another_context/none-to-require/two",
+        "swap/tls12/after_hello_resuming/another_context/request-to-require/nobody"
+      ]
+    },
+    {
+      "reason": "The ticket's client showed no certificate, which the server now requires. libssl resumes anyway; the Zig backend does the whole handshake and asks for one.",
+      "difference": [
+        "-client peer=server-one verdict=0 resumed=1",
+        "-client read 1",
+        "-server handshake 1",
+        "-server peer=none verdict=0 resumed=1",
+        "-server read 1",
+        "+client peer=server-one verdict=0 resumed=0",
+        "+client read -1 SSL TLSV1_ALERT_CERTIFICATE_REQUIRED",
+        "+server handshake -1 SSL PEER_DID_NOT_RETURN_A_CERTIFICATE"
+      ],
+      "cases": [
+        "swap/tls13/between/in_place/none-to-require/nobody",
+        "swap/tls13/between/in_place/request-to-require/nobody",
+        "swap/tls13/between/another_context/none-to-require/nobody",
+        "swap/tls13/between/another_context/request-to-require/nobody",
+        "swap/tls13/between/by_name/none-to-require/nobody",
+        "swap/tls13/between/by_name/request-to-require/nobody"
+      ]
+    },
+    {
+      "reason": "The ticket's client showed no certificate, which the server now requires. libssl resumes anyway; the Zig backend does the whole handshake and asks for one.",
+      "difference": [
+        "-client peer=server-one verdict=0 resumed=1",
+        "-client read 1",
+        "-server handshake 1",
+        "-server peer=none verdict=0 resumed=1",
+        "-server read 1",
+        "+client peer=server-one verdict=0 resumed=0",
+        "+client read -1 SSL TLSV1_ALERT_UNKNOWN_CA",
+        "+server handshake -1 SSL CERTIFICATE_VERIFY_FAILED"
+      ],
+      "cases": [
+        "swap/tls13/between/in_place/none-to-require/two",
+        "swap/tls13/between/another_context/none-to-require/two",
+        "swap/tls13/between/by_name/none-to-require/two"
+      ]
+    },
+    {
+      "reason": "The new context requires a client certificate after the server's flight went out. The Zig backend refuses a client that has shown none; libssl lets it in.",
+      "difference": [
+        "-client read 1",
+        "-server handshake 1",
+        "-server peer=none verdict=0 resumed=0",
+        "-server read 1",
+        "+client read -1 SSL TLSV1_ALERT_CERTIFICATE_REQUIRED",
+        "+server handshake -1 SSL PEER_DID_NOT_RETURN_A_CERTIFICATE"
+      ],
+      "cases": [
+        "swap/tls13/after_hello/another_context/none-to-require/nobody",
+        "swap/tls13/after_hello/another_context/none-to-require/one",
+        "swap/tls13/after_hello/another_context/none-to-require/two"
+      ]
+    },
+    {
+      "reason": "The Zig backend resumes only for the server name of the first connection (RFC 6066 section 3); libssl does not compare them.",
+      "difference": [
+        "-client peer=server-one verdict=0 resumed=1",
+        "-client read 1",
+        "-server handshake 1",
+        "-server peer=client-one verdict=0 resumed=1",
+        "-server read 1",
+        "+client peer=server-one verdict=0 resumed=0",
+        "+client read -1 SSL TLSV1_ALERT_UNKNOWN_CA",
+        "+server handshake -1 SSL CERTIFICATE_VERIFY_FAILED"
+      ],
+      "cases": [
+        "swap/tls13/after_hello_resuming/in_place/everything/one",
+        "swap/tls13/after_hello_resuming/another_context/everything/one",
+        "swap/tls13/after_retry_resuming/in_place/everything/one"
+      ]
+    },
+    {
+      "reason": "The new context requires a client certificate after the server's flight went out. The Zig backend refuses a client that has shown none; libssl lets it in.",
+      "difference": [
+        "-client read 1",
+        "-server handshake 1",
+        "-server peer=none verdict=0 resumed=1",
+        "-server read 1",
+        "+client read -1 SSL TLSV1_ALERT_CERTIFICATE_REQUIRED",
+        "+server handshake -1 SSL PEER_DID_NOT_RETURN_A_CERTIFICATE"
+      ],
+      "cases": [
+        "swap/tls13/after_hello_resuming/another_context/none-to-require/nobody",
+        "swap/tls13/after_hello_resuming/another_context/none-to-require/one",
+        "swap/tls13/after_hello_resuming/another_context/none-to-require/two",
+        "swap/tls13/after_hello_resuming/another_context/request-to-require/nobody"
+      ]
+    },
+    {
+      "reason": "The context changed after the HelloRetryRequest and with it what a client has to prove, so the Zig backend does the whole handshake; libssl resumes under the old terms.",
+      "difference": [
+        "-client peer=server-one verdict=0 resumed=1",
+        "-client read 1",
+        "-server handshake 1",
+        "-server peer=none verdict=0 resumed=1",
+        "-server read 1",
+        "+client peer=server-one verdict=0 resumed=0",
+        "+client read -1 SSL TLSV1_ALERT_CERTIFICATE_REQUIRED",
+        "+server handshake -1 SSL PEER_DID_NOT_RETURN_A_CERTIFICATE"
+      ],
+      "cases": [
+        "swap/tls13/after_retry_resuming/another_context/none-to-require/nobody",
+        "swap/tls13/after_retry_resuming/another_context/request-to-require/nobody"
+      ]
+    },
+    {
+      "reason": "The context changed after the HelloRetryRequest and with it what a client has to prove, so the Zig backend does the whole handshake; libssl resumes under the old terms.",
+      "difference": [
+        "-client peer=server-one verdict=0 resumed=1",
+        "+client peer=server-one verdict=0 resumed=0",
+        "-server peer=none verdict=0 resumed=1",
+        "+server peer=client-one verdict=0 resumed=0"
+      ],
+      "cases": [
+        "swap/tls13/after_retry_resuming/another_context/none-to-require/one"
+      ]
+    },
+    {
+      "reason": "The context changed after the HelloRetryRequest and with it what a client has to prove, so the Zig backend does the whole handshake; libssl resumes under the old terms.",
+      "difference": [
+        "-client peer=server-one verdict=0 resumed=1",
+        "-client read 1",
+        "-server handshake 1",
+        "-server peer=none verdict=0 resumed=1",
+        "-server read 1",
+        "+client peer=server-one verdict=0 resumed=0",
+        "+client read -1 SSL TLSV1_ALERT_UNKNOWN_CA",
+        "+server handshake -1 SSL CERTIFICATE_VERIFY_FAILED"
+      ],
+      "cases": [
+        "swap/tls13/after_retry_resuming/another_context/none-to-require/two"
+      ]
+    },
+    {
+      "reason": "The context changed after the HelloRetryRequest and with it what a client has to prove, so the Zig backend does the whole handshake; libssl resumes under the old terms.",
+      "difference": [
+        "-client peer=server-one verdict=0 resumed=1",
+        "+client peer=server-one verdict=0 resumed=0",
+        "-server peer=client-one verdict=0 resumed=1",
+        "+server peer=client-one verdict=0 resumed=0"
+      ],
+      "cases": [
+        "swap/tls13/after_retry_resuming/another_context/context/one"
+      ]
+    },
+    {
+      "reason": "The context changed after the HelloRetryRequest and with it what a client has to prove, so the Zig backend does the whole handshake; libssl resumes under the old terms.",
+      "difference": [
+        "-client peer=server-one verdict=0 resumed=1",
+        "-client read 1",
+        "-server handshake 1",
+        "-server peer=client-one verdict=0 resumed=1",
+        "-server read 1",
+        "+client peer=server-two verdict=0 resumed=0",
+        "+client read -1 SSL TLSV1_ALERT_UNKNOWN_CA",
+        "+server handshake -1 SSL CERTIFICATE_VERIFY_FAILED"
+      ],
+      "cases": [
+        "swap/tls13/after_retry_resuming/another_context/everything/one"
+      ]
+    },
+    {
+      "reason": "The client does not offer the curve of the ECDSA certificate. libssl sends it regardless and the client fails; the Zig backend goes on to the RSA certificate.",
+      "difference": [
+        "-client handshake -1 SSL BAD_ECC_CERT",
+        "-server handshake -1 SSL SSLV3_ALERT_ILLEGAL_PARAMETER",
+        "+client handshake 1",
+        "+client peer=server-rsa verdict=0 resumed=0",
+        "+client read 1",
+        "+server handshake 1",
+        "+server peer=none verdict=0 resumed=0",
+        "+server read 1",
+        "+suite c02f group 29 scheme 804"
+      ],
+      "cases": [
+        "select/tls12/p256_rsa/suites-0/all/X25519",
+        "select/tls12/p256_rsa/suites-0/all/X25519:P-384",
+        "select/tls12/p256_rsa/suites-0/rsa-first/X25519",
+        "select/tls12/p256_rsa/suites-0/rsa-first/X25519:P-384",
+        "select/tls12/p256_rsa/suites-1/all/X25519",
+        "select/tls12/p256_rsa/suites-1/all/X25519:P-384",
+        "select/tls12/p256_rsa/suites-1/rsa-first/X25519",
+        "select/tls12/p256_rsa/suites-1/rsa-first/X25519:P-384",
+        "select/tls12/rsa_p256/suites-0/all/X25519",
+        "select/tls12/rsa_p256/suites-0/all/X25519:P-384",
+        "select/tls12/rsa_p256/suites-0/rsa-first/X25519",
+        "select/tls12/rsa_p256/suites-0/rsa-first/X25519:P-384",
+        "select/tls12/rsa_p256/suites-1/all/X25519",
+        "select/tls12/rsa_p256/suites-1/all/X25519:P-384",
+        "select/tls12/rsa_p256/suites-1/rsa-first/X25519",
+        "select/tls12/rsa_p256/suites-1/rsa-first/X25519:P-384",
+        "select/tls12/p384_rsa/suites-0/all/X25519",
+        "select/tls12/p384_rsa/suites-0/all/X25519:P-256",
+        "select/tls12/p384_rsa/suites-0/rsa-first/X25519",
+        "select/tls12/p384_rsa/suites-0/rsa-first/X25519:P-256",
+        "select/tls12/p384_rsa/suites-1/all/X25519",
+        "select/tls12/p384_rsa/suites-1/all/X25519:P-256",
+        "select/tls12/p384_rsa/suites-1/rsa-first/X25519",
+        "select/tls12/p384_rsa/suites-1/rsa-first/X25519:P-256",
+        "select/tls12/rsa_p384/suites-0/all/X25519",
+        "select/tls12/rsa_p384/suites-0/all/X25519:P-256",
+        "select/tls12/rsa_p384/suites-0/rsa-first/X25519",
+        "select/tls12/rsa_p384/suites-0/rsa-first/X25519:P-256",
+        "select/tls12/rsa_p384/suites-1/all/X25519",
+        "select/tls12/rsa_p384/suites-1/all/X25519:P-256",
+        "select/tls12/rsa_p384/suites-1/rsa-first/X25519",
+        "select/tls12/rsa_p384/suites-1/rsa-first/X25519:P-256"
+      ]
+    },
+    {
+      "reason": "The client cannot verify ECDSA. libssl settles on the ECDSA suite first and fails; the Zig backend goes on to the RSA certificate.",
+      "difference": [
+        "-client handshake -1 SSL SSLV3_ALERT_HANDSHAKE_FAILURE",
+        "-server handshake -1 SSL NO_COMMON_SIGNATURE_ALGORITHMS",
+        "+client handshake 1",
+        "+client peer=server-rsa verdict=0 resumed=0",
+        "+client read 1",
+        "+server handshake 1",
+        "+server peer=none verdict=0 resumed=0",
+        "+server read 1",
+        "+suite c02f group 29 scheme 804"
+      ],
+      "cases": [
+        "select/tls12/p256_rsa/suites-0/rsa/X25519",
+        "select/tls12/p256_rsa/suites-0/rsa/X25519:P-256",
+        "select/tls12/p256_rsa/suites-0/rsa/X25519:P-384",
+        "select/tls12/p256_rsa/suites-0/rsa/X25519:P-256:P-384",
+        "select/tls12/p256_rsa/suites-1/rsa/X25519",
+        "select/tls12/p256_rsa/suites-1/rsa/X25519:P-256",
+        "select/tls12/p256_rsa/suites-1/rsa/X25519:P-384",
+        "select/tls12/p256_rsa/suites-1/rsa/X25519:P-256:P-384",
+        "select/tls12/rsa_p256/suites-0/rsa/X25519",
+        "select/tls12/rsa_p256/suites-0/rsa/X25519:P-256",
+        "select/tls12/rsa_p256/suites-0/rsa/X25519:P-384",
+        "select/tls12/rsa_p256/suites-0/rsa/X25519:P-256:P-384",
+        "select/tls12/rsa_p256/suites-1/rsa/X25519",
+        "select/tls12/rsa_p256/suites-1/rsa/X25519:P-256",
+        "select/tls12/rsa_p256/suites-1/rsa/X25519:P-384",
+        "select/tls12/rsa_p256/suites-1/rsa/X25519:P-256:P-384",
+        "select/tls12/p384_rsa/suites-0/rsa/X25519",
+        "select/tls12/p384_rsa/suites-0/rsa/X25519:P-256",
+        "select/tls12/p384_rsa/suites-0/rsa/X25519:P-384",
+        "select/tls12/p384_rsa/suites-0/rsa/X25519:P-256:P-384",
+        "select/tls12/p384_rsa/suites-1/rsa/X25519",
+        "select/tls12/p384_rsa/suites-1/rsa/X25519:P-256",
+        "select/tls12/p384_rsa/suites-1/rsa/X25519:P-384",
+        "select/tls12/p384_rsa/suites-1/rsa/X25519:P-256:P-384",
+        "select/tls12/rsa_p384/suites-0/rsa/X25519",
+        "select/tls12/rsa_p384/suites-0/rsa/X25519:P-256",
+        "select/tls12/rsa_p384/suites-0/rsa/X25519:P-384",
+        "select/tls12/rsa_p384/suites-0/rsa/X25519:P-256:P-384",
+        "select/tls12/rsa_p384/suites-1/rsa/X25519",
+        "select/tls12/rsa_p384/suites-1/rsa/X25519:P-256",
+        "select/tls12/rsa_p384/suites-1/rsa/X25519:P-384",
+        "select/tls12/rsa_p384/suites-1/rsa/X25519:P-256:P-384"
+      ]
+    },
+    {
+      "reason": "The client cannot verify ECDSA. libssl settles on the ECDSA suite first and fails; the Zig backend goes on to the RSA certificate.",
+      "difference": [
+        "-client handshake -1 SSL SSLV3_ALERT_HANDSHAKE_FAILURE",
+        "-server handshake -1 SSL NO_COMMON_SIGNATURE_ALGORITHMS",
+        "+client handshake 1",
+        "+client peer=server-rsa verdict=0 resumed=0",
+        "+client read 1",
+        "+server handshake 1",
+        "+server peer=none verdict=0 resumed=0",
+        "+server read 1",
+        "+suite c02f group 29 scheme 401"
+      ],
+      "cases": [
+        "select/tls12/p256_rsa/suites-0/pkcs1/X25519",
+        "select/tls12/p256_rsa/suites-0/pkcs1/X25519:P-256",
+        "select/tls12/p256_rsa/suites-0/pkcs1/X25519:P-384",
+        "select/tls12/p256_rsa/suites-0/pkcs1/X25519:P-256:P-384",
+        "select/tls12/p256_rsa/suites-1/pkcs1/X25519",
+        "select/tls12/p256_rsa/suites-1/pkcs1/X25519:P-256",
+        "select/tls12/p256_rsa/suites-1/pkcs1/X25519:P-384",
+        "select/tls12/p256_rsa/suites-1/pkcs1/X25519:P-256:P-384",
+        "select/tls12/rsa_p256/suites-0/pkcs1/X25519",
+        "select/tls12/rsa_p256/suites-0/pkcs1/X25519:P-256",
+        "select/tls12/rsa_p256/suites-0/pkcs1/X25519:P-384",
+        "select/tls12/rsa_p256/suites-0/pkcs1/X25519:P-256:P-384",
+        "select/tls12/rsa_p256/suites-1/pkcs1/X25519",
+        "select/tls12/rsa_p256/suites-1/pkcs1/X25519:P-256",
+        "select/tls12/rsa_p256/suites-1/pkcs1/X25519:P-384",
+        "select/tls12/rsa_p256/suites-1/pkcs1/X25519:P-256:P-384",
+        "select/tls12/p384_rsa/suites-0/pkcs1/X25519",
+        "select/tls12/p384_rsa/suites-0/pkcs1/X25519:P-256",
+        "select/tls12/p384_rsa/suites-0/pkcs1/X25519:P-384",
+        "select/tls12/p384_rsa/suites-0/pkcs1/X25519:P-256:P-384",
+        "select/tls12/p384_rsa/suites-1/pkcs1/X25519",
+        "select/tls12/p384_rsa/suites-1/pkcs1/X25519:P-256",
+        "select/tls12/p384_rsa/suites-1/pkcs1/X25519:P-384",
+        "select/tls12/p384_rsa/suites-1/pkcs1/X25519:P-256:P-384",
+        "select/tls12/rsa_p384/suites-0/pkcs1/X25519",
+        "select/tls12/rsa_p384/suites-0/pkcs1/X25519:P-256",
+        "select/tls12/rsa_p384/suites-0/pkcs1/X25519:P-384",
+        "select/tls12/rsa_p384/suites-0/pkcs1/X25519:P-256:P-384",
+        "select/tls12/rsa_p384/suites-1/pkcs1/X25519",
+        "select/tls12/rsa_p384/suites-1/pkcs1/X25519:P-256",
+        "select/tls12/rsa_p384/suites-1/pkcs1/X25519:P-384",
+        "select/tls12/rsa_p384/suites-1/pkcs1/X25519:P-256:P-384"
+      ]
+    },
+    {
+      "reason": "The server refuses the client's Ed25519 certificate, so the Zig backend does not keep it as the peer's; libssl does.",
+      "difference": [
+        "-server peer=leaf verdict=0 resumed=0",
+        "+server peer=none verdict=65 resumed=0"
+      ],
+      "cases": [
+        "x509/client/tls12/ed25519"
+      ]
+    },
+    {
+      "reason": "The server refuses the client's Ed25519 certificate, so the Zig backend does not keep it as the peer's; libssl does.",
+      "difference": [
+        "-server peer=leaf verdict=65 resumed=0",
+        "+server peer=none verdict=65 resumed=0"
+      ],
+      "cases": [
+        "x509/client/tls13/ed25519"
+      ]
+    },
+    {
+      "reason": "The header of a message that is not due is refused at once; libssl waits for the body first.",
+      "difference": [
+        "-client goes on -1 WANT_READ",
+        "-client goes on -1 WANT_READ",
+        "+client alert initial 10",
+        "+client goes on -1 SSL UNEXPECTED_MESSAGE",
+        "+client goes on -1 SSL UNEXPECTED_MESSAGE"
+      ],
+      "cases": [
+        "quic/client/start/initial_level"
+      ]
+    },
+    {
+      "reason": "A header that announces more than the size limit is refused at once; libssl waits for the body first.",
+      "difference": [
+        "-client goes on -1 WANT_READ",
+        "-client goes on -1 WANT_READ",
+        "+client alert initial 47",
+        "+client goes on -1 SSL EXCESSIVE_MESSAGE_SIZE",
+        "+client goes on -1 SSL EXCESSIVE_MESSAGE_SIZE"
+      ],
+      "cases": [
+        "quic/client/start/long_message"
+      ]
+    },
+    {
+      "reason": "Data after the ServerHello is refused before the handshake keys exist, so the alert leaves at the initial level; libssl installs the keys first.",
+      "difference": [
+        "-client write secret handshake suite 1301 length 32",
+        "-client alert handshake 10",
+        "+client alert initial 10"
+      ],
+      "cases": [
+        "quic/client/start/leftover"
+      ]
+    },
+    {
+      "reason": "The header of a message that is not due is refused at once; libssl waits for the body first.",
+      "difference": [
+        "-client goes on -1 WANT_READ",
+        "-client goes on -1 WANT_READ",
+        "+client alert handshake 10",
+        "+client goes on -1 SSL UNEXPECTED_MESSAGE",
+        "+client goes on -1 SSL UNEXPECTED_MESSAGE"
+      ],
+      "cases": [
+        "quic/client/handshake/handshake_level"
+      ]
+    },
+    {
+      "reason": "A header that announces more than the size limit is refused at once; libssl waits for the body first.",
+      "difference": [
+        "-client goes on -1 WANT_READ",
+        "-client goes on -1 WANT_READ",
+        "+client alert handshake 47",
+        "+client goes on -1 SSL EXCESSIVE_MESSAGE_SIZE",
+        "+client goes on -1 SSL EXCESSIVE_MESSAGE_SIZE"
+      ],
+      "cases": [
+        "quic/client/handshake/long_message"
+      ]
+    },
+    {
+      "reason": "The header of a message that is not due is refused at once; libssl waits for the body first.",
+      "difference": [
+        "-client goes on 1",
+        "-client goes on 1",
+        "+client alert application 10",
+        "+client goes on 0 SSL UNEXPECTED_MESSAGE",
+        "+client goes on 0 SSL UNEXPECTED_MESSAGE"
+      ],
+      "cases": [
+        "quic/client/connected/application_level"
+      ]
+    },
+    {
+      "reason": "Only the reason code differs; both refuse a TLS KeyUpdate over QUIC (RFC 9001 section 6).",
+      "difference": [
+        "-client goes on 0 SSL function should not have been called",
+        "-client goes on 0 SSL function should not have been called",
+        "+client goes on 0 SSL UNEXPECTED_MESSAGE",
+        "+client goes on 0 SSL UNEXPECTED_MESSAGE"
+      ],
+      "cases": [
+        "quic/client/connected/key_update"
+      ]
+    },
+    {
+      "reason": "A header that announces more than the size limit is refused at once; libssl waits for the body first.",
+      "difference": [
+        "-client goes on 1",
+        "-client goes on 1",
+        "+client alert application 47",
+        "+client goes on 0 SSL EXCESSIVE_MESSAGE_SIZE",
+        "+client goes on 0 SSL EXCESSIVE_MESSAGE_SIZE"
+      ],
+      "cases": [
+        "quic/client/connected/long_message"
+      ]
+    },
+    {
+      "reason": "The header of a message that is not due is refused at once; libssl waits for the body first.",
+      "difference": [
+        "-server goes on -1 WANT_READ",
+        "-server goes on -1 WANT_READ",
+        "+server alert initial 10",
+        "+server goes on -1 SSL UNEXPECTED_MESSAGE",
+        "+server goes on -1 SSL UNEXPECTED_MESSAGE"
+      ],
+      "cases": [
+        "quic/server/start/initial_level"
+      ]
+    },
+    {
+      "reason": "A header that announces more than the size limit is refused at once; libssl waits for the body first.",
+      "difference": [
+        "-server goes on -1 WANT_READ",
+        "-server goes on -1 WANT_READ",
+        "+server alert initial 47",
+        "+server goes on -1 SSL EXCESSIVE_MESSAGE_SIZE",
+        "+server goes on -1 SSL EXCESSIVE_MESSAGE_SIZE"
+      ],
+      "cases": [
+        "quic/server/start/long_message"
+      ]
+    },
+    {
+      "reason": "The header of a message that is not due is refused at once; libssl waits for the body first.",
+      "difference": [
+        "-server goes on -1 WANT_READ",
+        "-server goes on -1 WANT_READ",
+        "+server alert application 10",
+        "+server goes on -1 SSL UNEXPECTED_MESSAGE",
+        "+server goes on -1 SSL UNEXPECTED_MESSAGE"
+      ],
+      "cases": [
+        "quic/server/handshake/handshake_level"
+      ]
+    },
+    {
+      "reason": "A header that announces more than the size limit is refused at once; libssl waits for the body first.",
+      "difference": [
+        "-server goes on -1 WANT_READ",
+        "-server goes on -1 WANT_READ",
+        "+server alert application 47",
+        "+server goes on -1 SSL EXCESSIVE_MESSAGE_SIZE",
+        "+server goes on -1 SSL EXCESSIVE_MESSAGE_SIZE"
+      ],
+      "cases": [
+        "quic/server/handshake/long_message"
+      ]
+    },
+    {
+      "reason": "The header of a message that is not due is refused at once; libssl waits for the body first.",
+      "difference": [
+        "-server goes on 1",
+        "-server goes on 1",
+        "+server alert application 10",
+        "+server goes on 0 SSL UNEXPECTED_MESSAGE",
+        "+server goes on 0 SSL UNEXPECTED_MESSAGE"
+      ],
+      "cases": [
+        "quic/server/connected/application_level"
+      ]
+    },
+    {
+      "reason": "Only the reason code differs; both refuse a TLS KeyUpdate over QUIC (RFC 9001 section 6).",
+      "difference": [
+        "-server goes on 0 SSL function should not have been called",
+        "-server goes on 0 SSL function should not have been called",
+        "+server goes on 0 SSL UNEXPECTED_MESSAGE",
+        "+server goes on 0 SSL UNEXPECTED_MESSAGE"
+      ],
+      "cases": [
+        "quic/server/connected/key_update"
+      ]
+    },
+    {
+      "reason": "A header that announces more than the size limit is refused at once; libssl waits for the body first.",
+      "difference": [
+        "-server goes on 1",
+        "-server goes on 1",
+        "+server alert application 47",
+        "+server goes on 0 SSL EXCESSIVE_MESSAGE_SIZE",
+        "+server goes on 0 SSL EXCESSIVE_MESSAGE_SIZE"
+      ],
+      "cases": [
+        "quic/server/connected/long_message"
+      ]
+    }
+  ],
+  "go": [
+    {
+      "reason": "The chain is good, but neither side accepts Ed25519 signatures by default.",
+      "difference": [
+        "-refused",
+        "+accepted"
+      ],
+      "cases": [
+        "x509/server/ed25519",
+        "x509/client/ed25519"
+      ]
+    },
+    {
+      "reason": "Go cannot parse the certificate; libcrypto minds the bad address only when it looks for one.",
+      "difference": [
+        "-accepted",
+        "+refused"
+      ],
+      "cases": [
+        "x509/client/address-short"
+      ]
+    },
+    {
+      "reason": "libcrypto wants two labels after the star; Go is content with one.",
+      "difference": [
+        "-refused",
+        "+accepted"
+      ],
+      "cases": [
+        "x509/server/wildcard-top-level"
+      ]
+    },
+    {
+      "reason": "libcrypto lets a star stand for letters, digits and hyphens only.",
+      "difference": [
+        "-refused",
+        "+accepted"
+      ],
+      "cases": [
+        "x509/server/wildcard-underscore"
+      ]
+    },
+    {
+      "reason": "libcrypto does not take anyExtendedKeyUsage for a TLS purpose; Go does.",
+      "difference": [
+        "-refused",
+        "+accepted"
+      ],
+      "cases": [
+        "x509/server/purpose-any",
+        "x509/client/purpose-any",
+        "x509/server/purpose-intermediate-any",
+        "x509/client/purpose-intermediate-any"
+      ]
+    },
+    {
+      "reason": "Go's verifier leaves the leaf's key usage to its TLS code.",
+      "difference": [
+        "-refused",
+        "+accepted"
+      ],
+      "cases": [
+        "x509/server/usage-encipherment-rsa",
+        "x509/client/usage-encipherment-rsa",
+        "x509/server/usage-agreement",
+        "x509/client/usage-agreement",
+        "x509/server/usage-signs-certificates-rsa",
+        "x509/client/usage-signs-certificates-rsa"
+      ]
+    },
+    {
+      "reason": "libcrypto applies name constraints to a host name in the subject; Go ignores such names.",
+      "difference": [
+        "-refused",
+        "+accepted"
+      ],
+      "cases": [
+        "x509/client/names-permitted-subject-only"
+      ]
+    },
+    {
+      "reason": "libcrypto wants the chain to end in a self-signed root; Go trusts whatever is in the pool.",
+      "difference": [
+        "-refused",
+        "+accepted"
+      ],
+      "cases": [
+        "x509/server/chain-intermediate-trusted",
+        "x509/client/chain-intermediate-trusted"
+      ]
+    },
+    {
+      "reason": "The leaf may not sign certificates, so libcrypto does not see it as its own issuer; Go trusts whatever is in the pool.",
+      "difference": [
+        "-refused",
+        "+accepted"
+      ],
+      "cases": [
+        "x509/server/self-signed-trusted",
+        "x509/client/self-signed-trusted"
+      ]
+    }
+  ],
+  "openssl": [
+    {
+      "reason": "The chain is good, but neither side accepts Ed25519 signatures by default.",
+      "difference": [
+        "-refused",
+        "+accepted"
+      ],
+      "cases": [
+        "x509/server/ed25519",
+        "x509/client/ed25519"
+      ]
+    },
+    {
+      "reason": "openssl verify falls back to the subject's name; our clients switch that off, and so does Go.",
+      "difference": [
+        "-refused",
+        "+accepted"
+      ],
+      "cases": [
+        "x509/server/name-in-subject-only",
+        "x509/server/name-in-subject-beside-address",
+        "x509/server/wildcard-in-subject"
+      ]
+    },
+    {
+      "reason": "OpenSSL accepts a star for part of a label unless told otherwise; libcrypto and Go never do.",
+      "difference": [
+        "-refused",
+        "+accepted"
+      ],
+      "cases": [
+        "x509/server/wildcard-partial-front",
+        "x509/server/wildcard-partial-back"
+      ]
+    },
+    {
+      "reason": "OpenSSL's server purpose includes the RSA key exchange, which we do not offer.",
+      "difference": [
+        "-refused",
+        "+accepted"
+      ],
+      "cases": [
+        "x509/server/usage-encipherment-rsa"
+      ]
+    },
+    {
+      "reason": "OpenSSL's purposes include static key agreement, which we do not offer.",
+      "difference": [
+        "-refused",
+        "+accepted"
+      ],
+      "cases": [
+        "x509/server/usage-agreement",
+        "x509/client/usage-agreement"
+      ]
+    },
+    {
+      "reason": "OpenSSL compares the star as a letter; libcrypto and Go refuse a wildcard that could stand for an excluded name.",
+      "difference": [
+        "-refused",
+        "+accepted"
+      ],
+      "cases": [
+        "x509/server/names-excluded-wildcard-below",
+        "x509/client/names-excluded-wildcard-below"
+      ]
+    },
+    {
+      "reason": "OpenSSL trusts a leaf that is in the store itself; libcrypto does not see it as its own issuer.",
+      "difference": [
+        "-refused",
+        "+accepted"
+      ],
+      "cases": [
+        "x509/server/self-signed-trusted",
+        "x509/client/self-signed-trusted"
+      ]
+    }
+  ]
+}

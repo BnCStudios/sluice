@@ -380,8 +380,9 @@ fn connectOnce(config: *const Config, ctx: *c.SSL_CTX, again: bool) void {
 pub export fn main(argc: c_int, argv: [*]const [*:0]const u8) c_int {
     c.ignorePipeSignal();
     if (argc < 2) fatal("usage: zig-tls-peer server|client [flags]", .{});
-    const config = Config.parse(argv[2..@intCast(argc)]);
     const role = std.mem.span(argv[1]);
+    if (std.mem.eql(u8, role, "oracle")) return @import("oracle.zig").run(argv[2..@intCast(argc)]);
+    const config = Config.parse(argv[2..@intCast(argc)]);
     if (std.mem.eql(u8, role, "server")) serveForever(&config, setUp(&config, true));
     if (!std.mem.eql(u8, role, "client")) fatal("not a role: {s}", .{role});
     const ctx = setUp(&config, false);

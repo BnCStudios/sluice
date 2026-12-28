@@ -266,3 +266,56 @@ jobs:
 
       - name: Run ReleaseFast hot-path benchmarks
         run: zig build bench -Dprofile=full -Doptimize=ReleaseFast
+
+  zig-tls-backend:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Zig 0.17.1
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+
+      - name: Setup Go 1.27.1
+        uses: actions/setup-go@v5
+        with:
+          go-version: 1.27.1
+          cache: false
+
+      - name: Run all package tests on the Zig TLS backend
+        run: zig build test -Dprofile=full -Dtls-backend=zig --summary all
+
+      - name: Run the TLS engine and OpenSSL API unit tests (ReleaseSafe)
+        run: zig build test-zig-tls test-zig-tls-abi -Dprofile=tls -Doptimize=ReleaseSafe --summary all
+
+      - name: Verify provisioned mTLS and TLS streams on the Zig TLS backend
+        run: zig build provisioned-mtls tls-stream-test -Dprofile=full -Dtls-backend=zig
+
+      - name: Build the conformance programs against both TLS backends
+        run: |
+          for backend in aws-lc zig; do
+            zig build zig-tls-harness -Dprofile=tls -Dtls-backend="$backend" -Doptimize=ReleaseSafe --prefix "$RUNNER_TEMP/$backend"
+          done
+          go build -o "$RUNNER_TEMP/gopeer" packages/tls/zig_tls/harness/gopeer/main.go
+          go build -o "$RUNNER_TEMP/oracle-corpus" packages/tls/zig_tls/harness/oracle_corpus.go
+
+      - name: Check that the conformance scripts notice doctored results
+        run: python3 -I packages/tls/zig_tls/harness/selftest.py "$RUNNER_TEMP/zig/bin/zig-tls-shim"
+
+      - name: Compare both TLS backends call by call
+        run: |
+          python3 packages/tls/zig_tls/harness/oracle.py "$RUNNER_TEMP/aws-lc/bin/zig-tls-peer" "$RUNNER_TEMP/zig/bin/zig-tls-peer" \
+            "$RUNNER_TEMP/oracle-corpus" "$RUNNER_TEMP/oracle"
+
+      - name: Connect the Zig TLS backend with OpenSSL and Go
+        run: python3 packages/tls/zig_tls/harness/interop.py "$RUNNER_TEMP/zig/bin/zig-tls-peer" "$RUNNER_TEMP/gopeer" "$RUNNER_TEMP/interop"
+
+      - name: Run the protocol tests of the pinned AWS-LC against the Zig TLS backend
+        run: |
+          runner=$(echo zig-pkg/*/ssl/test/runner/runner.go)
+          for mode in zig zig-store; do
+            bash packages/tls/zig_tls/harness/bogo.sh "${runner%/ssl/test/runner/runner.go}" "$RUNNER_TEMP/zig/bin/zig-tls-shim" "$mode" "$RUNNER_TEMP/bogo"
+          done
