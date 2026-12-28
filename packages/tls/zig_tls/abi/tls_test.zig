@@ -399,6 +399,28 @@ test "a client whose certificate does not suit the server stops" {
     }
 }
 
+test "only in TLS 1.2 do the client's groups decide on the server's certificate" {
+    const certificate = try Certificate.create(.{});
+    defer certificate.deinit();
+    const other = try Certificate.create(.{ .rsa = true });
+    defer other.deinit();
+    defer dropSession();
+    for (versions) |version| {
+        var pair: Pair = try .init(certificate);
+        defer pair.deinit();
+        try pair.setVersion(version);
+        try other.use(pair.server_ctx);
+        try pair.start(wide);
+        try expectEqual(1, c.SSL_set1_groups_list(pair.client, "X25519"));
+        try expectEqual(0, pair.run().client);
+        try expectEqual(1, c.SSL_is_init_finished(pair.server));
+        const shown = c.SSL_get_peer_certificate(pair.client) orelse return error.Failed;
+        defer c.X509_free(shown);
+        const expected = if (version == c.TLS1_3_VERSION) certificate else other;
+        try expectEqual(0, c.X509_cmp(shown, expected.x509));
+    }
+}
+
 test "a requirement set behind the server's flight still counts" {
     const certificate = try Certificate.create(.{});
     defer certificate.deinit();
