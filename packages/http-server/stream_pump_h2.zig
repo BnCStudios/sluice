@@ -947,6 +947,8 @@ pub fn Ops(comptime Self: type) type {
                     const queued = slot.send_progress.written + (slot.tx_len - slot.tx_off) + slot.filter.pendingRawBytes();
                     st.data_end = queued + http_wire.h2_frame.header_len + read_result.data.len;
                     slot.h2_data_end = st.data_end;
+                    st.data_sent += read_result.data.len;
+                    slot.h2_data_sent += read_result.data.len;
                 }
                 return read_result;
             }
@@ -978,6 +980,61 @@ pub fn Ops(comptime Self: type) type {
             }
             Self.io_ops.drainFilterIntoTx(self, slot);
             closeFailed(self, slot, session);
+        }
+
+        /// Resets streams whose response has waited for the client for an idle
+        /// timeout. A closed stream window concerns that stream alone. Otherwise the
+        /// server chose which stream goes first, so any DATA on the connection counts.
+        /// Returns true if the connection cannot even take a reset.
+        pub fn resetStalled(self: *Self, slot: *ConnSlot, now_ns: i64) bool {
+            const session = slot.h2_sess orelse return false;
+            if (session.hasFailed()) return false;
+            session.retain();
+            defer session.release();
+            slot.hold();
+            defer slot.unhold();
+            // The idle timeout closes a silent connection as a whole.
+            const quiet = now_ns -| slot.last_activity_ns >= @divTrunc(self.cfg.idle_timeout_ns, core_io.SendProgress.samples_per_idle);
+            const acked = slot.send_progress.acked;
+            var reset_any = false;
+            for (&slot.h2_streams) |*st| {
+                // The request timeout covers a reset that is not sent.
+                if (!st.active or (st.rst_submitted and self.cfg.request_timeout_ns > 0)) continue;
+                const wait = session.sendWait(@intCast(st.stream_id));
+                if (wait == .application) {
+                    st.mark = null;
+                    continue;
+                }
+                var expired = false;
+                if (st.mark) |*mark| {
+                    const shared = wait == .connection;
+                    // The first sample can come after the mark.
+                    if (mark.acked == std.math.maxInt(u64)) mark.acked = acked;
+                    if (!mark.advanced(shared, if (shared) slot.h2_data_sent else st.data_sent, acked)) {
+                        if (quiet or now_ns -| mark.since_ns < self.cfg.idle_timeout_ns) continue;
+                        if (st.rst_submitted) return true;
+                        expired = true;
+                    }
+                }
+                st.mark = .{
+                    .since_ns = now_ns,
+                    .stream = .{ .sent = st.data_sent, .end = st.data_end },
+                    .connection = .{ .sent = slot.h2_data_sent, .end = slot.h2_data_end },
+                    .acked = acked,
+                };
+                if (!expired) continue;
+                reset_any = true;
+                st.rst_submitted = true;
+                st.started_ns = now_ns;
+                var body = st.takeBody();
+                st.resp_len = 0;
+                st.resp_off = 0;
+                resetStream(session, st.stream_id, .cancel);
+                slot.releaseBody(&body);
+                if (slot.h2_sess != session) return false;
+            }
+            if (reset_any) flushH2Tx(self, slot);
+            return false;
         }
 
         fn failSession(self: *Self, slot: *ConnSlot, session: *h2.Session) void {

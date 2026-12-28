@@ -711,15 +711,19 @@ test "a list over the limit is reported as such and leaves the tables in step" {
 
 test "a small encoding costs no more than the limit on its list" {
     const strings = @import("prefix_coding.zig");
-    const Attack = struct { []const u8, enum { request, refused, ignored, reset }, []const u8 };
+    // The largest list that is still decoded, in references to one entry, and one
+    // reference to it in every octet of the largest section that is accepted.
+    const entry_size = 1 + 4000 + hpack.entry_overhead;
+    const kept = (h2.Options{}).header_list_max * h2.header_list_excess / entry_size - 1;
+    const Attack = struct { []const u8, enum { request, refused, ignored, reset }, []const u8, []const u8 };
     const cases = [_]Attack{
-        .{ "a request over the limit", .request, "head3 request3/end/large" },
-        .{ "a request over the stream limit", .refused, "RST3=refused_stream" },
-        .{ "a request after GOAWAY", .ignored, "" },
-        .{ "a request that was reset", .reset, "head3 RST3=protocol_error closed3=protocol_error" },
+        .{ "a request over the limit", .request, "head3 request3/end/large", "head3 GOAWAY3=enhance_your_calm" },
+        .{ "a request over the stream limit", .refused, "RST3=refused_stream", "RST3=refused_stream GOAWAY3=enhance_your_calm" },
+        .{ "a request after GOAWAY", .ignored, "", "GOAWAY1=enhance_your_calm" },
+        .{ "a request that was reset", .reset, "head3 RST3=protocol_error closed3=protocol_error", "head3 RST3=protocol_error GOAWAY3=enhance_your_calm closed3=protocol_error" },
     };
-    for (cases) |case| {
-        errdefer std.debug.print("case: {s}\n", .{case[0]});
+    for (cases) |case| for ([_]bool{ false, true }) |excessive| {
+        errdefer std.debug.print("case: {s}, excessive: {}\n", .{ case[0], excessive });
         var wire: Wire = try .init();
         defer wire.deinit();
         var subject: Subject = try .init(.server, .{ .streams_max = if (case[1] == .refused) 1 else 3 });
@@ -732,8 +736,7 @@ test "a small encoding costs no more than the limit on its list" {
         try subject.drain();
         subject.log.clearRetainingCapacity();
 
-        // One entry of 4000 octets, then a reference to it per octet, in the
-        // largest section that is accepted.
+        // One entry of 4000 octets, then a reference to it per octet.
         var payload: [frame.payload_len_min_limit]u8 = @splat(0xbe);
         var len: usize = 0;
         for ([_][]const u8{ "\x82\x87\x84\x41\x01a", if (case[1] == .reset) "\x00\x01A\x00" else "", "\x40" }) |part| {
@@ -743,16 +746,24 @@ test "a small encoding costs no more than the limit on its list" {
         len += strings.encodeString(7, 0, "x", payload[len..]);
         len += strings.encodeString(7, 0, &@as([4000]u8, @splat('v')), payload[len..]);
         wire.bytes.clearRetainingCapacity();
-        try wire.add(.headers, frame.flag.end_stream, 3, &payload);
-        @memset(&payload, 0xbe);
-        for (1..9) |index| try wire.add(.continuation, if (index == 8) frame.flag.end_headers else 0, 3, &payload);
+        if (excessive) {
+            try wire.add(.headers, frame.flag.end_stream, 3, &payload);
+            @memset(&payload, 0xbe);
+            for (1..9) |index| try wire.add(.continuation, if (index == 8) frame.flag.end_headers else 0, 3, &payload);
+        } else try wire.add(.headers, frame.flag.end_headers | frame.flag.end_stream, 3, payload[0 .. len + kept - 1]);
 
         const before = field_rules.octets_examined;
         try subject.feed(wire.bytes.items);
         const examined = field_rules.octets_examined - before;
         try subject.drain();
-        try subject.expect(case[2]);
-        // The list is 590 MB long. Without a stream none of it matters.
+        if (excessive) {
+            // The list would be 590 MB long. Decoding it stops at the limit, whether
+            // or not anyone wants it.
+            try subject.expect(case[3]);
+            try testing.expect(subject.session.isFinished());
+            try testing.expect(subject.session.block.?.list_size <= (h2.Options{}).header_list_max * h2.header_list_excess + entry_size);
+        } else try subject.expect(case[2]);
+        // Without a stream none of the list matters.
         const limit: u64 = switch (case[1]) {
             .request => (h2.Options{}).header_list_max,
             .refused, .ignored => 0,
@@ -761,12 +772,42 @@ test "a small encoding costs no more than the limit on its list" {
         try testing.expect(examined <= limit);
         try testing.expect(case[1] != .request or examined > limit / 2);
         // The compression state is still in step.
-        if (case[1] == .ignored or case[1] == .refused) continue;
+        if (excessive or case[1] == .ignored or case[1] == .refused) continue;
         wire.bytes.clearRetainingCapacity();
         try wire.add(.headers, frame.flag.end_headers | frame.flag.end_stream, 5, "\x82\x87\x84\x41\x01a\xbf");
         subject.log_fields = true;
         try subject.feed(wire.bytes.items);
         try subject.expect("head5 :method:3 :scheme:5 :path:1 :authority:1 x:4000 request5/end");
+    };
+}
+
+test "a section without repeated entries is refused as a request, however it is encoded" {
+    const strings = @import("prefix_coding.zig");
+    // Fields of one long value, with the shortest codes and with none.
+    const length = 3000;
+    for ([_]u8{ '0', '~' }) |octet| {
+        var pair: Pair = try .server(.{});
+        defer pair.deinit();
+        const value: [length]u8 = @splat(octet);
+        var section: std.ArrayList(u8) = .empty;
+        defer section.deinit(testing.allocator);
+        try section.appendSlice(testing.allocator, "\x82\x87\x84\x41\x01a");
+        while (true) {
+            var field: [length + 16]u8 = undefined;
+            field[0..3].* = "\x00\x01x".*;
+            const len = 3 + strings.encodeString(7, 0, &value, field[3..]);
+            if (section.items.len + len > (h2.Options{}).header_block_max) break;
+            try section.appendSlice(testing.allocator, field[0..len]);
+        }
+        var rest: []const u8 = section.items;
+        var kind: frame.Type = .headers;
+        while (rest.len > 0) : (kind = .continuation) {
+            const len = @min(rest.len, frame.payload_len_min_limit);
+            const flags = if (len == rest.len) frame.flag.end_headers else 0;
+            try pair.wire.add(kind, flags | if (kind == .headers) frame.flag.end_stream else 0, 1, rest[0..len]);
+            rest = rest[len..];
+        }
+        try pair.expect("head1 request1/end/large");
     }
 }
 
@@ -1230,6 +1271,53 @@ test "an acknowledged window applies to streams that are already open" {
     try subject.feed(wire.bytes.items);
     try subject.drain();
     try subject.expect("head1 request1 acked SETTINGS SETTINGS/ack GOAWAY1=flow_control_error");
+}
+
+test "a window that shrinks on acknowledgement returns credit that was released before" {
+    // Initial window, octets received, released before and at the acknowledgement,
+    // and released later.
+    const Shrink = struct { u32, usize, usize, []const u8, usize, []const u8 };
+    for ([_]Shrink{
+        .{ 9216, 16384, 16384, "acked WINDOW1+16384", 0, "" },
+        .{ 9216, 16384, 4608, "acked WINDOW1+4608", 4608, "WINDOW1+4608" },
+        .{ 9216, 16384, 4607, "acked", 1, "WINDOW1+4608" },
+        // The new window is zero, and what is left of it is negative.
+        .{ 0, 16384, 1, "acked WINDOW1+1", 1, "WINDOW1+1" },
+        .{ 0, 16384, 0, "acked", 0, "" },
+        // Half of a larger window is more than what was released.
+        .{ 100_000, 16384, 16384, "acked", 0, "" },
+    }) |case| {
+        errdefer std.debug.print("window: {d}, released: {d}\n", .{ case[0], case[2] });
+        var wire: Wire = try .init();
+        defer wire.deinit();
+        var subject: Subject = try .init(.server, .{
+            .auto_credit = false,
+            .settings = &.{.{ .id = .initial_window_size, .value = case[0] }},
+        });
+        defer subject.deinit();
+        try wire.raw(frame.client_preface);
+        try wire.settings(&.{});
+        const zeros: [16384]u8 = @splat(0);
+        try wire.head(1, &post, false);
+        try wire.add(.data, 0, 1, zeros[0..case[1]]);
+        // The peer has ended this one, so it needs no credit.
+        try wire.head(3, &post, false);
+        try wire.add(.data, frame.flag.end_stream, 3, &zeros);
+        try subject.feed(wire.bytes.items);
+        subject.log_window_updates = true;
+        try subject.session.consumeStream(1, case[2]);
+        try subject.session.consumeStream(3, zeros.len);
+        try subject.drain();
+        try subject.expect("head1 request1 data1:16384 head3 request3 data3:16384 end3 SETTINGS SETTINGS/ack");
+        wire.bytes.clearRetainingCapacity();
+        try wire.add(.settings, frame.flag.ack, 0, "");
+        try subject.feed(wire.bytes.items);
+        try subject.drain();
+        try subject.expect(case[3]);
+        try subject.session.consumeStream(1, case[4]);
+        try subject.drain();
+        try subject.expect(case[5]);
+    }
 }
 
 test "bodies stop at a connection error" {
