@@ -197,7 +197,8 @@ def main():
         out.append(zig_list("defines", d))
         out.append("};")
         out.append("")
-    print("\n".join(out))
+    # print adds the final newline; zig fmt rejects a blank line at the end.
+    print("\n".join(out).rstrip("\n"))
 
 
 if __name__ == "__main__":

@@ -961,7 +961,7 @@ pub fn build(b: *std.Build) !void {
 
     const audit_step = b.step("audit", "Check formatting, boundary invariants, package tests, and cross-compile Windows and mobile PIC client targets");
     const fmt_check = b.addFmt(.{
-        .paths = &.{ b.path("build.zig"), b.path("build.zig.zon"), b.path("packages"), b.path("cmd"), b.path("examples"), b.path("tools") },
+        .paths = &.{ b.path("build.zig"), b.path("build.zig.zon"), b.path("packages"), b.path("cmd"), b.path("examples"), b.path("tools"), b.path("vendor") },
         .exclude_paths = try exampleOutputs(b),
         .check = true,
     });
