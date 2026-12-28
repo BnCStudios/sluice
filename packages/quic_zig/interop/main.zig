@@ -19,11 +19,15 @@ const scid_len = 8;
 const stream_window = 6 * 1024 * 1024;
 const connection_window = 15 * 1024 * 1024;
 const packets_per_turn = 64;
+/// Requests of one HTTP/3 connection at a time.
+const requests_max = 128;
 const token_lifetime = 10 * c.NGTCP2_SECONDS;
 
 /// One field per flag, with '-' for '_'.
 const Config = struct {
     port: u16 = 443,
+    /// Serve 127.0.0.1 alone instead of every address.
+    loopback: bool = false,
     cert: ?[:0]const u8 = null,
     key: ?[:0]const u8 = null,
     www: []const u8 = ".",
@@ -179,12 +183,12 @@ const Conn = struct {
         if (len == 0) return error.NoProtocol;
         conn.protocol_known = true;
         if (std.mem.eql(u8, name[0..len], "h3")) {
-            conn.session = try h3.Connection.create(gpa, if (conn.endpoint.server) .server else .client, .{ .request_streams_max = 128 });
+            conn.session = try h3.Connection.create(gpa, if (conn.endpoint.server) .server else .client, .{ .request_streams_max = requests_max });
         }
     }
 
     fn openRequests(conn: *Conn) !void {
-        while (conn.next < conn.last) {
+        while (conn.next < conn.last and (conn.session == null or conn.streams.count() < requests_max)) {
             var id: i64 = undefined;
             switch (c.ngtcp2_conn_open_bidi_stream(conn.quic, &id, null)) {
                 0 => {},
@@ -564,7 +568,8 @@ const Endpoint = struct {
 
     fn file(ep: *Endpoint, path: []const u8) ![]const u8 {
         if (ep.files.get(path)) |bytes| return bytes;
-        if (std.mem.find(u8, path, "..") != null) return error.FileNotFound;
+        // HTTP/3 allows other paths with schemes that nobody uses here.
+        if (!std.mem.startsWith(u8, path, "/") or std.mem.find(u8, path, "..") != null) return error.FileNotFound;
         const name = try std.mem.concat(gpa, u8, &.{ ep.config.www, path });
         defer gpa.free(name);
         const bytes = try std.Io.Dir.cwd().readFileAlloc(ep.io, name, gpa, .limited(1 << 30));
@@ -809,7 +814,7 @@ fn useFiles(ctx: *c.SSL_CTX, cert_path: [:0]const u8, key_path: [:0]const u8) vo
 }
 
 fn serve(ep: *Endpoint) !void {
-    ep.open(.{ .ip6 = .unspecified(ep.config.port) });
+    ep.open(if (ep.config.loopback) .{ .ip4 = .loopback(ep.config.port) } else .{ .ip6 = .unspecified(ep.config.port) });
     std.debug.print("serving {s} on port {d}\n", .{ ep.config.www, ep.config.port });
     while (true) try ep.turn(std.math.maxInt(u64));
 }

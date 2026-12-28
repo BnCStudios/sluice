@@ -53,7 +53,8 @@ class Server(QuicConnectionProtocol):
         self.transmit()
 
     def read(self, path):
-        return (self.root / path.decode().lstrip("/")).read_bytes()
+        name = path.decode().removeprefix("/")
+        return (self.root / name).read_bytes() if name in FILES else b""
 
 
 class Client(QuicConnectionProtocol):
@@ -158,7 +159,7 @@ async def main():
         for server_name, server in programs.items():
             for flags in ([], ["--retry"]):
                 port = free_port()
-                process = subprocess.Popen([server, "server", "--port", str(port), "--cert", cert, "--key", key,
+                process = subprocess.Popen([server, "server", "--loopback", "--port", str(port), "--cert", cert, "--key", key,
                                             "--www", directory / "www", *flags], stderr=subprocess.PIPE, text=True)
                 try:
                     if not process.stderr.readline().startswith("serving"):

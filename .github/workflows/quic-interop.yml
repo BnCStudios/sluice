@@ -89,9 +89,11 @@ jobs:
           CRON: "true"
         run: |
           set -o pipefail
-          python run.py --server ${{ matrix.server }} --client ${{ matrix.client }} --log-dir logs --json result.json --markdown \
-            -t handshake,transfer,longrtt,chacha20,multiplexing,retry,http3,blackhole,keyupdate,amplificationlimit,handshakeloss,transferloss,handshakecorruption,transfercorruption,ipv6 \
-            | tee output.txt
+          tests=handshake,transfer,longrtt,chacha20,multiplexing,retry,http3,blackhole,keyupdate,amplificationlimit,handshakeloss,transferloss,handshakecorruption,transfercorruption,ipv6
+          python run.py --server ${{ matrix.server }} --client ${{ matrix.client }} --log-dir logs --json result.json --markdown -t "$tests" | tee output.txt
+          # The runner also succeeds if it skips tests as unsupported.
+          jq -e --arg tests "$tests" '
+            ([.results[][] | select(.result == "succeeded") | .name] | sort) == ($tests | split(",") | sort)' result.json
 
       - uses: actions/upload-artifact@v4
         if: always()
