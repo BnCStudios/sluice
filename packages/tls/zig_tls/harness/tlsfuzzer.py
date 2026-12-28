@@ -26,8 +26,14 @@ another number of passes. So does a script without any pass and one that lists
 "sanity", its own control, unless it has a "whole" reason to be out of scope.
 A script that repeats its conversations until chance has it right has a
 "repeats" reason, and each of its conversations counts as one pass.
+"required" in tlsfuzzer.json has the refusals that must stay, in the same form
+and by the same names: if one of these conversations passes or fails in another
+way, a security check may be gone. They count like the "outside" ones, but
+--update neither writes them nor saves anything for a script that breaks them.
 --update writes what happened, with the reason "?" where it is up to you. A
 script that broke down keeps its entry. Update from one run at a time.
+It also removes the entries of scripts that are no longer in the list, and
+prints them. With a --list of your own it needs an --expected of your own too.
 """
 import argparse
 import ast
@@ -146,11 +152,18 @@ def read_log(text):
 def replace(path, text):
     """Whatever stops this, or another update at the same time, leaves a whole
     file: the old one or a new one."""
-    handle, new = tempfile.mkstemp(prefix=os.path.basename(path) + ".", dir=os.path.dirname(os.path.abspath(path)))
+    path = os.path.realpath(path)
+    if os.path.exists(path):
+        mode = os.stat(path).st_mode & 0o777
+    else:
+        mask = os.umask(0)
+        os.umask(mask)
+        mode = 0o666 & ~mask
+    handle, new = tempfile.mkstemp(prefix=os.path.basename(path) + ".", dir=os.path.dirname(path))
     try:
         with open(handle, "w", newline="\n") as f:
             f.write(text)
-        os.chmod(new, 0o644)
+        os.chmod(new, mode)
         os.replace(new, path)
     except BaseException:
         os.unlink(new)
@@ -168,11 +181,24 @@ def passes(result, entry):
     return result["once"] if "repeats" in entry else result["counts"]["PASS"]
 
 
-def expectation(result, old):
+def lost_refusals(result, required):
+    """What is wrong with the conversations that must be refused."""
+    names = {name for refusal in required for name in refusal["conversations"]}
+    actual = collections.Counter((n, o) for n, o in result["failed"] if n in names)
+    due = collections.Counter()
+    for refusal in required:
+        for name in refusal["conversations"]:
+            due[name, refusal["outcome"]] += refusal.get("times", 1)
+    return ([f"not refused as required: {n}: {o}" for n, o in sorted((due - actual).elements())]
+            + [f"instead of the required refusal: {n}: {o}" for n, o in sorted((actual - due).elements())])
+
+
+def expectation(result, old, required):
     """What to expect from now on, with the reasons that still apply."""
+    fixed = {name for refusal in required for name in refusal["conversations"]}
     reasons = {(n, f["outcome"]): (f["kind"], f["reason"]) for f in old.get("failures", ()) for n in f["conversations"]}
     grouped = {}
-    for (name, outcome), times in collections.Counter(map(tuple, result["failed"])).items():
+    for (name, outcome), times in collections.Counter((n, o) for n, o in result["failed"] if n not in fixed).items():
         grouped.setdefault((*reasons.get((name, outcome), ("known", "?")), outcome, times), []).append(name)
     new = {"pass": passes(result, old)}
     new.update({key: old[key] for key in ("whole", "repeats") if key in old})
@@ -182,7 +208,7 @@ def expectation(result, old):
     return new
 
 
-def judge(result, expected):
+def judge(result, expected, required):
     """Returns the excused failures and everything that is wrong with the run
     of one script."""
     counts = result["counts"]
@@ -190,7 +216,7 @@ def judge(result, expected):
     if broke_down(result):
         wrong.append(f"the script broke down: exit {result['code']}, {counts}")
     if expected is None:
-        return [], wrong + ["there is no expectation for this script"]
+        return [], wrong + lost_refusals(result, required) + ["there is no expectation for this script"]
     whole = expected.get("whole")
     if not counts["PASS"] and not whole:
         wrong.append("no conversation passed")
@@ -198,8 +224,12 @@ def judge(result, expected):
         wrong.append(f"{passes(result, expected)} conversations passed, expected {expected['pass']}")
     listed = collections.Counter()
     why = {}
-    for failure in expected.get("failures", ()):
-        if failure["kind"] not in ("outside", "known") or failure["reason"] in ("", "?"):
+    wrong += lost_refusals(result, required)
+    fixed = {name for refusal in required for name in refusal["conversations"]}
+    for failure in [*expected.get("failures", ()), *({"kind": "required", **refusal} for refusal in required)]:
+        if fixed.intersection(failure["conversations"]) and failure["kind"] != "required":
+            wrong.append(f"listed besides the required refusal: {failure['conversations'][:3]}")
+        if failure["kind"] not in ("outside", "known", "required") or failure["reason"] in ("", "?"):
             wrong.append(f"no reason for {failure['conversations'][:3]}")
         for name in failure["conversations"]:
             if name == "sanity" and not whole:
@@ -207,8 +237,8 @@ def judge(result, expected):
             listed[name, failure["outcome"]] += failure.get("times", 1)
             why[name, failure["outcome"]] = f"{failure['kind']}: {failure['reason']}"
     actual = collections.Counter(map(tuple, result["failed"]))
-    wrong += [f"unexpected failure: {n}: {o}" for n, o in sorted((actual - listed).elements())]
-    wrong += [f"did not fail as listed: {n}: {o}" for n, o in sorted((listed - actual).elements())]
+    wrong += [f"unexpected failure: {n}: {o}" for n, o in sorted((actual - listed).elements()) if n not in fixed]
+    wrong += [f"did not fail as listed: {n}: {o}" for n, o in sorted((listed - actual).elements()) if n not in fixed]
     return [(n, o, why[n, o]) for n, o in sorted((actual & listed).elements())], wrong
 
 
@@ -221,9 +251,14 @@ parser.add_argument("--shard", default="0/1")
 parser.add_argument("--jobs", type=int, default=6)
 parser.add_argument("--only", default="")
 parser.add_argument("--update", action="store_true")
-parser.add_argument("--list", default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "tlsfuzzer.json"))
-parser.add_argument("--expected", default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "tlsfuzzer-expected.json"))
+parser.add_argument("--list")
+parser.add_argument("--expected")
 options = parser.parse_args()
+if options.update and options.list and not options.expected:
+    parser.error("--update with a --list of your own needs an --expected of your own, or it would drop the other scripts")
+here = os.path.dirname(os.path.abspath(__file__))
+options.list = options.list or os.path.join(here, "tlsfuzzer.json")
+options.expected = options.expected or os.path.join(here, "tlsfuzzer-expected.json")
 
 source = os.path.abspath(options.source)
 python = os.path.abspath(options.python)
@@ -232,6 +267,7 @@ os.makedirs(out, exist_ok=True)
 with open(options.list) as f:
     lists = json.load(f)
 groups = lists["groups"]
+required = lists.get("required", {})
 
 
 with open(options.expected) as f:
@@ -315,17 +351,20 @@ for group in groups:
 
 if options.update:
     for r in results:
-        if not broke_down(r):
-            expected[r["key"]] = expectation(r, expected.get(r["key"], {}))
+        refusals = required.get(r["key"], [])
+        if not broke_down(r) and not lost_refusals(r, refusals):
+            expected[r["key"]] = expectation(r, expected.get(r["key"], {}), refusals)
     # In the order of the scripts, so that changes stay where they are.
+    for key in sorted(expected.keys() - set(keys)):
+        print(f"removed {key}: not a script of the list")
     expected = {key: expected[key] for key in keys if key in expected}
     replace(options.expected, json.dumps(expected, indent=1) + "\n")
-bad = sorted(expected.keys() - set(keys))
+bad = sorted((expected.keys() | required.keys()) - set(keys))
 for key in bad:
     print(f"WRONG {key}: not a script of the list")
 total = collections.Counter()
 for r in results:
-    excused, wrong = judge(r, expected.get(r["key"]))
+    excused, wrong = judge(r, expected.get(r["key"]), required.get(r["key"], []))
     total["passed"] += passes(r, expected.get(r["key"], {}))
     for name, outcome, reason in excused:
         total[reason.split(":")[0]] += 1
@@ -336,7 +375,7 @@ for r in results:
         for line in wrong:
             print("    " + line)
 print(f"{len(results)} scripts; conversations: {total['passed']} passed, {total['known']} known failures, "
-      f"{total['outside']} outside the scope; {len(bad)} scripts not as expected")
+      f"{total['outside']} outside the scope, {total['required']} required refusals; {len(bad)} scripts not as expected")
 with open(os.path.join(out, f"results-{shard}.json"), "w") as f:
     json.dump(results, f, indent=1)
 sys.exit(bool(bad) or not results)

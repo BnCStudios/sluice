@@ -28,20 +28,28 @@ exit \$status" ;;
 exec java -jar /apps/TLS-Anvil.jar \"\$@\" client -port 4433 -triggerScript /tmp/connect" ;;
   *) echo "server or client" >&2; exit 2 ;;
 esac
-rm -rf "$out/results" "$out/peer.log" "$out/ended"
+# All files of this run stay in a directory of its own until it is judged, so
+# that another run with the same out dir cannot mix with it.
+own=$(mktemp -d "$out/run.XXXXXX")
+finish() {
+  rm -rf "$out/results" "$out/peer.log" "$out/ended"
+  for file in "$own"/*; do rm -rf "$out/${file##*/}"; mv "$file" "$out/"; done
+  rm -rf "$own"
+}
+trap finish EXIT
 status=0
 ${PODMAN:-podman} run --rm --network=none --memory "${MEMORY:-4g}" --cpus "${CPUS:-4}" \
-  -v "$peer:/w/peer:ro" -v "$cert:/w/cert:ro" -v "$key:/w/key:ro" -v "$out:/output" \
+  -v "$peer:/w/peer:ro" -v "$cert:/w/cert:ro" -v "$key:/w/key:ro" -v "$own:/output" \
   --entrypoint bash "$image" -c "$run" anvil \
   -disableTcpDump -strength 1 -parallelHandshakes 4 -parallelTests 4 -outputFolder /output/results \
-  > "$out/anvil.log" 2>&1 || status=$?
-if [ -e "$out/ended" ]; then
-  echo "the peer ended with status $(sort -u "$out/ended" | xargs), see $out/peer.log" >&2
+  > "$own/anvil.log" 2>&1 || status=$?
+if [ -e "$own/ended" ]; then
+  echo "the peer ended with status $(sort -u "$own/ended" | xargs), see $out/peer.log" >&2
   exit 1
 fi
-if grep -aE 'panic: |^(Segmentation fault|Illegal instruction|Bus error|Arithmetic exception|General protection)' "$out/peer.log" >&2; then
+if grep -aE 'panic: |^(Segmentation fault|Illegal instruction|Bus error|Arithmetic exception|General protection)' "$own/peer.log" >&2; then
   echo "the peer crashed, see $out/peer.log" >&2
   exit 1
 fi
-[ -s "$out/peer.log" ] || { echo "the peer left no log" >&2; exit 1; }
-python3 -I "$here/baseline.py" anvil "$out/results" "$status" "$here/anvil-$role.txt" "$@"
+[ -s "$own/peer.log" ] || { echo "the peer left no log" >&2; exit 1; }
+python3 -I "$here/baseline.py" anvil "$own/results" "$status" "$here/anvil-$role.txt" "$@"

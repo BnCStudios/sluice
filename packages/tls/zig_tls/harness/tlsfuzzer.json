@@ -19,6 +19,474 @@
   "tls13-minerva, aes-gcm-nonces":
    "need a timing or traffic capture, not a verdict"
  },
+ "required": {
+  "x25519": [
+   {
+    "reason": "signatures over SHA-1 and SHA-224 are left out",
+    "outcome": "AssertionError: Unexpected message from peer: Alert(fatal, handshake_failure)",
+    "conversations": [
+     "default to P-256/sha-1 when no extensions specified"
+    ]
+   }
+  ],
+  "chacha20": [
+   {
+    "reason": "versions before TLS 1.2 are left out",
+    "outcome": "AssertionError: Expected alert description \"handshake_failure\" does not match received \"protocol_version\"",
+    "conversations": [
+     "Chacha20 in TLS1.1"
+    ]
+   }
+  ],
+  "openssl-3712": [
+   {
+    "reason": "renegotiation is always refused",
+    "outcome": "AssertionError: Unexpected message from peer: Alert(fatal, no_renegotiation)",
+    "conversations": [
+     "weaved app data and handshake proto"
+    ]
+   }
+  ],
+  "renegotiation-disabled": [
+   {
+    "reason": "renegotiation is always refused",
+    "outcome": "AssertionError: Alert level 2 != 1",
+    "conversations": [
+     "try insecure (legacy) renegotiation with GET after 2nd CH",
+     "try insecure (legacy) renegotiation with incomplete GET",
+     "try secure renegotiation with GET after 2nd CH",
+     "try secure renegotiation with incomplete GET"
+    ]
+   }
+  ],
+  "renegotiation-disabled-client-cert": [
+   {
+    "reason": "the server never asks for a renegotiation, which the script waits for; renegotiation-disabled covers what the client tries",
+    "outcome": "AssertionError: Unexpected message from peer: ApplicationData(len=41)",
+    "conversations": [
+     "try insecure (legacy) renegotiation",
+     "try secure renegotiation"
+    ]
+   }
+  ],
+  "signature-algorithms": [
+   {
+    "reason": "signatures over SHA-1 and SHA-224 are left out",
+    "outcome": "AssertionError: Unexpected message from peer: Alert(fatal, handshake_failure)",
+    "conversations": [
+     "explicit SHA-1+RSA/ECDSA",
+     "implicit SHA-1 check"
+    ]
+   }
+  ],
+  "serverhello-random": [
+   {
+    "reason": "versions before TLS 1.2 are left out",
+    "outcome": "AssertionError: Unexpected message from peer: Alert(fatal, protocol_version)",
+    "times": 32,
+    "conversations": [
+     "Protocol (3, 0)",
+     "Protocol (3, 1)",
+     "Protocol (3, 2)"
+    ]
+   },
+   {
+    "reason": "versions before TLS 1.2 are left out",
+    "outcome": "AssertionError: Unexpected message from peer: Alert(fatal, unexpected_message)",
+    "times": 32,
+    "conversations": [
+     "Protocol (3, 0) in SSLv2 compatible ClientHello",
+     "Protocol (3, 1) in SSLv2 compatible ClientHello",
+     "Protocol (3, 2) in SSLv2 compatible ClientHello",
+     "Protocol (3, 3) in SSLv2 compatible ClientHello"
+    ]
+   }
+  ],
+  "ecdhe-padded-shared-secret": [
+   {
+    "reason": "versions before TLS 1.2 are left out",
+    "outcome": "AssertionError: Unexpected message from peer: Alert(fatal, protocol_version)",
+    "conversations": [
+     "Protocol (3, 0)",
+     "Protocol (3, 1) with secp256r1 group",
+     "Protocol (3, 1) with secp384r1 group",
+     "Protocol (3, 1) with x25519 group",
+     "Protocol (3, 2) with secp256r1 group",
+     "Protocol (3, 2) with secp384r1 group",
+     "Protocol (3, 2) with x25519 group"
+    ]
+   },
+   {
+    "reason": "versions before TLS 1.2 are left out",
+    "outcome": "AssertionError: Unexpected message from peer: Alert(fatal, unexpected_message)",
+    "conversations": [
+     "Protocol (3, 0) in SSLv2 compatible ClientHello",
+     "Protocol (3, 1) in SSLv2 compatible ClientHello",
+     "Protocol (3, 2) in SSLv2 compatible ClientHello",
+     "Protocol (3, 3) in SSLv2 compatible ClientHello"
+    ]
+   },
+   {
+    "reason": "X448 and finite field Diffie-Hellman are left out",
+    "outcome": "AssertionError: Unexpected message from peer: Alert(fatal, protocol_version)",
+    "conversations": [
+     "Protocol (3, 1) with x448 group",
+     "Protocol (3, 2) with x448 group"
+    ]
+   },
+   {
+    "reason": "key exchange over P-521 and P-224 is left out",
+    "outcome": "AssertionError: Unexpected message from peer: Alert(fatal, protocol_version)",
+    "conversations": [
+     "Protocol (3, 1) with secp521r1 group",
+     "Protocol (3, 2) with secp521r1 group"
+    ]
+   }
+  ],
+  "tls13-session-resumption": [
+   {
+    "reason": "resumption from a server's cache, or without a key exchange, is left out",
+    "outcome": "AssertionError: Unexpected message from peer: ApplicationData(len=41)",
+    "conversations": [
+     "session resumption - PSK_ONLY"
+    ]
+   }
+  ],
+  "tls13-version-negotiation": [
+   {
+    "reason": "versions before TLS 1.2 are left out",
+    "outcome": "AssertionError: Unexpected message from peer: Alert(fatal, protocol_version)",
+    "conversations": [
+     "fallback from TLS 1.8 to 1.1"
+    ]
+   }
+  ],
+  "client-compatibility": [
+   {
+    "reason": "old clients that offer neither TLS 1.2 nor an ECDHE suite with AEAD, or send an SSLv2 ClientHello",
+    "outcome": "AssertionError: Unexpected message from peer: Alert(fatal, handshake_failure)",
+    "conversations": [
+     "102: IE 11 on Win 7",
+     "104: IE 11 on Win 8.1",
+     "106: IE 11 on Win Phone 8.1 Update",
+     "133: IE 11 on Win 7",
+     "134: IE 11 on Win 8.1",
+     "143: IE 11 on Win 7",
+     "24: IE 11 on Win 8.1",
+     "31: Safari 5 on iOS 5.1.1",
+     "33: Safari 6 on iOS 6.0.1",
+     "35: Safari 7 on OS X 10.9",
+     "36: IE 11 on Win 7",
+     "38: Chrome 30 on Win 7",
+     "43: Opera 17 on Win 7",
+     "63: Safari 7 on iOS 7.1",
+     "65: IE 11 on Win Phone 8.1",
+     "71: IE 11 on Win 8.1",
+     "75: Safari 8 on iOS 8.0 Beta",
+     "85: Safari 8 on iOS 8.4",
+     "87: Safari 8 on OS X 10.10",
+     "95: IE 11 on Win 7",
+     "96: IE 11 on Win 8.1"
+    ]
+   },
+   {
+    "reason": "old clients that offer neither TLS 1.2 nor an ECDHE suite with AEAD, or send an SSLv2 ClientHello",
+    "outcome": "AssertionError: Unexpected message from peer: Alert(fatal, protocol_version)",
+    "conversations": [
+     "101: IE 8 on XP",
+     "10: Chrome 27 on Win 7",
+     "113: IE 8-10 on Win 7",
+     "11: Chrome 28 on Win 7",
+     "12: Chrome 29 on Win 7",
+     "13: Firefox 21 on Win 7",
+     "14: Firefox 10.0.12 ESR on Win 7",
+     "15: Firefox 17.0.7 ESR on Win 7",
+     "16: Firefox 21 on Fedora 19",
+     "17: Firefox 22 on Win 7",
+     "19: IE 7 on Vista",
+     "20: IE 8 on XP",
+     "21: IE 8 on Win 7",
+     "22: IE 9 on Win 7",
+     "23: IE 8-10 on Win 7",
+     "26: Java 7u25 on unknown",
+     "27: OpenSSL 0.9.8y on unknown",
+     "29: Opera 12.15 on Win 7",
+     "30: Opera 15 on Win 7",
+     "32: Safari 5.1.9 on OS X 10.6.8",
+     "34: Safari 6.0.4 on OS X 10.8.4",
+     "37: Firefox 24 on Win 7",
+     "39: Opera 16 on Win 7",
+     "40: Googlebot Oct 2013 on unknown",
+     "41: BingBot Dec 2013 on unknown",
+     "42: Yahoo Slurp Oct 2013 on unknown",
+     "44: Tor 17.0.9 on Win 7",
+     "47: BingPreview Dec 2013 on unknown",
+     "48: Firefox 24.2.0 ESR on Win 7",
+     "50: Firefox 26 on Win 8",
+     "52: YandexBot 3.0 on unknown",
+     "56: Android 2.3.7 on unknown",
+     "58: Android 4.0.4 on unknown",
+     "59: Android 4.1.1 on unknown",
+     "60: Android 4.2.2 on unknown",
+     "61: Android 4.3 on unknown",
+     "64: IE 10 on Win Phone 8.0",
+     "68: YandexBot May 2014 on unknown",
+     "72: Googlebot Jun 2014 on unknown",
+     "74: BingPreview Jun 2014 on unknown",
+     "94: Baidu Jan 2015 on unknown"
+    ]
+   },
+   {
+    "reason": "old clients that offer neither TLS 1.2 nor an ECDHE suite with AEAD, or send an SSLv2 ClientHello",
+    "outcome": "AssertionError: Unexpected message from peer: Alert(fatal, unexpected_message)",
+    "conversations": [
+     "100: IE 6 on XP",
+     "18: IE 6 on XP",
+     "25: Java 6u45 on unknown"
+    ]
+   }
+  ],
+  "extended-master-secret-extension": [
+   {
+    "reason": "renegotiation is always refused",
+    "outcome": "AssertionError: Unexpected message from peer: Alert(fatal, no_renegotiation)",
+    "conversations": [
+     "extended master secret with renegotiation",
+     "renegotiate with EMS in session without EMS",
+     "renegotiate without EMS in session with EMS"
+    ]
+   },
+   {
+    "reason": "versions before TLS 1.2 are left out",
+    "outcome": "AssertionError: Unexpected message from peer: Alert(fatal, protocol_version)",
+    "conversations": [
+     "extended master secret in TLSv1.1",
+     "sanity TLSv1.1"
+    ]
+   }
+  ],
+  "legacy-renegotiation": [
+   {
+    "reason": "renegotiation is always refused",
+    "outcome": "AssertionError: Expected alert description \"handshake_failure\" does not match received \"no_renegotiation\"",
+    "conversations": [
+     "sending both SCSV and renegotiation_info in renegotiated handshake",
+     "sending both SCSV and renegotiation_info in renegotiation+resumption"
+    ]
+   },
+   {
+    "reason": "renegotiation is always refused",
+    "outcome": "AssertionError: Unexpected message from peer: Alert(fatal, no_renegotiation)",
+    "conversations": [
+     "insecure (legacy) renegotiation with GET after 2nd handshake",
+     "insecure (legacy) renegotiation with incomplete GET",
+     "secure renegotiation with GET after 2nd handshake",
+     "secure renegotiation with incomplete GET"
+    ]
+   }
+  ],
+  "renegotiation-changed-clienthello": [
+   {
+    "reason": "renegotiation is always refused",
+    "outcome": "AssertionError: Expected alert description \"handshake_failure\" does not match received \"no_renegotiation\"",
+    "conversations": [
+     "drop extended_master_secret in renegotiation"
+    ]
+   },
+   {
+    "reason": "renegotiation is always refused",
+    "outcome": "AssertionError: Unexpected message from peer: Alert(fatal, no_renegotiation)",
+    "conversations": [
+     "drop 18 in renegotiation",
+     "drop alpn in renegotiation",
+     "drop ec_point_formats in renegotiation",
+     "drop key_share in renegotiation",
+     "drop post_handshake_auth in renegotiation",
+     "drop pre_shared_key in renegotiation",
+     "drop psk_key_exchange_modes in renegotiation",
+     "drop status_request in renegotiation",
+     "drop supported_groups in renegotiation",
+     "drop supported_versions in renegotiation",
+     "sanity - renegotiation"
+    ]
+   }
+  ],
+  "sig-algs-renegotiation-resumption": [
+   {
+    "reason": "renegotiation is always refused",
+    "outcome": "AssertionError: Expected alert description \"handshake_failure\" does not match received \"no_renegotiation\"",
+    "conversations": [
+     "renegotiation without signature_algorithms ext"
+    ]
+   },
+   {
+    "reason": "renegotiation is always refused",
+    "outcome": "AssertionError: Unexpected message from peer: Alert(fatal, no_renegotiation)",
+    "conversations": [
+     "renegotiation with only rsa+sha-1 in signature_algorithms ext",
+     "renegotiation with session_id resumption without signature_algorithms and signature_algorithms_cert ext",
+     "renegotiation with session_id resumption without signature_algorithms ext",
+     "renegotiation with session_id resumption without signature_algorithms_cert ext",
+     "renegotiation without signature_algorithms and sig_algs_cert ext",
+     "renegotiation without signature_algorithms_cert ext",
+     "sanity - renegotiation",
+     "sanity - renegotiation with session_id resumption"
+    ]
+   },
+   {
+    "reason": "signatures over SHA-1 and SHA-224 are left out",
+    "outcome": "AssertionError: Unexpected message from peer: Alert(fatal, handshake_failure)",
+    "conversations": [
+     "rsa+sha1 in signature_algorithms ext",
+     "without signature_algorithms and signature_algorithms_cert ext"
+    ]
+   }
+  ],
+  "fallback-scsv": [
+   {
+    "reason": "versions before TLS 1.2 are left out",
+    "outcome": "AssertionError: Unexpected message from peer: Alert(fatal, protocol_version)",
+    "conversations": [
+     "record TLSv1.1 hello TLSv1.1",
+     "sanity - TLSv1.1"
+    ]
+   }
+  ],
+  "ecdhe-rsa-key-share-random": [
+   {
+    "reason": "versions before TLS 1.2 are left out",
+    "outcome": "AssertionError: Unexpected message from peer: Alert(fatal, protocol_version)",
+    "times": 32,
+    "conversations": [
+     "Protocol (3, 0)",
+     "Protocol (3, 1) with secp256r1 group",
+     "Protocol (3, 1) with secp384r1 group",
+     "Protocol (3, 1) with x25519 group",
+     "Protocol (3, 2) with secp256r1 group",
+     "Protocol (3, 2) with secp384r1 group",
+     "Protocol (3, 2) with x25519 group"
+    ]
+   },
+   {
+    "reason": "versions before TLS 1.2 are left out",
+    "outcome": "AssertionError: Unexpected message from peer: Alert(fatal, unexpected_message)",
+    "times": 32,
+    "conversations": [
+     "Protocol (3, 0) in SSLv2 compatible ClientHello",
+     "Protocol (3, 1) in SSLv2 compatible ClientHello",
+     "Protocol (3, 2) in SSLv2 compatible ClientHello",
+     "Protocol (3, 3) in SSLv2 compatible ClientHello"
+    ]
+   },
+   {
+    "reason": "X448 and finite field Diffie-Hellman are left out",
+    "outcome": "AssertionError: Unexpected message from peer: Alert(fatal, protocol_version)",
+    "times": 32,
+    "conversations": [
+     "Protocol (3, 1) with x448 group",
+     "Protocol (3, 2) with x448 group"
+    ]
+   },
+   {
+    "reason": "key exchange over P-521 and P-224 is left out",
+    "outcome": "AssertionError: Unexpected message from peer: Alert(fatal, protocol_version)",
+    "times": 32,
+    "conversations": [
+     "Protocol (3, 1) with secp521r1 group",
+     "Protocol (3, 2) with secp521r1 group"
+    ]
+   }
+  ],
+  "alpn-negotiation": [
+   {
+    "reason": "renegotiation is always refused",
+    "outcome": "AssertionError: Unexpected message from peer: Alert(fatal, no_renegotiation)",
+    "conversations": [
+     "renegotiation 2nd handshake alpn",
+     "renegotiation with protocol change",
+     "renegotiation without protocol change"
+    ]
+   }
+  ],
+  "downgrade-protection": [
+   {
+    "reason": "versions before TLS 1.2 are left out",
+    "outcome": "AssertionError: Unexpected message from peer: Alert(fatal, protocol_version)",
+    "conversations": [
+     "TLS 1.3 downgrade check for Protocol (3, 1)",
+     "TLS 1.3 downgrade check for Protocol (3, 2)"
+    ]
+   }
+  ],
+  "certificate-verify-malformed-sig": [
+   {
+    "reason": "signatures over SHA-1 and SHA-224 are left out",
+    "outcome": "AssertionError: Expected alert description \"decrypt_error\" does not match received \"illegal_parameter\"",
+    "conversations": [
+     "SHA-256 signature in SHA-1 envelope"
+    ]
+   },
+   {
+    "reason": "signatures over SHA-1 and SHA-224 are left out",
+    "outcome": "AssertionError: Unexpected message from peer: Alert(fatal, illegal_parameter)",
+    "times": 2,
+    "conversations": [
+     "sanity - sha1"
+    ]
+   },
+   {
+    "reason": "versions before TLS 1.2 are left out",
+    "outcome": "AssertionError: Expected alert description \"decrypt_error\" does not match received \"illegal_parameter\"",
+    "conversations": [
+     "TLSv1.1 signature in SHA-1 TLSv1.2 envelope"
+    ]
+   }
+  ],
+  "rsa-sigs-on-certificate-verify": [
+   {
+    "reason": "signatures over SHA-1 and SHA-224 are left out",
+    "outcome": "AssertionError: Unexpected message from peer: Alert(fatal, illegal_parameter)",
+    "conversations": [
+     "check sha1 w/sha256 PRF",
+     "check sha1 w/sha384 PRF"
+    ]
+   }
+  ],
+  "ecdsa-in-certificate-verify": [
+   {
+    "reason": "signatures over SHA-1 and SHA-224 are left out",
+    "outcome": "AssertionError: Expected alert description \"decrypt_error\" does not match received \"illegal_parameter\"",
+    "conversations": [
+     "make sha1+ecdsa signature, advertise it as sha224+ecdsa in CertificateVerify",
+     "make sha224+ecdsa signature, advertise it as sha1+ecdsa in CertificateVerify",
+     "make sha256+ecdsa signature, advertise it as sha1+ecdsa in CertificateVerify",
+     "make sha256+ecdsa signature, advertise it as sha224+ecdsa in CertificateVerify",
+     "make sha384+ecdsa signature, advertise it as sha1+ecdsa in CertificateVerify",
+     "make sha384+ecdsa signature, advertise it as sha224+ecdsa in CertificateVerify",
+     "make sha512+ecdsa signature, advertise it as sha1+ecdsa in CertificateVerify",
+     "make sha512+ecdsa signature, advertise it as sha224+ecdsa in CertificateVerify"
+    ]
+   },
+   {
+    "reason": "signatures over SHA-1 and SHA-224 are left out",
+    "outcome": "AssertionError: Unexpected message from peer: Alert(fatal, illegal_parameter)",
+    "conversations": [
+     "make sha1+ecdsa signature in CertificateVerify",
+     "make sha224+ecdsa signature in CertificateVerify"
+    ]
+   }
+  ],
+  "signature-algorithms#2": [
+   {
+    "reason": "signatures over SHA-1 and SHA-224 are left out",
+    "outcome": "AssertionError: Unexpected message from peer: Alert(fatal, handshake_failure)",
+    "conversations": [
+     "explicit SHA-1+RSA/ECDSA",
+     "implicit SHA-1 check"
+    ]
+   }
+  ]
+ },
  "groups": [
   {"server": ["-cert", "tests/serverX509Cert.pem", "-key", "tests/serverX509Key.pem", "-groups", "X25519MLKEM768:X25519:P-256:P-384"], "tests": [
    ["test-tls13-ccs.py"],

@@ -85,6 +85,20 @@ class Replace(Case):
                 os.replace = plain
             self.assertEqual(content(), "first\n")
 
+            # The mode of the old file stays, a new one follows the umask.
+            for mode in 0o600, 0o640:
+                os.chmod(path, mode)
+                replace(path, "x\n")
+                self.assertEqual(os.stat(path).st_mode & 0o777, mode)
+            for mask in 0o077, 0o022:
+                os.unlink(path)
+                before = os.umask(mask)
+                try:
+                    replace(path, "x\n")
+                finally:
+                    os.umask(before)
+                self.assertEqual(os.stat(path).st_mode & 0o777, 0o666 & ~mask)
+
 
 class Bogo(Case):
     """bogo.sh with a runner that only pretends."""
@@ -196,6 +210,13 @@ class Bogo(Case):
         self.bogo(True, self.GOOD)
         self.bogo(False, None, status=0)
 
+    def test_other_run_in_the_same_place(self):
+        other = "\n".join(f"open({self.path('out', 'bogo-zig.' + kind)!r}, 'w').write('of another run')" for kind in ("json", "log"))
+        self.bogo(True, self.GOOD, end=textwrap.indent(other, " " * 12).strip())
+        self.assertEqual(sorted(os.listdir(self.path("out"))), ["bogo-zig.json", "bogo-zig.log"])
+        with open(self.path("out", "bogo-zig.log")) as f:
+            self.assertEqual(f.read().strip(), self.LOG.strip())
+
     def test_second_attempt(self):
         self.bogo(False, self.GOOD, log=self.LOG + "Retrying B-One (signal: aborted)\n", shows=["B-One (signal: aborted)"])
 
@@ -238,7 +259,8 @@ class Bogo(Case):
     def test_update_names_the_lists_that_include_it(self):
         self.assertNotIn("run these again", self.bogo(True, self.GOOD, "--update"))
         self.write("bogo-b.txt", "include bogo-zig.txt\n")
-        self.write("bogo-a.txt", "include bogo-b.txt\n")
+        self.write("bogo-a.txt", "include   ./bogo-b.txt \n")
+        self.write("bogo-c.txt", "include bogo-zigzag.txt\n")
         self.bogo(True, self.GOOD, "--update", shows=["run these again, which include it: bogo-a.txt, bogo-b.txt\n"])
 
     def test_include(self):
@@ -262,7 +284,8 @@ class Anvil(Case):
         import os, sys
         at = sys.argv.index("-c")
         run = sys.argv[at + 1]
-        for path, real in ("/w/", "./"), ("/output", "out"), ("/tmp/connect", "./connect"):
+        os.environ["OUT"], = [text.removesuffix(":/output") for text in sys.argv if text.endswith(":/output")]
+        for path, real in ("/w/", "./"), ("/output", os.environ["OUT"]), ("/tmp/connect", "./connect"):
             run = run.replace(path, real)
         os.environ["PATH"] = os.getcwd() + "/bin:" + os.environ["PATH"]
         os.execvp("bash", ["bash", "-c", run] + sys.argv[at + 2:])
@@ -285,7 +308,7 @@ class Anvil(Case):
         report = {"TotalTests": count, "FinishedTests": count if finished is None else finished, "TestSuiteErrorTests": 0}
         self.write("ready/report.json", json.dumps(report))
         connect = "./connect; ./connect\n" if role == "client" else ""
-        self.write("bin/java", f"#!/bin/sh\n{connect}cp -r ready out/results\n{then}\nexit {status}\n", 0o755)
+        self.write("bin/java", f"#!/bin/sh\n{connect}cp -r ready $OUT/results\n{then}\nexit {status}\n", 0o755)
         self.run_script(good, "bash", self.path("anvil.sh"), role, "peer", "file", "file", "out", shows=shows, PODMAN=self.write("podman", self.PODMAN, 0o755))
 
     def test_all(self):
@@ -304,6 +327,10 @@ class Anvil(Case):
         self.anvil(False, self.GOOD, peer="echo thread 1 panic: oh; exec sleep 60", shows=["the peer crashed"])
         self.anvil(True, self.GOOD)
 
+    def test_other_run_in_the_same_place(self):
+        self.anvil(True, self.GOOD, then="rm -rf out/results; mkdir out/results; echo 9 > out/ended; : > out/peer.log")
+        self.assertEqual(sorted(os.listdir(self.path("out"))), ["anvil.log", "peer.log", "results"])
+
     def test_client_ends(self):
         self.anvil(True, self.GOOD, role="client", peer="echo refused; exit 1")
         self.anvil(False, self.GOOD, role="client", peer="echo refused; kill -9 $$", shows=["the peer ended with status 137"])
@@ -317,14 +344,14 @@ class Tlsfuzzer(Case):
     EXPECTED = {"a": {"pass": 3, "failures": [
         {"kind": "outside", "reason": "never", "outcome": REFUSED["insecure renegotiation"], "conversations": ["insecure renegotiation"]}]}}
 
-    def fuzz(self, good, passed=PASSED, failed=REFUSED, expected=EXPECTED, *flags, shows=(), end="", fail_count=None, status=None, peer="time.sleep(60)"):
+    def fuzz(self, good, passed=PASSED, failed=REFUSED, expected=EXPECTED, *flags, shows=(), end="", fail_count=None, status=None, peer="time.sleep(60)", required=None):
         self.write("peer", f"#!/usr/bin/env python3\nimport os, time\nprint('listening on 1', flush=True)\n{peer}\n", 0o755)
         log = "".join(f"{name} ...\nOK\n\n" for name in passed)
         log += "".join(f"{name} ...\nError encountered\nError while processing\nTraceback (most recent call last):\n  File \"x\", line 1\n    raise\n{error}\n\n" for name, error in failed.items())
         log += f"Test end\nTOTAL: 9\nSKIP: 0\nPASS: {len(passed)}\nXFAIL: 0\nFAIL: {len(failed) if fail_count is None else fail_count}\nXPASS: 0\n"
         log += "FAILED:\n\t" + "\n\t".join(map(repr, failed)) + "\n" if failed else ""
         self.write("scripts/test-a.py", f"import os, sys, time\nprint({log!r}, flush=True)\n{end}\nsys.exit({int(bool(failed)) if status is None else status})\n")
-        self.write("list.json", json.dumps({"scripts": {}, "groups": [{"server": [], "tests": [["test-a.py"]]}]}))
+        self.write("list.json", json.dumps({"scripts": {}, "required": required or {}, "groups": [{"server": [], "tests": [["test-a.py"]]}]}))
         self.write("expected.json", json.dumps(expected))
         return self.run_script(good, sys.executable, "-I", os.path.join(HERE, "tlsfuzzer.py"), self.dir, sys.executable, "peer", "out",
                                "--list", "list.json", "--expected", "expected.json", *flags, shows=shows)
@@ -410,8 +437,45 @@ class Tlsfuzzer(Case):
         self.fuzz(False, self.PASSED, changed, self.EXPECTED, "--update", shows=["no reason for"])
         self.assertEqual(self.updated()["a"]["failures"], [{"kind": "known", "reason": "?", "outcome": "AssertionError: other", "conversations": ["insecure renegotiation"]}])
         # A script that is no longer in the list leaves nothing behind.
-        self.fuzz(True, self.PASSED, self.REFUSED, {**self.EXPECTED, "b": {"pass": 1}}, "--update")
+        self.fuzz(True, self.PASSED, self.REFUSED, {**self.EXPECTED, "b": {"pass": 1}}, "--update", shows=["removed b: not a script of the list"])
         self.assertEqual(self.updated(), self.EXPECTED)
+
+    def test_required_refusal(self):
+        name, outcome = "insecure renegotiation", self.REFUSED["insecure renegotiation"]
+        required = {"a": [{"reason": "never", "outcome": outcome, "conversations": [name]}]}
+        plain = {"a": {"pass": 3}}
+        for flags in (), ("--update",):
+            self.fuzz(True, self.PASSED, self.REFUSED, plain, *flags, required=required, shows=["(required: never)", "1 required refusals"])
+            self.assertEqual(self.updated(), plain)
+            # Accepted, refused in another way, and gone.
+            self.fuzz(False, self.PASSED + [name], {}, plain, *flags, required=required, shows=[f"not refused as required: {name}"])
+            self.assertEqual(self.updated(), plain)
+            self.fuzz(False, self.PASSED, {name: "AssertionError: Timeout"}, plain, *flags, required=required, shows=[f"instead of the required refusal: {name}: AssertionError: Timeout"])
+            self.assertEqual(self.updated(), plain)
+            self.fuzz(False, self.PASSED, {}, plain, *flags, required=required, shows=[f"not refused as required: {name}"])
+            self.assertEqual(self.updated(), plain)
+        self.fuzz(False, self.PASSED, self.REFUSED, self.EXPECTED, required=required, shows=["listed besides the required refusal"])
+        self.fuzz(False, expected=self.EXPECTED, required={"b": required["a"]}, shows=["WRONG b: not a script of the list"])
+        self.fuzz(False, required={"a": [{**required["a"][0], "reason": "?"}]}, expected=plain, shows=["no reason for"])
+
+    def test_required_table(self):
+        # A renegotiation, an old version or SHA-1 cannot slip in by --update.
+        with open(os.path.join(HERE, "tlsfuzzer.json")) as f:
+            required = json.load(f)["required"]
+        names = {(script, name) for script, refusals in required.items() for refusal in refusals for name in refusal["conversations"]}
+        for one in (("legacy-renegotiation", "insecure (legacy) renegotiation with incomplete GET"),
+                    ("renegotiation-disabled", "try insecure (legacy) renegotiation with incomplete GET"),
+                    ("extended-master-secret-extension", "extended master secret with renegotiation"),
+                    ("serverhello-random", "Protocol (3, 1)"), ("signature-algorithms", "explicit SHA-1+RSA/ECDSA")):
+            self.assertIn(one, names)
+
+    def test_update_with_another_list(self):
+        self.fuzz(True)
+        script = shutil.copy(os.path.join(HERE, "tlsfuzzer.py"), self.dir)
+        shutil.copy(self.path("expected.json"), self.path("tlsfuzzer-expected.json"))
+        command = [sys.executable, "-I", script, self.dir, sys.executable, "peer", "out", "--list", "list.json"]
+        self.run_script(True, *command)
+        self.run_script(False, *command, "--update", shows=["needs an --expected of your own"])
 
     def test_update_keeps_what_broke_down(self):
         self.fuzz(False, [], {}, self.EXPECTED, "--update", shows=["the script broke down"])

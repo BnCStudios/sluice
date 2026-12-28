@@ -39,6 +39,14 @@ class Broken(Exception):
     """The run or the list cannot be trusted at all."""
 
 
+def included(path, line):
+    """The list that a line of the list at `path` includes, or None."""
+    words = line.split()
+    if len(words) != 2 or words[0] != "include":
+        return None
+    return os.path.realpath(os.path.join(os.path.dirname(path), words[1]))
+
+
 def load(path):
     """Returns the comment and include lines, the included entries and all
     entries; an entry is a result and its reason."""
@@ -53,11 +61,11 @@ def load(path):
         if not line or line.startswith("#"):
             head.append(line)
             continue
-        if line.startswith("include "):
+        if other := included(path, line):
             if seen:
                 raise Broken(f"{path}: include comes first")
             head.append(line)
-            base = load(os.path.join(os.path.dirname(path), line.split()[1]))[2]
+            base = load(other)[2]
             entries = dict(base)
             continue
         entry, _, reason = line.partition("  # ")
@@ -79,11 +87,18 @@ def load(path):
 def replace(path, text):
     """Whatever stops this, or another update at the same time, leaves a whole
     file: the old one or a new one."""
-    handle, new = tempfile.mkstemp(prefix=os.path.basename(path) + ".", dir=os.path.dirname(os.path.abspath(path)))
+    path = os.path.realpath(path)
+    if os.path.exists(path):
+        mode = os.stat(path).st_mode & 0o777
+    else:
+        mask = os.umask(0)
+        os.umask(mask)
+        mode = 0o666 & ~mask
+    handle, new = tempfile.mkstemp(prefix=os.path.basename(path) + ".", dir=os.path.dirname(path))
     try:
         with open(handle, "w", newline="\n") as f:
             f.write(text)
-        os.chmod(new, 0o644)
+        os.chmod(new, mode)
         os.replace(new, path)
     except BaseException:
         os.unlink(new)
@@ -113,7 +128,7 @@ def including(path):
     found = []
     for other in sorted(glob.glob(os.path.join(glob.escape(os.path.dirname(path)), "*.txt"))):
         with open(other) as f:
-            if f"include {os.path.basename(path)}" in f.read().splitlines():
+            if os.path.realpath(path) in [included(other, line) for line in f.read().splitlines()]:
                 found += [os.path.basename(other)] + including(other)
     return sorted(set(found))
 

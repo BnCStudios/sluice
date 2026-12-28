@@ -40,14 +40,21 @@ case $mode in *-store) flags+=(-shim-extra-flags -verify-with-store) ;; esac
 [ -z "$only" ] || flags+=(-test "$only")
 [ -x "$shim" ] || { echo "$shim is not a program" >&2; exit 2; }
 cd "$source/ssl/test/runner"
-runner=${RUNNER:-$out/runner}
-[ -n "${RUNNER:-}" ] || go test -c -o "$runner" .
-# The runner leaves its certificates behind when a test fails.
+# All files of this run stay in a directory of its own until it is judged, so
+# that another run with the same out dir cannot mix with it. The runner also
+# leaves its certificates there when a test fails.
 TMPDIR=$(mktemp -d "$out/tmp.XXXXXX"); export TMPDIR
-trap 'rm -rf "$TMPDIR"' EXIT
-json=$out/bogo-$mode.json log=$out/bogo-$mode.log status=0
-rm -f "$json"
+json=$TMPDIR/bogo-$mode.json log=$TMPDIR/bogo-$mode.log status=0
+finish() {
+  for file in "$json" "$log" "$TMPDIR/runner"; do
+    if [ -e "$file" ]; then mv -f "$file" "$out/"; elif [ "$file" = "$json" ]; then rm -f "$out/${json##*/}"; fi
+  done
+  rm -rf "$TMPDIR"
+}
+trap finish EXIT
+runner=${RUNNER:-$TMPDIR/runner}
+[ -n "${RUNNER:-}" ] || go test -c -o "$runner" .
 timeout -k 10 "${TIMEOUT:-1800}" "$runner" -test.v "${flags[@]}" -json-output "$json" > "$log" 2>&1 < /dev/null || status=$?
 python3 -I "$here/baseline.py" bogo "$json" "$status" "$log" "$here/bogo-$mode.txt" --only "$only" "${update[@]}" && exit
-echo "the runner's output is in $log" >&2
+echo "the runner's output is in $out/${log##*/}" >&2
 exit 1
