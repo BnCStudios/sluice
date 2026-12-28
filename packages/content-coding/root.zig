@@ -84,7 +84,9 @@ pub const Options = struct {
     /// Output up to this size may have any ratio.
     expansion_floor_bytes: u64 = 1024 * 1024,
     /// Largest history window. A `zstd` window is never accepted above
-    /// `zstd_window_bytes_max`; `br` windows end at 16 MiB.
+    /// `zstd_window_bytes_max`; `br` windows end at 16 MiB. `gzip` and `deflate`
+    /// always need `deflate_window_bytes`: gzip and bare deflate data declare no
+    /// window, and a smaller one that a zlib header declares is not relied on.
     max_window_bytes: u32 = 16 * 1024 * 1024,
     /// What to do with bytes after a complete body. Zero bytes after a gzip
     /// member are padding and always accepted.
@@ -94,6 +96,9 @@ pub const Options = struct {
         ignore,
     } = .reject,
 };
+
+/// How far back deflate data may refer (RFC 1951).
+pub const deflate_window_bytes = flate.history_len;
 
 /// RFC 9659: receivers need not support more, and senders must not use more.
 pub const zstd_window_bytes_max = 8 * 1024 * 1024;
@@ -470,6 +475,7 @@ const Deflate = struct {
         phase: switch (self.phase) {
             .header => {
                 if (gzip) try readGzipHeader(input) else self.bare = !try readZlibHeader(input);
+                if (layer.decoder.options.max_window_bytes < deflate_window_bytes) return error.WindowLimitExceeded;
                 self.started = true;
                 self.inflate = .init(input, .raw, &.{});
                 self.crc = .init();
