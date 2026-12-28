@@ -657,6 +657,17 @@ pub fn build(b: *std.Build) !void {
     const replay_step = b.step("sim-check", "Replay deterministic duplex streams (-- --seed N --count N)");
     replay_step.dependOn(&replay.step);
 
+    const quic_sim_mod = b.createModule(.{
+        .root_source_file = b.path("packages/quic_zig/sim_replay.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const quic_sim = b.addRunArtifact(b.addExecutable(.{ .name = "quic-sim", .root_module = quic_sim_mod }));
+    quic_sim.addPassthruArgs();
+    quic_sim.has_side_effects = true;
+    const quic_sim_step = b.step("quic-sim", "Run QUIC loss recovery over a seeded faulty network (-- --scenario NAME --seed N --count N)");
+    quic_sim_step.dependOn(&quic_sim.step);
+
     const harness_step = b.step("zig-tls-harness", "Build the TLS conformance test programs against the selected -Dtls-backend");
     if (enable_tls and libcrypto != null and libssl != null) {
         addTlsHarness(b, harness_step, .{
@@ -793,6 +804,7 @@ pub fn build(b: *std.Build) !void {
     });
     const named_tests = [_]NamedTest{
         .{ .step_name = "test-sim", .desc = "Check stream replay and its failure detection", .mod = replay_mod },
+        .{ .step_name = "test-quic-recovery", .desc = "Run QUIC loss recovery, congestion control and network simulation tests", .mod = quic_sim_mod },
         .{
             .step_name = "test-origin-queue",
             .desc = "Run reverse-proxy origin queue unit tests",
@@ -1058,6 +1070,19 @@ pub fn build(b: *std.Build) !void {
                 },
                 .make_imports = makeSinebarAuditImports,
                 .configure_module = configureSinebarAuditModule,
+            });
+            sinebar_build.addAuditMatrix(b, audit_sinebar_step, .{
+                .name = "quic-recovery-sinebar-audit",
+                .root_source_file = b.path("packages/quic_zig/sim_audit.zig"),
+                .target = target,
+                .modes = &.{ .debug, .safe, .fast },
+                .profile = switch (audit_profile_opt) {
+                    .smoke => .smoke,
+                    .deep => .deep,
+                },
+                .imports = &.{
+                    .{ .name = "sinebar", .module = sinebar_mod },
+                },
             });
         }
     }
