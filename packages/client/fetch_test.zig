@@ -632,6 +632,8 @@ test "an address check also covers the peer of a kept connection" {
     rule.refused = .{ 127, 0, 0, 1 };
     try testing.expectError(error.RefusedByRule, origin.get("127.0.0.1", options));
     try testing.expectEqual(0, connections.len);
+    // The refusal ends the call: no new connection is tried.
+    try testing.expectEqual(3, rule.seen);
 
     // So does the policy.
     rule.refused = null;
@@ -739,29 +741,37 @@ test "an https fetch verifies the chain and the URL host" {
 
     const Server = struct {
         fn run(task_io: Io, server: *net.Server, ssl_ctx: *c.SSL_CTX, refused: *Io.Event) void {
+            var group: Io.Group = .init;
+            defer group.cancel(task_io);
             while (true) {
                 const stream = server.accept(task_io) catch return;
-                defer stream.close(task_io);
-                const ssl = c.SSL_new(ssl_ctx) orelse return;
-                defer c.SSL_free(ssl);
-                if (c.SSL_set_fd(ssl, @intCast(stream.socket.handle)) != 1) return;
-                if (c.SSL_accept(ssl) != 1) {
-                    c.ERR_clear_error();
-                    continue;
-                }
-                var request: [1024]u8 = undefined;
-                if (c.SSL_read(ssl, &request, request.len) <= 0) continue;
+                group.concurrent(task_io, answer, .{ task_io, stream, ssl_ctx, refused }) catch return stream.close(task_io);
+            }
+        }
+
+        fn answer(task_io: Io, stream: net.Stream, ssl_ctx: *c.SSL_CTX, refused: *Io.Event) Io.Cancelable!void {
+            defer stream.close(task_io);
+            const ssl = c.SSL_new(ssl_ctx) orelse return;
+            defer c.SSL_free(ssl);
+            if (c.SSL_set_fd(ssl, @intCast(stream.socket.handle)) != 1) return;
+            if (c.SSL_accept(ssl) != 1) {
+                c.ERR_clear_error();
+                return;
+            }
+            var request: [1024]u8 = undefined;
+            while (c.SSL_read(ssl, &request, request.len) > 0) {
                 if (std.mem.startsWith(u8, &request, "POST ")) {
                     // Refuses the upload and leaves it unread until the client is done.
-                    task_io.sleep(.fromMilliseconds(100), .awake) catch return;
+                    try task_io.sleep(.fromMilliseconds(100), .awake);
                     const refusal = "HTTP/1.1 413 Payload Too Large\r\nContent-Length: 9\r\n\r\ntoo large";
                     _ = c.SSL_write(ssl, refusal, refusal.len);
-                    refused.wait(task_io) catch return;
-                    continue;
+                    return refused.wait(task_io);
                 }
                 const reply = "HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nsecure";
                 _ = c.SSL_write(ssl, reply, reply.len);
+                if (std.mem.startsWith(u8, &request, "GET /keep ")) continue;
                 _ = c.SSL_shutdown(ssl);
+                return;
             }
         }
 
@@ -832,4 +842,22 @@ test "an https fetch verifies the chain and the URL host" {
     options.trust = .{ .roots = &trusted };
     const by_address = try std.fmt.bufPrint(&url_buf, "https://127.0.0.1:{d}/", .{port});
     try testing.expectError(error.CertificateHostMismatch, root.fetch(io, gpa, by_address, options, &response));
+
+    // A kept connection serves only the store that it was verified with, not
+    // the next one in the same variable.
+    var connections: root.IdleConnections = .{ .gpa = gpa };
+    defer connections.deinit(io);
+    var roots = try Server.anchors(@ptrCast(@alignCast(ca.cert)));
+    defer roots.deinit();
+    options.trust = .{ .roots = &roots };
+    options.connections = &connections;
+    const kept = try std.fmt.bufPrint(&url_buf, "https://localhost:{d}/keep", .{port});
+    for (0..2) |_| {
+        try testing.expectEqualStrings("secure", (try root.fetch(io, gpa, kept, options, &response)).body);
+        try testing.expectEqual(1, connections.len);
+    }
+    const next = try Server.anchors(@ptrCast(@alignCast(other_ca.cert)));
+    roots.deinit();
+    roots = next;
+    try testing.expectError(error.TlsCertificateNotVerified, root.fetch(io, gpa, kept, options, &response));
 }

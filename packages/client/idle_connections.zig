@@ -42,7 +42,8 @@ pub const IdleConnections = struct {
         scheme: fetch.Scheme,
         host: []const u8,
         port: u16,
-        trust: ?*const fetch.Roots,
+        /// `Roots.identity`, or null for the system's anchors.
+        trust: ?u64,
         min_tls_version: MinTlsVersion,
 
         fn eql(a: Key, b: Key) bool {

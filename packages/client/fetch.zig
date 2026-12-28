@@ -147,7 +147,8 @@ fn isNumericLabel(label: []const u8) bool {
 
 /// Trust anchors for `https` servers. Load once and share between calls to
 /// avoid reading the system store for every request. Keep at a stable address
-/// while in use; calls on several threads may share one value.
+/// while in use; calls on several threads may share one value. Kept connections
+/// go by the store: load another one instead of changing `bundle`.
 pub const Roots = struct {
     gpa: std.mem.Allocator,
     bundle: Certificate.Bundle,
@@ -156,6 +157,10 @@ pub const Roots = struct {
     /// download cannot be canceled and may outlast the timeouts of `fetch`.
     /// Needs a thread-safe `gpa`.
     allow_system_fallback: bool = false,
+    /// See `identity`. Zero until it is asked for.
+    id: std.atomic.Value(u64) = .init(0),
+
+    var ids: std.atomic.Value(u64) = .init(0);
 
     /// Loads the trust anchors of the operating system.
     pub fn system(gpa: std.mem.Allocator, io: Io) !Roots {
@@ -171,6 +176,15 @@ pub const Roots = struct {
     pub fn only(gpa: std.mem.Allocator, bundle: Certificate.Bundle) error{EmptyTrustStore}!Roots {
         if (bundle.map.count() == 0) return error.EmptyTrustStore;
         return .{ .gpa = gpa, .bundle = bundle };
+    }
+
+    /// A number that no other store in this process has or will have. The
+    /// address is not enough: a later store can lie at the same one.
+    pub fn identity(self: *Roots) u64 {
+        const known = self.id.load(.monotonic);
+        if (known != 0) return known;
+        const new = ids.fetchAdd(1, .monotonic) + 1;
+        return self.id.cmpxchgStrong(0, new, .monotonic, .monotonic) orelse new;
     }
 
     pub fn deinit(self: *Roots) void {
@@ -401,7 +415,12 @@ const Exchange = struct {
         if (self.options.upload == null and self.options.body.len == 0 and self.options.method.isIdempotent()) {
             if (store.take(self.io, self.key())) |kept| {
                 self.conn = kept;
-                if (self.permitted(kept.peer)) {
+                const usable = self.permitted(kept.peer) catch |err| {
+                    kept.close();
+                    store.free(kept);
+                    return err;
+                };
+                if (usable) {
                     if (self.requestKeeping(store)) |response| return response else |err| {
                         if (self.answered or err == error.Canceled or err == error.TotalTimeout) return err;
                     }
@@ -427,15 +446,15 @@ const Exchange = struct {
             .port = self.url.port,
             .trust = switch (self.options.trust) {
                 .system => null,
-                .roots => |roots| roots,
+                .roots => |roots| roots.identity(),
             },
             .min_tls_version = self.options.min_tls_version,
         };
     }
 
-    fn permitted(self: *const Exchange, address: net.IpAddress) bool {
+    fn permitted(self: *const Exchange, address: net.IpAddress) anyerror!bool {
         var peer = self.addressRules();
-        peer.add(address) catch return false;
+        try peer.add(address);
         return peer.len == 1;
     }
 
