@@ -303,7 +303,7 @@ pub const limits = struct {
     /// Largest record the engine sends, header included.
     pub const sealed_record_max: usize = record_header + plaintext + 1 + 8 + aead_tag;
     /// Largest handshake message accepted from a peer, without its header.
-    /// `Config.certificate_message_max` may allow more where certificates,
+    /// `Config.certificate_message_max` counts instead where certificates,
     /// lists of authorities and tickets arrive.
     pub const handshake_message_max: usize = 16 * 1024;
     /// Empty records, KeyUpdates without data between them, and warning

@@ -196,6 +196,28 @@ test "certificates up to the configured size pass, and no larger ones" {
     };
 }
 
+test "a limit for certificates below that of other messages counts too" {
+    const id = try Identity.create(.ed25519, "server");
+    defer id.destroy();
+    const filler: [8000]u8 = @splat(0x30);
+    const chain = [_][]const u8{ id.chain[0], &filler };
+    var credential = id.credential;
+    credential.chain = &chain;
+    for (both_versions) |version| for ([_]usize{ 9000, 4096 }) |limit| for ([_]bool{ true, false }) |by_client| {
+        const p = try Pair.create(id);
+        defer p.destroy();
+        p.setVersion(version);
+        const judge = if (by_client) &p.client_config else &p.server_config;
+        const presenter = if (by_client) &p.server_config else &p.client_config;
+        presenter.credential = &credential;
+        judge.certificate_message_max = limit;
+        p.server_config.client_auth = .request;
+        try p.start();
+        const out = p.run();
+        try expectEqual(if (limit == 9000) null else @as(?Error, error.MessageTooLong), if (by_client) out.client else out.server);
+    };
+}
+
 test "QUIC data waits only up to the limit of its level" {
     const id = try Identity.create(.ed25519, "server");
     defer id.destroy();

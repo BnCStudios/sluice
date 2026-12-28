@@ -586,6 +586,65 @@ test "a client's ticket ends with its certificate" {
     }
 }
 
+test "a renewed ticket keeps the end, the verdict and the scheme of the client's certificate" {
+    const certificate = try Certificate.create(.{});
+    defer certificate.deinit();
+    const brief = try Certificate.create(.{ .seconds = 100 });
+    defer brief.deinit();
+    defer dropSession();
+    const Clock = struct {
+        var ahead: i64 = 0;
+        fn now() i64 {
+            return @import("ssl.zig").nowMs() + ahead;
+        }
+    };
+    // Each connection offers the newest ticket: a full handshake, two that
+    // resume, and one that must not. It comes after the certificate's end, or
+    // its ticket was made while the verdict was bad.
+    for ([_]bool{ false, true }) |spoilt| {
+        var pair: Pair = try .init(certificate);
+        defer pair.deinit();
+        try pair.setVersion(c.TLS1_3_VERSION);
+        try brief.use(pair.client_ctx);
+        try trust(pair.server_ctx, brief.x509);
+        for ([_]*c.SSL_CTX{ pair.client_ctx, pair.server_ctx }) |ctx| Context.from(ctx).overrides.now_ms = Clock.now;
+        // Only the ticket's end is under test, not the certificate's.
+        c.SSL_CTX_set_cert_verify_callback(pair.server_ctx, acceptChain, null);
+        var session: ?zig_tls.Session = null;
+        defer if (session) |*s| s.free(gpa);
+        for ([_]i64{ 0, 40_000, 80_000, if (spoilt) 90_000 else 101_000 }, 0..) |ahead, generation| {
+            errdefer std.debug.print("generation {d}, spoilt {}\n", .{ generation, spoilt });
+            Clock.ahead = ahead;
+            try pair.start(wide);
+            c.SSL_set_verify(pair.server, c.SSL_VERIFY_PEER, null);
+            if (session) |*s| pair.offer(s);
+            const server = Ssl.from(pair.server);
+            if (spoilt and generation == 2) {
+                try expectEqual(0, Pair.step(pair.client));
+                try expectEqual(0, Pair.step(pair.server));
+                server.ticket_verify_result = c.X509_V_ERR_CERT_REVOKED;
+            }
+            try pair.connect();
+            const resumes = generation == 1 or generation == 2;
+            try expectEqual(resumes, c.SSL_session_reused(pair.server) == 1);
+            try expectEqual(@backingInt(zig_tls.types.SignatureScheme.ecdsa_secp256r1_sha256), server.origin().scheme);
+            const verdict: c_long = if (spoilt and generation == 2) c.X509_V_ERR_CERT_REVOKED else c.X509_V_OK;
+            try expectEqual(verdict, c.SSL_get_verify_result(pair.server));
+            const shown = c.SSL_get_peer_certificate(pair.server) orelse return error.Failed;
+            defer c.X509_free(shown);
+            try expectEqual(0, c.X509_cmp(shown, brief.x509));
+            dropSession();
+            try pair.settle();
+            const renewed = try latest.?.clone(gpa);
+            if (session) |*s| {
+                try expect(!std.mem.eql(u8, s.ticket, renewed.ticket));
+                s.free(gpa);
+            }
+            session = renewed;
+        }
+    }
+}
+
 test "the client CA names may grow before a retry is answered" {
     const certificate = try Certificate.create(.{});
     defer certificate.deinit();
