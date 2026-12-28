@@ -21,3 +21,9 @@ When reporting an issue, please include:
 3. The expected security invariant vs. the observed behavior.
 
 We review reports promptly and coordinate fixes alongside an updated regression test in `zig build test`, `zig build audit`, and `zig build live-audit`.
+
+## TLS engine
+
+Releases use AWS-LC's `libssl` unless they are built with `-Dtls-backend=zig`, which is experimental. Say in a report which one the build uses. If a problem is in the Zig engine only, a build with `-Dtls-backend=aws-lc` avoids it without other changes. The README lists where the Zig engine is stricter than `libssl` on purpose; a peer that it refuses there is not a vulnerability, but one that it accepts and `libssl` refuses may be.
+
+CI runs the package tests, the server's end-to-end tests, AWS-LC's protocol tests, a call-by-call comparison with `libssl` and connections with OpenSSL and Go against the Zig engine on every change, and tlsfuzzer and TLS-Anvil every night.

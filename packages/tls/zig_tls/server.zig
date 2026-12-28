@@ -301,29 +301,29 @@ fn checkSecondHello(hs: *const Handshake, second: *const ClientHello) Error!void
         !std.mem.eql(u8, first.random, second.random) or
         !std.mem.eql(u8, first.session_id, second.session_id) or
         !std.mem.eql(u8, first.cipher_suites.bytes, second.cipher_suites.bytes) or
-        !std.mem.eql(u8, first.compression_methods, second.compression_methods)) return error.IllegalParameter;
-    if (!sameExtensions(first.extensions, second.extensions)) return error.IllegalParameter;
+        !std.mem.eql(u8, first.compression_methods, second.compression_methods)) return error.InconsistentClientHello;
+    if (!sameExtensions(first.extensions, second.extensions)) return error.InconsistentClientHello;
     // BoGo's SkipEarlyData-SecondClientHelloEarlyData sends early_data again,
     // which like libssl we ignore: no early data is accepted.
-    if (second.psk != null and first.psk == null) return error.IllegalParameter;
+    if (second.psk != null and first.psk == null) return error.InconsistentClientHello;
     // Only keys that do not fit the chosen suite may be dropped.
-    if (second.psk == null and hs.first_hello_resumed) return error.IllegalParameter;
-    const shares = second.key_shares orelse return error.MissingExtension;
-    if (shares.count() != 1 or shares.find(hs.retry_group.?) == null) return error.IllegalParameter;
+    if (second.psk == null and hs.first_hello_resumed) return error.InconsistentClientHello;
+    const shares = second.key_shares orelse return error.MissingKeyShare;
+    if (shares.count() != 1 or shares.find(hs.retry_group.?) == null) return error.WrongCurve;
 }
 
 fn serve13(c: *Connection, hs: *Handshake, m: Message, hello: *const ClientHello) Error!void {
     const cfg = c.config;
     const second = hs.retried;
-    if (hello.compression_methods.len != 1 or hello.compression_methods[0] != 0) return error.IllegalParameter;
-    if (cfg.quic != null and hello.session_id.len != 0) return error.IllegalParameter;
+    if (hello.compression_methods.len != 1 or hello.compression_methods[0] != 0) return error.BadCompressionList;
+    if (cfg.quic != null and hello.session_id.len != 0) return error.UnexpectedCompatibilityMode;
     // The engine never asks for a cookie.
     if (hello.cookie != null) return error.IllegalParameter;
     if (hello.psk != null and hello.psk_modes == null) return error.MissingExtension;
     // RFC 8446 section 9.2. Groups and shares are needed even with a PSK,
     // since resumption always runs a key exchange here.
     const groups = hello.supported_groups orelse return error.MissingExtension;
-    const shares = hello.key_shares orelse return error.MissingExtension;
+    const shares = hello.key_shares orelse return error.MissingKeyShare;
     if (hello.signature_algorithms == null and hello.psk == null) return error.MissingExtension;
     var listed: codec.Set16 = .{};
     for (0..groups.count()) |i| _ = listed.insert(groups.at(i));
@@ -618,9 +618,9 @@ fn sendTicket13(c: *Connection, hs: *Handshake, number: u8) Error!bool {
 fn serve12(c: *Connection, hs: *Handshake, m: Message, hello: *const ClientHello) Error!void {
     const cfg = c.config;
     if (hello.transport_parameters != null) return error.UnsupportedExtension;
-    if (std.mem.findScalar(u8, hello.compression_methods, 0) == null) return error.IllegalParameter;
+    if (std.mem.findScalar(u8, hello.compression_methods, 0) == null) return error.BadCompressionList;
     if (hello.point_formats) |formats| {
-        if (std.mem.findScalar(u8, formats, 0) == null) return error.IllegalParameter;
+        if (std.mem.findScalar(u8, formats, 0) == null) return error.NoUncompressedPoints;
     }
     // RFC 5746 section 3.6: there is nothing to renegotiate yet.
     if (hello.renegotiation_info) |info| if (info.len != 0) return error.HandshakeFailure;
@@ -642,7 +642,7 @@ fn serve12(c: *Connection, hs: *Handshake, m: Message, hello: *const ClientHello
             // protection of that RFC (section 5.4) for clients that can do a
             // full handshake as well. No tickets are issued for such sessions
             // either. BoGo's ExtendedMasterSecret-NoToNo-Server wants both.
-            if (s.extended_master_secret and !hello.extended_master_secret) return error.HandshakeFailure;
+            if (s.extended_master_secret and !hello.extended_master_secret) return error.ExtendedMasterSecretLost;
             if (s.extended_master_secret) return resume12(c, hs, m, hello, s);
         }
         hs.dropSession(c.gpa);

@@ -318,9 +318,7 @@ const Talk = struct {
 
     fn peerRekey(talk: *Talk) void {
         const kind: c_int = if (talk.below(3) != 0) c.SSL_KEY_UPDATE_REQUESTED else c.SSL_KEY_UPDATE_NOT_REQUESTED;
-        _ = c.SSL_key_update(talk.peer.ssl, kind);
-        c.ERR_clear_error();
-        talk.trace.line("{d} peer rekeys {d}", .{ talk.number, kind });
+        talk.trace.line("{d} peer rekeys {d} -> {f}", .{ talk.number, kind, Outcome.of(talk.peer.ssl, c.SSL_key_update(talk.peer.ssl, kind)) });
         // It leaves with the next record.
         talk.peerWrite(1 + talk.below(50));
     }

@@ -12,6 +12,7 @@ comptime {
 
 test {
     _ = @import("aead.zig");
+    _ = @import("kx.zig");
     _ = @import("errors.zig");
     _ = @import("ex_data.zig");
     _ = @import("suites.zig");

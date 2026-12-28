@@ -375,6 +375,54 @@ For HTTP/1, `sluice-client` prints the final status line and decoded body. The f
 
 After the TLS handshake, each HTTP/1 exchange has a 30-second deadline and a five-second limit on waiting for progress. The number of TLS records is unrestricted. If a complete response ends the session, `sluice-client -n` reconnects to the selected endpoint for the next request. It never replays an incomplete exchange.
 
+### Choosing the TLS engine
+
+`-Dtls-backend` selects what runs the TLS protocol in the `tls`, `h2` and
+`full` profiles:
+
+| Value | Handshake and records | Keys, certificates and ciphers |
+| --- | --- | --- |
+| `aws-lc` (default) | AWS-LC's `libssl` | AWS-LC's `libcrypto` |
+| `zig` (experimental) | [`packages/tls/zig_tls`](packages/tls/zig_tls), in Zig | AWS-LC's `libcrypto`, with Zig's standard library for hashes and the P-256 and P-384 key exchange |
+
+Both serve the same OpenSSL-compatible C interface, so no code changes with the
+choice. A consumer passes `.@"tls-backend" = .zig` next to `.profile`. The way
+back to `libssl` is a build with `-Dtls-backend=aws-lc`; nothing on disk depends
+on the engine. A ticket from one engine means a full handshake with the other,
+and so does every ticket after a restart.
+
+The Zig engine differs from `libssl` on purpose in these points:
+
+- It has TLS 1.3 and TLS 1.2 with ECDHE and AES-GCM or ChaCha20-Poly1305 only:
+  no CBC suites, static RSA, finite field Diffie-Hellman or renegotiation, and
+  no early data or session cache on the server, which resumes by ticket.
+- It resumes a TLS 1.2 session only with the extended master secret, and any
+  session only for the server name of the first connection. If the server now
+  requires a client certificate that the first connection did not show, it does
+  a full handshake.
+- It sends no ticket above 12 KiB, which a long client certificate chain can
+  reach. Such a client does a full handshake each time.
+- It ends a connection after more than 1000 KeyUpdate messages without data
+  between them. `libssl` has no limit.
+- It refuses a message that is too long or not due when its header arrives,
+  where `libssl` waits for the body, and some alerts and error reasons differ.
+
+On one core of a Xeon X5670 with an ECDSA P-256 certificate and
+AES-128-GCM, client and server together, medians of seven runs
+(`zig-tls-bench`, ReleaseSafe):
+
+| | `aws-lc` | `zig` |
+| --- | --- | --- |
+| TLS 1.3 full handshakes | 1081/s | 983/s |
+| TLS 1.3 resumed handshakes | 1486/s | 1316/s |
+| TLS 1.2 full handshakes | 1759/s | 1630/s |
+| TLS 1.2 resumed handshakes | 9660/s | 9910/s |
+| 16 KiB writes | 423 MiB/s | 419 MiB/s |
+
+[`oracle.json`](packages/tls/zig_tls/harness/oracle.json) lists every difference
+that the comparison of the two finds, and the `bogo-*.txt` files next to it those
+from AWS-LC's own protocol tests, each with a reason.
+
 ### Accepting TLS 1.2 clients
 
 HTTPS over TCP requires TLS 1.3 by default. For clients limited to TLS 1.2,

@@ -87,7 +87,7 @@ test "each state refuses a message by its header before it buffers the body" {
         };
         if (which == .longest) {
             // A ChangeCipherSpec may not come inside a message.
-            if (verdict) |err| try expect(err == error.UnexpectedMessage or err == error.BadRecordMac);
+            if (verdict) |err| try expect(err == error.UnexpectedRecord or err == error.BadRecordMac);
             continue;
         }
         try expectEqual(want, verdict);
@@ -451,7 +451,7 @@ test "HTTP and other bytes that are not TLS are told apart" {
         .{ .bytes = "PUT /", .want = error.HttpRequest },
         .{ .bytes = "CONNECT a:1", .want = error.HttpsProxyRequest },
         .{ .bytes = "SSH-2.0-x", .want = error.WrongVersionNumber, .alert = .protocol_version },
-        .{ .bytes = "\x47\x03\x01\x00\x01x", .want = error.UnexpectedMessage, .alert = .unexpected_message },
+        .{ .bytes = "\x47\x03\x01\x00\x01x", .want = error.UnexpectedRecord, .alert = .unexpected_message },
     }) |case| {
         const p = try Pair.create(id);
         defer p.destroy();

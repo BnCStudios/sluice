@@ -375,6 +375,61 @@ pub const Error = error{
     /// The transport ended without close_notify.
     TruncatedStream,
     OutOfMemory,
+
+    // The rest only names a fault more closely than the ones above, for the
+    // reason code that callers see. The alerts are the same.
+
+    // illegal_parameter
+    WrongCipher,
+    WrongSignatureScheme,
+    BadKeyShare,
+    WrongCurve,
+    DuplicateKeyShare,
+    DuplicateExtension,
+    MisplacedExtension,
+    NoUncompressedPoints,
+    UnofferedProtocol,
+    BadCompressionList,
+    UnsupportedCompression,
+    BinderCountMismatch,
+    PskNotLast,
+    PskIdentityNotFound,
+    SessionHashMismatch,
+    SessionVersionMismatch,
+    SessionCipherMismatch,
+    UnknownSessionId,
+    UnexpectedCompatibilityMode,
+    InconsistentClientHello,
+    SecondHelloVersion,
+    EmptyRetry,
+    Downgrade,
+    BadChangeCipherSpec,
+    UnknownAlertLevel,
+
+    // unexpected_message
+    UnexpectedRecord,
+    WrongOuterRecord,
+    DataInsteadOfHandshake,
+    TooManyEmptyRecords,
+    TooManyWarningAlerts,
+    TooManyKeyUpdates,
+
+    // missing_extension
+    MissingKeyShare,
+
+    // unsupported_extension
+    ForbiddenExtension,
+
+    // decode_error
+    BadProtocolNames,
+    EmptyCertificateList,
+
+    // record_overflow
+    PlaintextTooLong,
+
+    // handshake_failure
+    ExtendedMasterSecretLost,
+    ExtendedMasterSecretGained,
 };
 
 /// The fatal alert to send for `err`, or null when none may be sent.
@@ -414,6 +469,48 @@ pub fn alertFor(err: Error) ?AlertDescription {
         error.HttpRequest, error.HttpsProxyRequest => null,
         error.Closed, error.Misconfigured => null,
         error.PeerAlert, error.TruncatedStream => null,
+        error.WrongCipher,
+        error.WrongSignatureScheme,
+        error.BadKeyShare,
+        error.WrongCurve,
+        error.DuplicateKeyShare,
+        error.DuplicateExtension,
+        error.MisplacedExtension,
+        error.NoUncompressedPoints,
+        error.UnofferedProtocol,
+        error.BadCompressionList,
+        error.UnsupportedCompression,
+        error.BinderCountMismatch,
+        error.PskNotLast,
+        error.PskIdentityNotFound,
+        error.SessionHashMismatch,
+        error.SessionVersionMismatch,
+        error.SessionCipherMismatch,
+        error.UnknownSessionId,
+        error.UnexpectedCompatibilityMode,
+        error.InconsistentClientHello,
+        error.SecondHelloVersion,
+        error.EmptyRetry,
+        error.Downgrade,
+        error.BadChangeCipherSpec,
+        error.UnknownAlertLevel,
+        => .illegal_parameter,
+        error.UnexpectedRecord,
+        error.WrongOuterRecord,
+        error.DataInsteadOfHandshake,
+        error.TooManyEmptyRecords,
+        error.TooManyWarningAlerts,
+        error.TooManyKeyUpdates,
+        => .unexpected_message,
+        error.MissingKeyShare => .missing_extension,
+        error.ForbiddenExtension => .unsupported_extension,
+        error.BadProtocolNames,
+        error.EmptyCertificateList,
+        => .decode_error,
+        error.PlaintextTooLong => .record_overflow,
+        error.ExtendedMasterSecretLost,
+        error.ExtendedMasterSecretGained,
+        => .handshake_failure,
     };
 }
 

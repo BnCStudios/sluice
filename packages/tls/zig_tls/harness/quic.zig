@@ -166,8 +166,9 @@ pub const Transport = struct {
         while (t.left.len == 0) {
             const record = try t.next() orelse return 0;
             if (record.kind == c.SSL3_RT_APPLICATION_DATA) {
+                // One without data is not the end of the stream.
                 t.left = gpa.dupe(u8, record.data) catch return error.Transport;
-                break;
+                continue;
             }
             try t.provide(record);
             if (c.SSL_in_init(t.ssl) != 0) {

@@ -71,6 +71,8 @@ const rules = [_]Rule{
         .ident = "SSL_VERIFY_NONE",
         .allowlist = &.{
             .{ .path = "packages/tls/ctx.zig", .max_count = 1 },
+            // Test program: turns client certificates off on a live server context.
+            .{ .path = "packages/tls/zig_tls/harness/oracle_swap.zig", .max_count = 1 },
         },
     },
     .{
@@ -81,6 +83,9 @@ const rules = [_]Rule{
             .{ .path = "packages/tls/ctx.zig", .max_count = 1 },
             .{ .path = "packages/http-server/tls_filter.zig", .max_count = 1 },
             .{ .path = "packages/pki/x509.zig", .max_count = 1 },
+            // Test program: applies each policy under test, and hands a connection
+            // over to another context by server name.
+            .{ .path = "packages/tls/zig_tls/harness/oracle_swap.zig", .max_count = 2 },
         },
     },
     .{

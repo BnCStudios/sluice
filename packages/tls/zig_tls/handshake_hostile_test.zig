@@ -322,7 +322,7 @@ test "the downgrade marker is written by the server and stops the client" {
     try p.start();
     p.client.tamper = &tamper;
     const out = p.run();
-    try expectEqual(@as(?Error, error.IllegalParameter), out.client);
+    try expectEqual(@as(?Error, error.Downgrade), out.client);
     try expectEqual(@as(?Alert, .illegal_parameter), p.client.info().alert_sent);
     // The older marker counts as well.
     var older: Script = .{ .kind = .server_hello, .edit = .{ .patch = .{ .offset = random_offset + 24, .bytes = &messages.downgrade_tls11 } } };
@@ -331,14 +331,14 @@ test "the downgrade marker is written by the server and stops the client" {
     try p.start();
     p.client.tamper = &tamper;
     p.server.tamper = &patch;
-    try expectEqual(@as(?Error, error.IllegalParameter), p.run().client);
+    try expectEqual(@as(?Error, error.Downgrade), p.run().client);
     older.edit.patch.bytes = &messages.downgrade_jdk11;
     older.hits = 0;
     script.hits = 0;
     try p.start();
     p.client.tamper = &tamper;
     p.server.tamper = &patch;
-    try expectEqual(@as(?Error, error.IllegalParameter), p.run().client);
+    try expectEqual(@as(?Error, error.Downgrade), p.run().client);
     // A server that never had TLS 1.3 writes no marker.
     p.server_config.max_version = .tls1_2;
     try p.connect();
@@ -394,7 +394,7 @@ test "a valid signature with a scheme that was not offered is refused" {
         const tamper = script.tamper(false);
         try p.start();
         p.client.tamper = &tamper;
-        try expectEqual(@as(?Error, error.IllegalParameter), p.run().client);
+        try expectEqual(@as(?Error, error.WrongSignatureScheme), p.run().client);
         try expect(!p.client.info().handshake_complete);
     }
 }
@@ -409,7 +409,7 @@ test "a TLS 1.2 suite must fit the kind of key that signs" {
     p.server_config.tls12_suites = &.{.ecdhe_ecdsa_aes_128_gcm_sha256};
     // Both suites make the same keys, and the server hashes what it sends, so
     // nothing but the name of the suite is wrong.
-    for ([_][]const u8{ "\xc0\x2b", "\xc0\x2f" }, [_]?Error{ null, error.IllegalParameter }) |suite, want| {
+    for ([_][]const u8{ "\xc0\x2b", "\xc0\x2f" }, [_]?Error{ null, error.WrongSignatureScheme }) |suite, want| {
         var script: Script = .{ .kind = .server_hello, .edit = .{ .patch = .{ .offset = 4 + 34 + 1, .bytes = suite } } };
         const tamper = script.tamper(false);
         try p.start();
@@ -504,7 +504,7 @@ test "key updates without end cost no memory" {
         try p.client.requestKeyUpdate(false);
         _ = p.move(&p.client, &p.server);
         const last = i == types.limits.key_updates_max;
-        if (last) try expectError(error.UnexpectedMessage, step(&p.server)) else try step(&p.server);
+        if (last) try expectError(error.TooManyKeyUpdates, step(&p.server)) else try step(&p.server);
     }
 }
 
@@ -532,7 +532,7 @@ test "a key may leave the second hello only when it no longer fits" {
         try p.start();
         p.client.tamper = &tamper;
         const out = p.run();
-        try expectEqual(if (usable) @as(?Error, error.IllegalParameter) else null, out.server);
+        try expectEqual(if (usable) @as(?Error, error.InconsistentClientHello) else null, out.server);
         try expectEqual(!usable, p.server.info().handshake_complete);
         try expect(!p.server.info().resumed);
     }
@@ -553,7 +553,7 @@ test "an Encrypted ClientHello that the server ignores may change after a retry"
         p.client.tamper = &tamper;
         const out = p.run();
         const may_change = kind == .encrypted_client_hello;
-        try expectEqual(if (may_change) null else @as(?Error, error.IllegalParameter), out.server);
+        try expectEqual(if (may_change) null else @as(?Error, error.InconsistentClientHello), out.server);
         try expectEqual(may_change, p.server.info().handshake_complete);
         try expect(p.server.info().used_hello_retry_request);
     }
@@ -599,7 +599,7 @@ test "a second hello may not swap one extension for another" {
     const tamper = chain.tamper();
     try p.start();
     p.client.tamper = &tamper;
-    try expectEqual(@as(?Error, error.IllegalParameter), p.run().server);
+    try expectEqual(@as(?Error, error.InconsistentClientHello), p.run().server);
 }
 
 test "a second hello may move its extensions and drop status_request_v2" {
@@ -619,7 +619,7 @@ test "a second hello may move its extensions and drop status_request_v2" {
         const tamper = chain.tamper();
         try p.start();
         p.client.tamper = &tamper;
-        try expectEqual(if (kept) @as(?Error, error.IllegalParameter) else null, p.run().server);
+        try expectEqual(if (kept) @as(?Error, error.InconsistentClientHello) else null, p.run().server);
         try expectEqual(!kept, p.server.info().handshake_complete);
     }
 }
@@ -727,13 +727,13 @@ test "application data before the handshake is over is refused" {
         try p.start();
         try p.client.queueRecord(.application_data, "early");
         _ = p.move(&p.client, &p.server);
-        try expectError(error.UnexpectedMessage, step(&p.server));
+        try expectError(error.UnexpectedRecord, step(&p.server));
         try p.start();
         _ = try p.client.handshake();
         p.client.outputConsume(p.client.output().len);
         try p.server.queueRecord(.application_data, "early");
         _ = p.move(&p.server, &p.client);
-        try expectError(error.UnexpectedMessage, step(&p.client));
+        try expectError(error.DataInsteadOfHandshake, step(&p.client));
         // Under the handshake keys, just before the client's Finished.
         if (version == .tls1_3) {
             try stopAt(p, .hello_sent);
@@ -744,7 +744,7 @@ test "application data before the handshake is over is refused" {
             try p.client.queueRecord(.application_data, "early");
             _ = p.move(&p.client, &p.server);
             p.server.outputConsume(p.server.output().len);
-            try expectError(error.UnexpectedMessage, step(&p.server));
+            try expectError(error.UnexpectedRecord, step(&p.server));
             try expect(!p.server.info().handshake_complete);
         }
     }
@@ -764,7 +764,7 @@ test "TLS 1.2 application data between ChangeCipherSpec and Finished is refused"
     try expect(!p.server.info().handshake_complete);
     try p.client.queueRecord(.application_data, "early");
     _ = p.move(&p.client, &p.server);
-    try expectError(error.UnexpectedMessage, step(&p.server));
+    try expectError(error.UnexpectedRecord, step(&p.server));
 }
 
 test "ChangeCipherSpec is dropped or refused by place, count and content" {
@@ -772,17 +772,17 @@ test "ChangeCipherSpec is dropped or refused by place, count and content" {
     defer id.destroy();
     const Case2 = struct { version: types.ProtocolVersion, moment: Moment, to: types.Role, body: []const u8 = "\x01", count: usize = 1, want: ?Error };
     const cases = [_]Case2{
-        .{ .version = .tls1_3, .moment = .start, .to = .server, .want = error.UnexpectedMessage },
+        .{ .version = .tls1_3, .moment = .start, .to = .server, .want = error.UnexpectedRecord },
         .{ .version = .tls1_3, .moment = .hello_sent, .to = .client, .want = null },
-        .{ .version = .tls1_3, .moment = .hello_sent, .to = .client, .body = "\x02", .want = error.UnexpectedMessage },
-        .{ .version = .tls1_3, .moment = .hello_sent, .to = .client, .body = "\x01\x01", .want = error.UnexpectedMessage },
-        .{ .version = .tls1_3, .moment = .hello_sent, .to = .client, .body = "", .want = error.UnexpectedMessage },
-        .{ .version = .tls1_3, .moment = .hello_sent, .to = .client, .count = 33, .want = error.UnexpectedMessage },
-        .{ .version = .tls1_3, .moment = .connected, .to = .client, .want = error.UnexpectedMessage },
-        .{ .version = .tls1_3, .moment = .connected, .to = .server, .want = error.UnexpectedMessage },
-        .{ .version = .tls1_2, .moment = .start, .to = .server, .want = error.UnexpectedMessage },
-        .{ .version = .tls1_2, .moment = .hello_sent, .to = .client, .want = error.UnexpectedMessage },
-        .{ .version = .tls1_2, .moment = .hello_sent, .to = .server, .want = error.UnexpectedMessage },
+        .{ .version = .tls1_3, .moment = .hello_sent, .to = .client, .body = "\x02", .want = error.UnexpectedRecord },
+        .{ .version = .tls1_3, .moment = .hello_sent, .to = .client, .body = "\x01\x01", .want = error.UnexpectedRecord },
+        .{ .version = .tls1_3, .moment = .hello_sent, .to = .client, .body = "", .want = error.UnexpectedRecord },
+        .{ .version = .tls1_3, .moment = .hello_sent, .to = .client, .count = 33, .want = error.TooManyEmptyRecords },
+        .{ .version = .tls1_3, .moment = .connected, .to = .client, .want = error.UnexpectedRecord },
+        .{ .version = .tls1_3, .moment = .connected, .to = .server, .want = error.UnexpectedRecord },
+        .{ .version = .tls1_2, .moment = .start, .to = .server, .want = error.UnexpectedRecord },
+        .{ .version = .tls1_2, .moment = .hello_sent, .to = .client, .want = error.UnexpectedRecord },
+        .{ .version = .tls1_2, .moment = .hello_sent, .to = .server, .want = error.UnexpectedRecord },
     };
     for (cases) |case| {
         const p = try Pair.create(id);
@@ -825,7 +825,7 @@ test "floods of empty records and warnings end the connection" {
             try p.exchange(&p.client, &p.server, "data");
         }
         for (0..limit) |_| try sendFlood(p, flood);
-        try expectError(error.UnexpectedMessage, sendFlood(p, flood));
+        try expectError(if (flood == .empty) error.TooManyEmptyRecords else error.TooManyWarningAlerts, sendFlood(p, flood));
         try expectEqual(@as(?Alert, .unexpected_message), p.server.info().alert_sent);
     };
 }
@@ -847,7 +847,7 @@ test "alerts are read strictly" {
         .{ .version = .tls1_3, .body = &.{ 1, 100 }, .want = error.BadAlert },
         .{ .version = .tls1_2, .body = &.{ 1, 100 }, .want = null },
         .{ .version = .tls1_3, .body = &.{ 2, 40 }, .want = error.PeerAlert },
-        .{ .version = .tls1_3, .body = &.{ 3, 40 }, .want = error.IllegalParameter },
+        .{ .version = .tls1_3, .body = &.{ 3, 40 }, .want = error.UnknownAlertLevel },
         .{ .version = .tls1_3, .body = &.{2}, .want = error.BadAlert },
         .{ .version = .tls1_2, .body = &.{ 1, 0, 1, 0 }, .want = error.BadAlert },
     };
@@ -904,7 +904,7 @@ test "data inside a split handshake message is refused" {
     try p.client.queueRecord(.handshake, "\x18\x00");
     try p.client.queueRecord(.application_data, "x");
     while (p.move(&p.client, &p.server)) step(&p.server) catch |err| {
-        try expectEqual(@as(Error, error.UnexpectedMessage), err);
+        try expectEqual(@as(Error, error.UnexpectedRecord), err);
         return;
     };
     return error.TestExpectedError;
@@ -1104,7 +1104,9 @@ test "a TLS 1.2 answer to a client that also offers TLS 1.3 is checked on its ow
                 try got;
                 try expectEqual(types.ProtocolVersion.tls1_2, p.client.info().version.?);
             },
-            .retry_random, .echo, .after_retry => try expectError(error.IllegalParameter, got),
+            .retry_random => try expectError(error.IllegalParameter, got),
+            .echo => try expectError(error.UnknownSessionId, got),
+            .after_retry => try expectError(error.SecondHelloVersion, got),
             .old_version => try expectError(error.ProtocolVersion, got),
             .early_change_cipher_spec => try expectError(error.UnexpectedMessage, got),
         }
@@ -1122,7 +1124,7 @@ test "a hybrid group is refused in TLS 1.2 even when it was offered" {
     const tamper = script.tamper(false);
     try p.start();
     p.server.tamper = &tamper;
-    try expectEqual(@as(?Error, error.IllegalParameter), p.run().client);
+    try expectEqual(@as(?Error, error.WrongCurve), p.run().client);
 }
 
 fn acceptSignature(_: *anyopaque, _: types.ProtocolVersion, _: types.SignatureScheme, _: []const u8, _: []const u8, _: []const u8) Error!void {}
@@ -1139,7 +1141,7 @@ test "PKCS#1 v1.5 is refused in TLS 1.3 even when offered and the hook accepts i
         const tamper = script.tamper(false);
         try p.start();
         p.server.tamper = &tamper;
-        try expectEqual(if (old) @as(?Error, error.IllegalParameter) else null, p.run().client);
+        try expectEqual(if (old) @as(?Error, error.WrongSignatureScheme) else null, p.run().client);
     }
 }
 
@@ -1156,7 +1158,7 @@ test "a key is refused under a suite with another hash" {
     const tamper = script.tamper(false);
     try p.start();
     p.server.tamper = &tamper;
-    try expectEqual(@as(?Error, error.IllegalParameter), p.run().client);
+    try expectEqual(@as(?Error, error.SessionHashMismatch), p.run().client);
     try expectEqual(@as(?Alert, .illegal_parameter), p.client.info().alert_sent);
 }
 
@@ -1283,7 +1285,7 @@ test "any number of unknown shares is legal, but none may come twice" {
         _ = try p.client.handshake();
         while (p.move(&p.client, &p.server)) {}
         if (double) {
-            try expectError(error.IllegalParameter, p.server.handshake());
+            try expectError(error.DuplicateKeyShare, p.server.handshake());
         } else {
             // None of them is usable, so the server asks for one that is.
             _ = try p.server.handshake();
@@ -1574,7 +1576,7 @@ test "a TLS 1.2 ChangeCipherSpec holds exactly one byte of value 1" {
     const id = try Identity.create(.ed25519, "server");
     defer id.destroy();
     const bodies = [_][]const u8{ "\x01", "\x02", "\x01\x01", "" };
-    for (bodies, [_]?Error{ null, error.IllegalParameter, error.DecodeError, error.DecodeError }) |body, want| {
+    for (bodies, [_]?Error{ null, error.BadChangeCipherSpec, error.BadChangeCipherSpec, error.BadChangeCipherSpec }) |body, want| {
         const p = try Pair.create(id);
         defer p.destroy();
         p.setVersion(.tls1_2);
@@ -1606,7 +1608,7 @@ test "ChangeCipherSpec inside a split handshake message is refused" {
     _ = p.client.feed("\x16\x03\x03\x00\x02\x02\x00");
     try step(&p.client);
     _ = p.client.feed("\x14\x03\x03\x00\x01\x01");
-    try expectError(error.UnexpectedMessage, step(&p.client));
+    try expectError(error.UnexpectedRecord, step(&p.client));
 }
 
 test "records of an unknown type are refused" {
@@ -1619,7 +1621,7 @@ test "records of an unknown type are refused" {
         try stopAt(p, moment);
         try p.client.queueRecord(@fromBackingInt(24), "x");
         _ = p.move(&p.client, &p.server);
-        try expectError(error.UnexpectedMessage, step(&p.server));
+        try expectError(error.UnexpectedRecord, step(&p.server));
         try expectEqual(@as(?Alert, .unexpected_message), p.server.info().alert_sent);
     };
 }

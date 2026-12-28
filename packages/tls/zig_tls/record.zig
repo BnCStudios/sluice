@@ -42,7 +42,7 @@ fn checkHeader(header: *const [header_length]u8, limit: Limit) Error!usize {
     if (!plausible) return error.WrongVersionNumber;
     switch (@as(ContentType, @fromBackingInt(header[0]))) {
         .change_cipher_spec, .alert, .handshake, .application_data => {},
-        _ => return error.UnexpectedMessage,
+        _ => return error.UnexpectedRecord,
     }
     const length = std.mem.readInt(u16, header[3..5], .big);
     if (length > bodyLimit(limit)) return error.RecordOverflow;
@@ -226,7 +226,7 @@ pub const Protection = struct {
         const opened: Opened = switch (p.mode) {
             .cleartext => .{ .content_type = outer_type, .content = body },
             .tls13 => blk: {
-                if (outer_type != .application_data) return error.UnexpectedMessage;
+                if (outer_type != .application_data) return error.WrongOuterRecord;
                 if (body.len < tag_length) return error.BadRecordMac;
                 const inner = body[0 .. body.len - tag_length];
                 try p.decrypt(p.xorNonce(), record[0..header_length], inner, body[inner.len..][0..tag_length]);
@@ -238,7 +238,7 @@ pub const Protection = struct {
                 const content = body[explicit .. body.len - tag_length];
                 const additional = p.additionalData12(outer_type, content.len);
                 try p.decrypt(p.nonce12(body), &additional, content, body[body.len - tag_length ..][0..tag_length]);
-                if (content.len > limits.plaintext) return error.RecordOverflow;
+                if (content.len > limits.plaintext) return error.PlaintextTooLong;
                 break :blk .{ .content_type = outer_type, .content = content };
             },
         };
@@ -293,7 +293,7 @@ pub const Protection = struct {
 /// (RFC 8446 section 5.4).
 fn parseInner(inner: []u8) Error!Opened {
     // The limit counts the padding too (section 5.2).
-    if (inner.len > limits.plaintext + 1) return error.RecordOverflow;
+    if (inner.len > limits.plaintext + 1) return error.PlaintextTooLong;
     var end = inner.len;
     while (end > 0 and inner[end - 1] == 0) end -= 1;
     if (end == 0) return error.UnexpectedMessage;
@@ -304,7 +304,7 @@ fn parseInner(inner: []u8) Error!Opened {
         // These may not be empty (section 5.4).
         .handshake, .alert => if (content.len == 0) return error.UnexpectedMessage,
         // A protected change_cipher_spec is not allowed (section 5).
-        .change_cipher_spec, _ => return error.UnexpectedMessage,
+        .change_cipher_spec, _ => return error.UnexpectedRecord,
     }
     return .{ .content_type = content_type, .content = content };
 }

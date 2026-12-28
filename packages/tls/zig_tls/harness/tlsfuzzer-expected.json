@@ -1,9 +1,11 @@
 {
  "tls13-ccs": {
-  "pass": 5
+  "pass": 5,
+  "names": "f8ee3af3d410c3e9c670d849ec115da6"
  },
  "tls13-connection-abort": {
   "pass": 140,
+  "names": "69ff9f75c304afce7529a928cf3903c9",
   "failures": [
    {
     "kind": "outside",
@@ -17,10 +19,12 @@
   ]
  },
  "tls13-conversation": {
-  "pass": 3
+  "pass": 3,
+  "names": "194f24cc98c28a523620ad0256dcb3ee"
  },
  "tls13-crfg-curves": {
   "pass": 9,
+  "names": "e6eb4b2bca306716d1fb0b62cdf2f52d",
   "failures": [
    {
     "kind": "known",
@@ -63,6 +67,7 @@
  },
  "tls13-dhe-shared-secret-padding": {
   "pass": 3,
+  "names": "7e4aef83f657bc4db0897a1b47d62b66",
   "repeats": "until a shared secret starts with a zero byte",
   "failures": [
    {
@@ -87,6 +92,7 @@
  },
  "tls13-ecdhe-curves": {
   "pass": 21,
+  "names": "0b8757399a737974137ed2a92aa2d322",
   "failures": [
    {
     "kind": "outside",
@@ -131,10 +137,12 @@
   ]
  },
  "tls13-empty-alert": {
-  "pass": 10
+  "pass": 10,
+  "names": "34e7b71b8b18456500ea63c8d09e7533"
  },
  "tls13-finished": {
   "pass": 642,
+  "names": "90b4ffdf15b822f2e8500189ac82a402",
   "failures": [
    {
     "kind": "known",
@@ -225,19 +233,24 @@
   ]
  },
  "tls13-finished-plaintext": {
-  "pass": 3
+  "pass": 3,
+  "names": "3d941e8ab5fdcde3dabd5d428dd4247c"
  },
  "tls13-hrr": {
-  "pass": 3
+  "pass": 3,
+  "names": "ca06f08e797bb6a240af732892c2aff7"
  },
  "tls13-invalid-ciphers": {
-  "pass": 607
+  "pass": 607,
+  "names": "df67b23f9cb34b3abfe451b299422172"
  },
  "tls13-keyshare-omitted": {
-  "pass": 5
+  "pass": 5,
+  "names": "37cb9b33184a318fa085d6adce5ed3f1"
  },
  "tls13-keyupdate": {
   "pass": 268,
+  "names": "7810410e2989f2d733b58aa0e4823963",
   "failures": [
    {
     "kind": "known",
@@ -259,6 +272,7 @@
  },
  "tls13-large-number-of-extensions": {
   "pass": 2,
+  "names": "6b6d508402c0bc8180c6022e217c68bf",
   "failures": [
    {
     "kind": "outside",
@@ -287,6 +301,7 @@
  },
  "tls13-legacy-version": {
   "pass": 2,
+  "names": "6b6d508402c0bc8180c6022e217c68bf",
   "failures": [
    {
     "kind": "known",
@@ -307,6 +322,7 @@
  },
  "tls13-multiple-ccs-messages": {
   "pass": 2,
+  "names": "6b6d508402c0bc8180c6022e217c68bf",
   "failures": [
    {
     "kind": "outside",
@@ -330,13 +346,16 @@
   ]
  },
  "tls13-nociphers": {
-  "pass": 3
+  "pass": 3,
+  "names": "6a18ffa083b89300ff30539c2b585e0e"
  },
  "tls13-pkcs-signature": {
-  "pass": 8
+  "pass": 8,
+  "names": "5d6f794e0b7d04fc7d003e13ecabaac8"
  },
  "tls13-record-layer-limits": {
   "pass": 144,
+  "names": "e3dd1b38681e6a9aca18f6b34478facf",
   "failures": [
    {
     "kind": "known",
@@ -350,13 +369,16 @@
   ]
  },
  "tls13-record-padding": {
-  "pass": 4
+  "pass": 4,
+  "names": "c6cfa66a03d3ff73a25c0fc20fac5e8c"
  },
  "tls13-rsa-signatures": {
-  "pass": 8
+  "pass": 8,
+  "names": "14bc0a54230c07f7c96b66ab7121fcc9"
  },
  "tls13-serverhello-random": {
   "pass": 128,
+  "names": "10f7f393b6b07290e23f03465580a40d",
   "failures": [
    {
     "kind": "outside",
@@ -382,6 +404,7 @@
  },
  "tls13-shuffled-extentions": {
   "pass": 3,
+  "names": "cc94bc5e63357b49ee0320f5d8bb3859",
   "failures": [
    {
     "kind": "known",
@@ -416,10 +439,12 @@
   ]
  },
  "tls13-unencrypted-alert": {
-  "pass": 4
+  "pass": 4,
+  "names": "cfa4d92bf5c486ef07251a87df242be3"
  },
  "tls13-unrecognised-groups": {
   "pass": 5,
+  "names": "0a450c6027e46c881fe908db58cd130b",
   "failures": [
    {
     "kind": "outside",
@@ -472,13 +497,16 @@
   ]
  },
  "tls13-zero-content-type": {
-  "pass": 8
+  "pass": 8,
+  "names": "296538f99e1d8d555410b4ffd0b55ffb"
  },
  "tls13-zero-length-data": {
-  "pass": 11
+  "pass": 11,
+  "names": "9050c2060e5318cff153a6b9f4daa08b"
  },
  "tls13-signature-algorithms": {
   "pass": 272,
+  "names": "48920e2faa2978c4c2fe896e7eeba096",
   "failures": [
    {
     "kind": "outside",
@@ -501,6 +529,7 @@
  },
  "tls13-symetric-ciphers": {
   "pass": 773,
+  "names": "fd07e4c666712e06766ba8191819bfeb",
   "failures": [
    {
     "kind": "outside",
@@ -899,6 +928,7 @@
  },
  "tls13-obsolete-curves": {
   "pass": 115,
+  "names": "4f22f40dfe7a367e3f68f3a645c4ef55",
   "failures": [
    {
     "kind": "outside",
@@ -994,19 +1024,24 @@
   ]
  },
  "tls13-mlkem": {
-  "pass": 777
+  "pass": 777,
+  "names": "038fda6bda3d1ed0ca5c6aae24272fd8"
  },
  "connection-abort": {
-  "pass": 150
+  "pass": 150,
+  "names": "9cbc54028abead96758a283222c6f3f0"
  },
  "conversation": {
-  "pass": 2
+  "pass": 2,
+  "names": "6b6d508402c0bc8180c6022e217c68bf"
  },
  "cve-2004-0079": {
-  "pass": 4
+  "pass": 4,
+  "names": "52899daa2b3ea45f073f7b28b022b805"
  },
  "cve-2016-6309": {
   "pass": 2,
+  "names": "6b6d508402c0bc8180c6022e217c68bf",
   "failures": [
    {
     "kind": "outside",
@@ -1020,34 +1055,44 @@
   ]
  },
  "early-application-data": {
-  "pass": 5
+  "pass": 5,
+  "names": "ab7c5876c30b152e5dd89f8e9e698d4c"
  },
  "fuzzed-ciphertext": {
-  "pass": 338
+  "pass": 338,
+  "names": "a29e1aef818eedf500e8d39c6ed89ccc"
  },
  "hello-request-by-client": {
-  "pass": 3
+  "pass": 3,
+  "names": "3245f5b92c4d6dc60cc6b212e45c2d1c"
  },
  "interleaved-CKE-with-CCS": {
-  "pass": 4
+  "pass": 4,
+  "names": "d6da002890c4cbd9868a007e6cb8ea8d"
  },
  "invalid-client-hello-w-record-overflow": {
-  "pass": 5116
+  "pass": 5116,
+  "names": "1ddfc1bf2fdb64c12271fffc10d07f7c"
  },
  "invalid-compression-methods": {
-  "pass": 4
+  "pass": 4,
+  "names": "6141b305d93d7bc7de014c692e7f3c80"
  },
  "invalid-content-type": {
-  "pass": 5
+  "pass": 5,
+  "names": "ab7c5876c30b152e5dd89f8e9e698d4c"
  },
  "no-mlkem-in-old-tls": {
-  "pass": 12
+  "pass": 12,
+  "names": "2ae6826304a23fa46e9cfcd567428359"
  },
  "point-extension": {
-  "pass": 9
+  "pass": 9,
+  "names": "dedfd7f5ae4bbe3b56bd4e38c78f3099"
  },
  "record-layer-fragmentation": {
   "pass": 19,
+  "names": "a327dd74a2547d27137aab8c0328083e",
   "failures": [
    {
     "kind": "outside",
@@ -1064,19 +1109,24 @@
   ]
  },
  "version-numbers": {
-  "pass": 9
+  "pass": 9,
+  "names": "8efb0b06841a9d61e16905124129c518"
  },
  "zero-length-data": {
-  "pass": 3
+  "pass": 3,
+  "names": "acef110486ba0d30d0b8c73d27adc28c"
  },
  "conversation#2": {
-  "pass": 2
+  "pass": 2,
+  "names": "6b6d508402c0bc8180c6022e217c68bf"
  },
  "cve-2016-7054": {
-  "pass": 130
+  "pass": 130,
+  "names": "900a8f0d25b0d7c92f397e4542c88fed"
  },
  "truncating-of-client-hello": {
   "pass": 173,
+  "names": "44d3c991dd9877272d4fc3014e10672e",
   "failures": [
    {
     "kind": "known",
@@ -1098,13 +1148,16 @@
   ]
  },
  "tls13-no-unknown-groups": {
-  "pass": 259
+  "pass": 259,
+  "names": "055e0afdca72c17b460145b5d3308956"
  },
  "extensions": {
-  "pass": 255
+  "pass": 255,
+  "names": "0ab5f711d1fdfc048ba2a04d1b780f5a"
  },
  "x25519": {
   "pass": 14,
+  "names": "74cc817d1ea7a7358bd6966e4879e5c5",
   "failures": [
    {
     "kind": "outside",
@@ -1132,25 +1185,32 @@
   ]
  },
  "ecdhe-rsa-key-exchange-with-bad-messages": {
-  "pass": 8
+  "pass": 8,
+  "names": "ccbd41088a9fd7d75f422f457baf8169"
  },
  "chacha20": {
-  "pass": 152
+  "pass": 152,
+  "names": "0bc1e0d4e5e670057584a3702c899d00"
  },
  "clienthello-md5": {
-  "pass": 4
+  "pass": 4,
+  "names": "a20e279dae581b1a5dddd063be62035e"
  },
  "empty-extensions": {
-  "pass": 3
+  "pass": 3,
+  "names": "7f54e87a5b5d98ccd2aab4dfbe969500"
  },
  "fuzzed-finished": {
-  "pass": 10
+  "pass": 10,
+  "names": "86ce5a271de613000b3dc5ec52e8e36d"
  },
  "invalid-cipher-suites": {
-  "pass": 27
+  "pass": 27,
+  "names": "4ac1c7c0f2b995dd02cc8efadb0fe627"
  },
  "invalid-client-hello": {
   "pass": 7926,
+  "names": "6a9b32b1159facbf7f5b9918897b7bcc",
   "failures": [
    {
     "kind": "known",
@@ -1173,22 +1233,28 @@
   ]
  },
  "invalid-session-id": {
-  "pass": 3
+  "pass": 3,
+  "names": "6f82cd039a2dd7ff7be6da44f232d7d0"
  },
  "invalid-version": {
-  "pass": 3
+  "pass": 3,
+  "names": "ff9273d22ba62dede56de0cb92acdb90"
  },
  "message-duplication": {
-  "pass": 10
+  "pass": 10,
+  "names": "f8b114595f6070b503217fd196a0583b"
  },
  "openssl-3712": {
-  "pass": 2
+  "pass": 2,
+  "names": "6b6d508402c0bc8180c6022e217c68bf"
  },
  "truncating-of-finished": {
-  "pass": 4
+  "pass": 4,
+  "names": "60756ef7406f1eb885b1d4362b25e1a9"
  },
  "sig-algs": {
   "pass": 15,
+  "names": "d75c69f569bdf23679846227f6c0c84c",
   "failures": [
    {
     "kind": "outside",
@@ -1204,6 +1270,7 @@
  },
  "unsupported-curve-fallback": {
   "pass": 2,
+  "names": "6b6d508402c0bc8180c6022e217c68bf",
   "failures": [
    {
     "kind": "outside",
@@ -1216,13 +1283,16 @@
   ]
  },
  "renegotiation-disabled": {
-  "pass": 2
+  "pass": 2,
+  "names": "6b6d508402c0bc8180c6022e217c68bf"
  },
  "renegotiation-disabled-client-cert": {
-  "pass": 2
+  "pass": 2,
+  "names": "6b6d508402c0bc8180c6022e217c68bf"
  },
  "signature-algorithms": {
   "pass": 268,
+  "names": "fe623fbcd3409cb0affd7ad2782f9412",
   "failures": [
    {
     "kind": "outside",
@@ -1240,10 +1310,12 @@
   ]
  },
  "serverhello-random": {
-  "pass": 96
+  "pass": 96,
+  "names": "bc6c45e33d79ec0f279bad1bb1e4a61e"
  },
  "ecdhe-padded-shared-secret": {
   "pass": 4,
+  "names": "1028ceb0b31aa93b62a8eb038b0aa9d4",
   "repeats": "until a shared secret starts with a zero byte",
   "failures": [
    {
@@ -1265,10 +1337,12 @@
   ]
  },
  "tls13-0rtt-garbage": {
-  "pass": 11
+  "pass": 11,
+  "names": "67ff4efd8f41d163328e557024800d0c"
  },
  "tls13-session-resumption": {
   "pass": 4,
+  "names": "792acedefc2fa45f9fd19a6cb1bcd709",
   "failures": [
    {
     "kind": "known",
@@ -1282,10 +1356,12 @@
   ]
  },
  "tls13-version-negotiation": {
-  "pass": 268
+  "pass": 268,
+  "names": "de21244d47883271ac693deb3759d57f"
  },
  "atypical-padding": {
   "pass": 10,
+  "names": "5f6eeefec979eef1ac22064f23720ff2",
   "failures": [
    {
     "kind": "outside",
@@ -1299,10 +1375,12 @@
   ]
  },
  "client-compatibility": {
-  "pass": 76
+  "pass": 76,
+  "names": "45065b5b8cf3581c370724074517feb9"
  },
  "client-hello-max-size": {
   "pass": 2,
+  "names": "6b6d508402c0bc8180c6022e217c68bf",
   "failures": [
    {
     "kind": "known",
@@ -1316,6 +1394,7 @@
  },
  "extended-master-secret-extension": {
   "pass": 10,
+  "names": "228a280dfb4ae261f4f72fc43e9ff3d6",
   "failures": [
    {
     "kind": "outside",
@@ -1338,6 +1417,7 @@
  },
  "invalid-server-name-extension": {
   "pass": 8,
+  "names": "475b9c444fd94183a492619c66c0b8b5",
   "failures": [
    {
     "kind": "known",
@@ -1372,6 +1452,7 @@
  },
  "invalid-server-name-extension-resumption": {
   "pass": 3,
+  "names": "a9cf4a273e69279fa08f17745fe0dc98",
   "failures": [
    {
     "kind": "known",
@@ -1394,6 +1475,7 @@
  },
  "large-number-of-extensions": {
   "pass": 14,
+  "names": "b0d2e833852ded2dad7b8490e75d1caa",
   "failures": [
    {
     "kind": "outside",
@@ -1412,10 +1494,12 @@
   ]
  },
  "legacy-renegotiation": {
-  "pass": 4
+  "pass": 4,
+  "names": "d31f53faad7af5e68b918a1b555d1c2b"
  },
  "message-skipping": {
   "pass": 10,
+  "names": "1ba09850089ff1f5852002014a654307",
   "failures": [
    {
     "kind": "outside",
@@ -1428,13 +1512,16 @@
   ]
  },
  "no-heartbeat": {
-  "pass": 7
+  "pass": 7,
+  "names": "a186ae72ce9a69fd3ef0321aa10ab4dd"
  },
  "renegotiation-changed-clienthello": {
-  "pass": 2
+  "pass": 2,
+  "names": "6b6d508402c0bc8180c6022e217c68bf"
  },
  "resumption-with-wrong-ciphers": {
   "pass": 3,
+  "names": "77b1b69e2ddcf00fe54ceb4daeaab0d0",
   "failures": [
    {
     "kind": "outside",
@@ -1464,6 +1551,7 @@
  },
  "sessionID-resumption": {
   "pass": 4,
+  "names": "ce53bb5b8633be4d365c7b14516483f2",
   "failures": [
    {
     "kind": "outside",
@@ -1477,6 +1565,7 @@
  },
  "session-ticket-resumption": {
   "pass": 0,
+  "names": "4f53cda18c2baa0c0354bb5f9a3ecbe5",
   "whole": "every conversation needs a ticket without extended master secret",
   "failures": [
    {
@@ -1502,19 +1591,24 @@
   ]
  },
  "sig-algs-renegotiation-resumption": {
-  "pass": 3
+  "pass": 3,
+  "names": "4d9133d677aad4e00c9a9dc48b895882"
  },
  "ssl-death-alert": {
-  "pass": 2
+  "pass": 2,
+  "names": "6849c72db97a44f65be60fd99738cb54"
  },
  "fallback-scsv": {
-  "pass": 29
+  "pass": 29,
+  "names": "7a0e9cdc6acb5937af072ffc0d14124d"
  },
  "ecdhe-rsa-key-exchange": {
-  "pass": 3
+  "pass": 3,
+  "names": "abe9c62817f8643a40d9e2301b2709ba"
  },
  "ecdhe-rsa-key-share-random": {
   "pass": 160,
+  "names": "eab7e5f15f920002ad85cd36226b3a88",
   "failures": [
    {
     "kind": "outside",
@@ -1538,11 +1632,12 @@
  },
  "ccs": {
   "pass": 2,
+  "names": "6b6d508402c0bc8180c6022e217c68bf",
   "failures": [
    {
     "kind": "known",
-    "reason": "sends decode_error, as AWS-LC does",
-    "outcome": "AssertionError: Expected alert description \"unexpected_message\" does not match received \"decode_error\"",
+    "reason": "sends illegal_parameter, as AWS-LC does",
+    "outcome": "AssertionError: Expected alert description \"unexpected_message\" does not match received \"illegal_parameter\"",
     "conversations": [
      "two bytes long CCS"
     ]
@@ -1551,6 +1646,7 @@
  },
  "large-hello": {
   "pass": 1001,
+  "names": "0747874eafaed199ad644c757b4d399a",
   "failures": [
    {
     "kind": "known",
@@ -3779,6 +3875,7 @@
  },
  "extensions#2": {
   "pass": 27,
+  "names": "7c8791e4a8ee30bff0f54a8182eba341",
   "failures": [
    {
     "kind": "outside",
@@ -3808,6 +3905,7 @@
  },
  "alpn-negotiation": {
   "pass": 12,
+  "names": "b5cc4fb64284fb5f414bf935252167bc",
   "failures": [
    {
     "kind": "outside",
@@ -3830,28 +3928,44 @@
   ]
  },
  "tls13-non-support": {
-  "pass": 53
+  "pass": 53,
+  "names": "0eb2ee74c3ad89024eafa3822f58da70"
  },
  "downgrade-protection": {
-  "pass": 3
+  "pass": 3,
+  "names": "afdb3cc857406da0d4fe0c79da4a18cc"
  },
  "tls13-lengths": {
-  "pass": 1002
+  "pass": 1002,
+  "names": "3a7f8106c958c1f99bde9e73a2ff97cb",
+  "sample": {
+   "of": "length: {}",
+   "to": 16384
+  }
  },
  "lengths": {
-  "pass": 1002
+  "pass": 1002,
+  "names": "3a7f8106c958c1f99bde9e73a2ff97cb",
+  "sample": {
+   "of": "length: {}",
+   "to": 16384
+  }
  },
  "tls13-certificate-request": {
-  "pass": 4
+  "pass": 4,
+  "names": "409b3ce4345449fc9139e76fcd9e83f8"
  },
  "tls13-certificate-verify": {
-  "pass": 2069
+  "pass": 2069,
+  "names": "21ac722c46295427be45acbed39a7d9d"
  },
  "tls13-ecdsa-in-certificate-verify": {
-  "pass": 572
+  "pass": 572,
+  "names": "8af79f0a2bf779e45af5875bdd3b03c3"
  },
  "certificate-malformed": {
   "pass": 1648,
+  "names": "b5f9dcf493f03bdd04dcb25f4776d12e",
   "failures": [
    {
     "kind": "known",
@@ -3865,19 +3979,24 @@
   ]
  },
  "certificate-verify": {
-  "pass": 5
+  "pass": 5,
+  "names": "ff3cad4ba299ad9c7806c487d28c1f2e"
  },
  "certificate-verify-malformed": {
-  "pass": 267
+  "pass": 267,
+  "names": "2820bb2d66f22aa9d2ef87837d9732d3"
  },
  "certificate-verify-malformed-sig": {
-  "pass": 6
+  "pass": 6,
+  "names": "64ad647d583936b9d45293e4f4f570c7"
  },
  "rsa-sigs-on-certificate-verify": {
-  "pass": 8
+  "pass": 8,
+  "names": "80aa4c81816a337149b883881a5cd129"
  },
  "extended-master-secret-extension-with-client-cert": {
   "pass": 3,
+  "names": "f6cacccc79fcd5b7589045498f4ff33f",
   "failures": [
    {
     "kind": "outside",
@@ -3891,6 +4010,7 @@
  },
  "rsa-pss-sigs-on-certificate-verify": {
   "pass": 2060,
+  "names": "3c86ecb7803b6f7de48c28887675d965",
   "failures": [
    {
     "kind": "outside",
@@ -3905,10 +4025,12 @@
   ]
  },
  "ecdsa-in-certificate-verify": {
-  "pass": 21
+  "pass": 21,
+  "names": "130ead3fa4d3ee1a11784e3b16cef7bf"
  },
  "certificate-request": {
   "pass": 3,
+  "names": "c24304a24dd36e3bedab1e8c6ccd0bab",
   "failures": [
    {
     "kind": "known",
@@ -3921,10 +4043,12 @@
   ]
  },
  "tls13-conversation#2": {
-  "pass": 3
+  "pass": 3,
+  "names": "194f24cc98c28a523620ad0256dcb3ee"
  },
  "tls13-ecdsa-support": {
   "pass": 5,
+  "names": "0ea06ad7773dda18bff36a5b56008c26",
   "failures": [
    {
     "kind": "outside",
@@ -3955,10 +4079,12 @@
   ]
  },
  "conversation#3": {
-  "pass": 2
+  "pass": 2,
+  "names": "6b6d508402c0bc8180c6022e217c68bf"
  },
  "signature-algorithms#2": {
   "pass": 268,
+  "names": "3ad590a014b8dff1bb05edaaf627f007",
   "failures": [
    {
     "kind": "outside",

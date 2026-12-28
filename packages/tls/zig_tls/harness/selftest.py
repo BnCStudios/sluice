@@ -7,6 +7,8 @@ Needs bash, python3, timeout and openssl, and nothing to be built. With a shim
 it also plays a broken QUIC peer to it.
 """
 import ast
+import collections
+import hashlib
 import json
 import os
 import shutil
@@ -105,14 +107,15 @@ class Bogo(Case):
 
     LIST = """\
         # A comment.
-        FAIL A-Known [bad error, remote error: illegal parameter, exit status 1]  # an old difference
+        FAIL A-Known [bad error (wanted X, got Y/Z), remote error: illegal parameter, exit status 1]  # an old difference
         PASS A-One
         SKIP A-Two
         PASS B-One
         """
     GOOD = {"A-Known": "FAIL", "A-One": "PASS", "A-Two": "SKIP", "B-One": "PASS"}
     LOG = "FAILED (A-Known)\nbad error (wanted ':X:' / ''): local error 'remote error: illegal parameter', child error 'exit status 1', stdout:\n"
-    HOW = "[bad error, remote error: illegal parameter, exit status 1]"
+    LOG += "\nstderr:\nSSL error: 1\n77:error:100000df:SSL routines:OPENSSL_internal:Y:zig_tls:0:\n78:error:10000100:SSL routines:OPENSSL_internal:Z:zig_tls:0:\n"
+    HOW = "[bad error (wanted X, got Y/Z), remote error: illegal parameter, exit status 1]"
 
     def setUp(self):
         super().setUp()
@@ -163,7 +166,7 @@ class Bogo(Case):
     def test_known_failure_changes(self):
         log = self.LOG.replace("bad error (wanted ':X:' / '')", "unexpected success").replace("remote error: illegal parameter", "none")
         self.bogo(False, self.GOOD, log=log, shows=["got FAIL [unexpected success, none, exit status 1]"])
-        self.bogo(False, self.GOOD, log=self.LOG.replace("exit status 1", "none"), shows=["got FAIL [bad error, remote error: illegal parameter, none]"])
+        self.bogo(False, self.GOOD, log=self.LOG.replace("exit status 1", "none"), shows=["got FAIL [bad error (wanted X, got Y/Z), remote error: illegal parameter, none]"])
 
     def test_shim_breaks_down(self):
         # The same failure otherwise, and also where any failure is allowed.
@@ -178,7 +181,7 @@ class Bogo(Case):
         both = {**self.GOOD, "B-One": "FAIL"}
         self.bogo(False, both, log=unclear + self.LOG.replace("A-Known", "B-One"), shows=["the log does not tell how A-Known failed"])
         self.bogo(False, both, log=self.LOG + self.LOG.replace("A-Known", "B-One").replace("bad error", "worse"),
-                  shows=[f"known FAIL {self.HOW}: A-Known", "CHANGED B-One: expected PASS, got FAIL [worse,"])
+                  shows=[f"known FAIL {self.HOW}: A-Known", "CHANGED B-One: expected PASS, got FAIL [worse (wanted X,"])
 
     def test_new_failure(self):
         self.bogo(False, {**self.GOOD, "B-One": "FAIL"}, log=self.LOG + self.LOG.replace("A-Known", "B-One"), shows=["CHANGED B-One"])
@@ -233,6 +236,17 @@ class Bogo(Case):
         self.bogo(False, some, "--only", "A-*;B-*", shows=["MISSING B-One"])
         self.bogo(False, {}, "--only", "X-*")
         self.bogo(False, some, "--only", "")
+
+    def test_other_reason(self):
+        # The same alert, but for another reason than the list excuses.
+        self.bogo(False, self.GOOD, log=self.LOG.replace(":Y:", ":W:"), shows=["got FAIL [bad error (wanted X, got W/Z)"])
+        self.bogo(False, self.GOOD, log=self.LOG.replace("':X:'", "':V:'"), shows=["got FAIL [bad error (wanted V, got Y/Z)"])
+        self.bogo(False, self.GOOD, log=self.LOG.split("\nstderr:")[0], shows=["got FAIL [bad error (wanted X, got none)"])
+
+    def test_no_loose_errors(self):
+        # That flag would hide every wrong reason.
+        with open(os.path.join(HERE, "bogo.sh")) as f:
+            self.assertNotIn("loose-errors", f.read())
 
     def test_race(self):
         listed = self.LIST.replace(f"FAIL A-Known {self.HOW}", "FAIL|PARTIAL A-Known")
@@ -336,25 +350,38 @@ class Anvil(Case):
         self.anvil(False, self.GOOD, role="client", peer="echo refused; kill -9 $$", shows=["the peer ended with status 137"])
 
 
+def digest(passed, repeats=False):
+    names = sorted(set(passed)) if repeats else sorted([name, times] for name, times in collections.Counter(passed).items())
+    return hashlib.sha256(json.dumps(names).encode()).hexdigest()[:32]
+
+
 class Tlsfuzzer(Case):
     """tlsfuzzer.py with a script that prints a prepared log."""
 
     PASSED = ["sanity", "sanity", "one"]
     REFUSED = {"insecure renegotiation": 'AssertionError: Unexpected message from peer: Alert(fatal, no_renegotiation)'}
-    EXPECTED = {"a": {"pass": 3, "failures": [
+    EXPECTED = {"a": {"pass": 3, "names": digest(PASSED), "failures": [
         {"kind": "outside", "reason": "never", "outcome": REFUSED["insecure renegotiation"], "conversations": ["insecure renegotiation"]}]}}
 
-    def fuzz(self, good, passed=PASSED, failed=REFUSED, expected=EXPECTED, *flags, shows=(), end="", fail_count=None, status=None, peer="time.sleep(60)", required=None):
+    def fuzz(self, good, passed=PASSED, failed=REFUSED, expected=EXPECTED, *flags, shows=(), end="", fail_count=None, status=None, peer="time.sleep(60)", required=None, arguments=(), skipped=0, commit=None):
         self.write("peer", f"#!/usr/bin/env python3\nimport os, time\nprint('listening on 1', flush=True)\n{peer}\n", 0o755)
         log = "".join(f"{name} ...\nOK\n\n" for name in passed)
         log += "".join(f"{name} ...\nError encountered\nError while processing\nTraceback (most recent call last):\n  File \"x\", line 1\n    raise\n{error}\n\n" for name, error in failed.items())
-        log += f"Test end\nTOTAL: 9\nSKIP: 0\nPASS: {len(passed)}\nXFAIL: 0\nFAIL: {len(failed) if fail_count is None else fail_count}\nXPASS: 0\n"
+        log += f"Test end\nTOTAL: 9\nSKIP: {skipped}\nPASS: {len(passed)}\nXFAIL: 0\nFAIL: {len(failed) if fail_count is None else fail_count}\nXPASS: 0\n"
         log += "FAILED:\n\t" + "\n\t".join(map(repr, failed)) + "\n" if failed else ""
         self.write("scripts/test-a.py", f"import os, sys, time\nprint({log!r}, flush=True)\n{end}\nsys.exit({int(bool(failed)) if status is None else status})\n")
-        self.write("list.json", json.dumps({"scripts": {}, "required": required or {}, "groups": [{"server": [], "tests": [["test-a.py"]]}]}))
+        self.write("list.json", json.dumps({"scripts": {}, "required": required or {}, "groups": [{"server": [], "tests": [["test-a.py", *arguments]]}]}))
         self.write("expected.json", json.dumps(expected))
+        self.git("init", "-q")
+        self.git("add", "scripts")
+        self.git("commit", "-q", "--allow-empty", "-m", "x")
         return self.run_script(good, sys.executable, "-I", os.path.join(HERE, "tlsfuzzer.py"), self.dir, sys.executable, "peer", "out",
-                               "--list", "list.json", "--expected", "expected.json", *flags, shows=shows)
+                               "--list", "list.json", "--expected", "expected.json", "--commit", commit or self.git("rev-parse", "HEAD"), *flags, shows=shows)
+
+    def git(self, *arguments):
+        done = subprocess.run(["git", "-c", "user.name=x", "-c", "user.email=x", "-c", "commit.gpgsign=false", *arguments],
+                              cwd=self.dir, check=True, capture_output=True, text=True)
+        return done.stdout.strip()
 
     def variant(self, **changes):
         return {"a": {**self.EXPECTED["a"], **changes}}
@@ -378,23 +405,71 @@ class Tlsfuzzer(Case):
     def test_passing_conversation_is_gone(self):
         self.fuzz(False, self.PASSED[:2], shows=["2 conversations passed, expected 3"])
 
+    def test_another_conversation_passes(self):
+        # As many as before, but not the same ones.
+        self.fuzz(False, ["sanity", "sanity", "two"], shows=["other conversations passed than expected"])
+        self.fuzz(False, ["sanity", "one", "one"], shows=["other conversations passed than expected"])
+        self.fuzz(True, ["one", "sanity", "sanity"])
+        self.fuzz(False, expected={"a": {key: value for key, value in self.EXPECTED["a"].items() if key != "names"}}, shows=["expected None"])
+        once = self.variant(**{"pass": 2}, names=digest(self.PASSED, True), repeats="until it is lucky")
+        self.fuzz(False, ["sanity", "two", "two"], expected=once, shows=["other conversations passed than expected"])
+
+    def test_skipped_conversations(self):
+        left_out = ["-e", "three", "-e", "four"]
+        self.fuzz(True, arguments=left_out, skipped=2)
+        self.fuzz(False, arguments=left_out, skipped=1, shows=["1 conversations skipped, but the list leaves out 2"])
+        self.fuzz(False, skipped=1, shows=["1 conversations skipped, but the list leaves out 0"])
+        # As many as listed, but one of them ran.
+        self.fuzz(False, arguments=["-e", "three", "-e", "one"], skipped=2, shows=["ran, but the list leaves it out: one"])
+
+    def test_repeated_names(self):
+        """Some scripts print the names of what they repeat in another way."""
+        for form in '"%s" repeat 0', '"%s" repeat 0...':
+            names = [form % name for name in self.PASSED]
+            log = "".join(f"{name}\nOK\n\n" for name in names) + "Test end\nPASS: 3\n"
+            expected = {"a": {"pass": 3, "names": digest(self.PASSED)}}
+            self.fuzz(True, [], {}, expected, end=f"print({log!r})")
+
+    def test_passes_without_a_name(self):
+        self.fuzz(False, end="print('PASS: 4')", shows=["the script broke down"])
+
+    def test_checkout(self):
+        self.fuzz(False, commit="0" * 40, shows=["the tlsfuzzer checkout is ", "not " + "0" * 40])
+        self.fuzz(True)
+        command = [sys.executable, "-I", os.path.join(HERE, "tlsfuzzer.py"), self.dir, sys.executable, "peer", "out", "--list", "list.json", "--expected", "expected.json"]
+        self.run_script(False, *command, shows=["not 51aad6e9ae42f5b045fa9b76129fe0746631784d"])
+        with open(self.path("scripts/test-a.py"), "a") as f:
+            f.write("# changed\n")
+        self.run_script(False, *command, "--commit", self.git("rev-parse", "HEAD"), shows=["the tlsfuzzer checkout has changes"])
+        shutil.rmtree(self.path(".git"))
+        self.run_script(False, *command, shows=["is not a checkout that can be verified"])
+
     def test_repeats(self):
         often = self.PASSED + ["one"] * 5
         self.fuzz(False, often, shows=["8 conversations passed, expected 3"])
-        once = self.variant(**{"pass": 2}, repeats="until it is lucky")
+        once = self.variant(**{"pass": 2}, names=digest(self.PASSED, True), repeats="until it is lucky")
         self.fuzz(True, often, expected=once)
         self.fuzz(True, expected=once)
         self.fuzz(False, ["sanity"] * 2, expected=once, shows=["1 conversations passed, expected 2"])
 
+    def test_sample(self):
+        some = self.variant(sample={"of": "n: {}", "to": 9}, names=digest(["sanity", "sanity", "n: {}", "n: {}"]), **{"pass": 4})
+        control = ["sanity"] * 2
+        for numbers in ("n: 1", "n: 9"), ("n: 4", "n: 2"):
+            self.fuzz(True, [*control, *numbers], expected=some)
+        for numbers in ("n: 1", "n: 1"), ("n: 1", "n: 10"), ("n: 1", "n: 0"), ("n: 1", "m: 2"):
+            self.fuzz(False, [*control, *numbers], expected=some, shows=["other conversations passed than expected"])
+        self.fuzz(False, [*control, "n: 1"], expected=some, shows=["3 conversations passed, expected 4"])
+
     def test_nothing_passes(self):
-        nothing = self.variant(**{"pass": 0})
+        nothing = self.variant(**{"pass": 0}, names=digest([]))
         self.fuzz(False, [], expected=nothing, shows=["no conversation passed"])
         nothing["a"]["whole"] = "not for us"
         self.fuzz(True, [], expected=nothing)
 
     def test_sanity_is_not_excused(self):
         failures = [{"kind": "known", "reason": "really", "outcome": "AssertionError: x", "conversations": ["sanity"]}]
-        self.fuzz(False, ["one"], {"sanity": "AssertionError: x"}, self.variant(**{"pass": 1}, failures=failures), shows=["the sanity conversation cannot be excused"])
+        self.fuzz(False, ["one"], {"sanity": "AssertionError: x"}, self.variant(**{"pass": 1}, names=digest(["one"]), failures=failures), shows=["the sanity conversation cannot be excused"])
 
     def test_reasons(self):
         failures = [{**self.EXPECTED["a"]["failures"][0], "reason": "?"}]
@@ -405,7 +480,7 @@ class Tlsfuzzer(Case):
         self.fuzz(False, fail_count=2, shows=["the script broke down"])
 
     def test_status_without_its_failures(self):
-        clean = {"a": {"pass": 3}}
+        clean = {"a": {"pass": 3, "names": digest(self.PASSED)}}
         self.fuzz(True, failed={}, expected=clean)
         self.fuzz(False, failed={}, expected=clean, status=1, shows=["the script broke down: exit 1"])
         self.fuzz(False, status=0, shows=["the script broke down: exit 0"])
@@ -443,7 +518,7 @@ class Tlsfuzzer(Case):
     def test_required_refusal(self):
         name, outcome = "insecure renegotiation", self.REFUSED["insecure renegotiation"]
         required = {"a": [{"reason": "never", "outcome": outcome, "conversations": [name]}]}
-        plain = {"a": {"pass": 3}}
+        plain = {"a": {"pass": 3, "names": digest(self.PASSED)}}
         for flags in (), ("--update",):
             self.fuzz(True, self.PASSED, self.REFUSED, plain, *flags, required=required, shows=["(required: never)", "1 required refusals"])
             self.assertEqual(self.updated(), plain)
@@ -476,7 +551,7 @@ class Tlsfuzzer(Case):
         self.fuzz(True)
         script = shutil.copy(os.path.join(HERE, "tlsfuzzer.py"), self.dir)
         shutil.copy(self.path("expected.json"), self.path("tlsfuzzer-expected.json"))
-        command = [sys.executable, "-I", script, self.dir, sys.executable, "peer", "out", "--list", "list.json"]
+        command = [sys.executable, "-I", script, self.dir, sys.executable, "peer", "out", "--list", "list.json", "--commit", self.git("rev-parse", "HEAD")]
         self.run_script(True, *command)
         self.run_script(False, *command, "--update", shows=["needs an --expected of your own"])
 
@@ -494,6 +569,81 @@ class Tlsfuzzer(Case):
         self.fuzz(False, self.PASSED, self.REFUSED, self.EXPECTED, "--only", "other")
 
 
+class Oracle(Case):
+    """oracle.py with two peers that print prepared traces."""
+
+    MANIFEST = {
+        "cases": ["io/{tls12,tls13}/{0-1}", "io/rekey/a", "swap/resumed"],
+        "ends": [{"cases": ["swap/resumed"], "lines": ["again, with a session: true", "client handshake 1", "client peer=server-one verdict=0 resumed=1"]}],
+        "obtains": ["swap/"], "rekeys": ["io/rekey/"],
+    }
+    GOOD = {
+        "io/tls12/0": ["a"], "io/tls12/1": ["a"], "io/tls13/0": ["a"], "io/tls13/1": ["a"],
+        "io/rekey/a": ["1 rekey 0 -> 1 pending=0", "2 peer rekeys 1 -> 1"],
+        "swap/resumed": ["client handshake 1", "server handshake 1", "client peer=server-one verdict=0 resumed=0", "again, with a session: true",
+                         "client handshake 1", "server handshake 1", "client peer=server-one verdict=0 resumed=1"],
+        **{f"x509/{role}/{version}/good": ["client handshake 1", "server handshake 1", "accepted"] for role in ("server", "client") for version in ("tls12", "tls13")},
+    }
+
+    def oracle(self, good, reference, zig=None, *flags, shows=(), manifest=MANIFEST):
+        script = shutil.copy(os.path.join(HERE, "oracle.py"), self.dir)
+        self.write("oracle.json", json.dumps({"zig": [], "go": [], "openssl": []}))
+        self.write("oracle-manifest.json", json.dumps(manifest))
+        for name, cases in ("reference", reference), ("zig", zig or reference):
+            text = "seed 1\n" + "".join(f"case {case}\n" + "".join(f"  {line}\n" for line in seen) for case, seen in cases.items()) + f"ran {len(cases)}\n"
+            self.write(name, f"#!/usr/bin/env python3\nprint({text!r}, end='')\n", 0o755)
+        self.write("corpus", """\
+            #!/usr/bin/env python3
+            import sys
+            if sys.argv[1] == "make":
+                open(sys.argv[2] + "/corpus.tsv", "w").write("good\\tone.test\\tx\\ty\\tz\\n")
+            else:
+                print("server/good\\taccepted\\t\\nclient/good\\taccepted\\t")
+            """, 0o755)
+        openssl = self.write("openssl", "#!/bin/sh\nexit 0\n", 0o755)
+        self.run_script(good, sys.executable, "-I", script, *map(self.path, ("reference", "zig", "corpus", "out")), "--openssl", openssl, *flags, shows=shows)
+
+    def changed(self, case, *lines):
+        return {**self.GOOD, case: list(lines)}
+
+    def without(self, case):
+        return {name: seen for name, seen in self.GOOD.items() if name != case}
+
+    def test_good(self):
+        self.oracle(True, self.GOOD, shows=["0 problems"])
+        self.oracle(True, {name: seen for name, seen in self.GOOD.items() if "tls13" in name}, None, "--only", "tls13")
+
+    def test_both_leave_out_a_case(self):
+        for case in "io/tls13/1", "swap/resumed", "x509/client/tls12/good":
+            self.oracle(False, self.without(case), shows=["aws-lc: 1 cases did not run", "zig: 1 cases did not run", case])
+
+    def test_another_case_takes_its_place(self):
+        self.oracle(False, {**self.without("io/tls13/1"), "io/tls13/2": ["a"]}, shows=["1 cases did not run: ['io/tls13/1']", "1 cases are not in the manifest: ['io/tls13/2']"])
+
+    def test_both_do_not_resume(self):
+        first, last = self.GOOD["swap/resumed"][:4], self.GOOD["swap/resumed"][4:]
+        self.oracle(False, self.changed("swap/resumed", *first, *last[:2], first[2]), shows=["aws-lc: swap/resumed has to end with", "zig: swap/resumed has to end with"])
+        self.oracle(False, self.changed("swap/resumed", *first[:3], "again, with a session: false", *last), shows=["not 'again, with a session: false'"])
+        self.oracle(False, self.changed("swap/resumed", *first), shows=["has to end with 'client peer=server-one verdict=0 resumed=1'"])
+
+    def test_both_get_no_session(self):
+        lines = self.GOOD["swap/resumed"]
+        self.oracle(False, self.changed("swap/resumed", *lines[:2], "nothing to resume", *lines), shows=["swap/resumed got no session from a good connection"])
+        self.oracle(True, self.changed("swap/resumed", "server handshake -1", "nothing to resume", *lines[3:]))
+
+    def test_both_do_not_update_keys(self):
+        self.oracle(False, self.changed("io/rekey/a", "1 rekey 0 -> 1 pending=0", "2 peer rekeys 1 -> 0 SSL X"), shows=["zig: io/rekey/a did not update its keys"])
+        self.oracle(False, self.changed("io/rekey/a", "1 rekey 0 -> -1 SSL X pending=0"), shows=["io/rekey/a did not update its keys"])
+        self.oracle(False, self.changed("io/rekey/a", "a"), shows=["no case of io/rekey/ updated any keys"])
+
+    def test_difference(self):
+        self.oracle(False, self.GOOD, self.changed("io/tls12/0", "b"), shows=["zig: io/tls12/0 differs"])
+
+    def test_manifest_names_what_it_expects(self):
+        ends = [{"cases": ["swap/other"], "lines": ["a"]}]
+        self.oracle(False, self.GOOD, manifest={**self.MANIFEST, "ends": ends}, shows=["the manifest has an end for swap/other"])
+
+
 class Interop(Case):
     def interop(self, good, body, shows=()):
         with open(os.path.join(HERE, "interop.py")) as f:
@@ -507,6 +657,30 @@ class Interop(Case):
 
     def test_empty_message(self):
         self.interop(False, "raise AssertionError", ["FAILED planted", "0 pass, 1 fail"])
+
+    def test_refusals(self):
+        """A case that expects a refusal takes neither another failure nor another stage for it."""
+        line = "failed stage=handshake reason=A verify=20\\n"
+        self.interop(True, f"refused('{line}', 'handshake', 'A', 20, 3)")
+        self.interop(True, f"refused('version=1\\n{line}'.replace('handshake', 'data'), 'data', 'A', 20, 4)")
+        for body in (f"refused('{line}', 'handshake', 'B', 20, 3)", f"refused('{line}', 'data', 'A', 20, 4)",
+                     f"refused('{line}', 'handshake', 'A', 62, 3)", f"refused('{line}', 'handshake', 'A', 20, 1)",
+                     f"refused('{line}'.replace('handshake', 'connect'), 'handshake', 'A', 20, 3)",
+                     f"refused('version=1\\n{line}', 'handshake', 'A', 20, 3)", f"refused('{line}' * 2, 'handshake', 'A', 20, 3)",
+                     "refused('', 'handshake', 'A', 20, 3)"):
+            self.interop(False, body, ["expected a refusal with"])
+
+    def test_openssl_status(self):
+        """OpenSSL's client can show everything that a case looks for and still fail."""
+        self.write("openssl", """\
+            #!/bin/sh
+            [ "$1" = s_client ] || exit 0
+            echo "New, TLS Reused, TLS Verify return code: 0 (ok) $(printf %0100000d | tr 0 z)"
+            exit 1
+            """, 0o755)
+        self.write("peer", "#!/bin/sh\necho listening on 1; exec sleep 60\n", 0o755)
+        self.run_script(False, sys.executable, "-I", os.path.join(HERE, "interop.py"), "peer", "gopeer", "out", "--openssl", self.path("openssl"),
+                        "--only", "resumption-openssl-client", shows=["0 pass, 2 fail"])
 
     def test_crashes(self):
         self.interop(True, "client(['sh', '-c', 'exit 1'])")

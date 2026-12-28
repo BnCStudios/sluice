@@ -3,10 +3,12 @@
 
 #include <openssl/aead.h>
 #include <openssl/bio.h>
+#include <openssl/curve25519.h>
 #include <openssl/ec.h>
 #include <openssl/ec_key.h>
 #include <openssl/err.h>
 #include <openssl/evp.h>
+#include <openssl/experimental/kem_deterministic_api.h>
 #include <openssl/mem.h>
 #include <openssl/nid.h>
 #include <openssl/pool.h>

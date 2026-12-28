@@ -128,7 +128,7 @@ fn sentExtension(hs: *const Handshake, kind: ExtensionType) bool {
 /// The alert for an extension that `allowed` does not name: RFC 8446 section
 /// 4.2 tells apart the ones nobody asked for and the ones in the wrong message.
 fn refuseExtension(hs: *const Handshake, kind: ExtensionType) Error {
-    return if (sentExtension(hs, kind)) error.IllegalParameter else error.UnsupportedExtension;
+    return if (sentExtension(hs, kind)) error.MisplacedExtension else error.UnsupportedExtension;
 }
 
 fn sendClientHello(c: *Connection, hs: *Handshake, cookie: ?[]const u8) Error!void {
@@ -351,25 +351,26 @@ fn receiveServerHello(c: *Connection, hs: *Handshake, m: Message) Error!void {
         const selected = try messages.wholeInt(u16, body);
         if (!sentExtension(hs, .supported_versions)) return error.UnsupportedExtension;
         // Only TLS 1.3 and later may be chosen this way.
-        if (selected != types.ProtocolVersion.tls1_3.wire()) return error.IllegalParameter;
+        if (selected != types.ProtocolVersion.tls1_3.wire()) return if (hs.retried) error.SecondHelloVersion else error.MisplacedExtension;
         if (hello.legacy_version != types.ProtocolVersion.tls1_2.wire()) return error.IllegalParameter;
         version = .tls1_3;
     } else {
-        if (hs.retried or hello.isHelloRetryRequest()) return error.IllegalParameter;
+        if (hs.retried) return error.SecondHelloVersion;
+        if (hello.isHelloRetryRequest()) return error.IllegalParameter;
         if (version != .tls1_2 or !offers12(c)) return error.ProtocolVersion;
         if (offers13(c)) try checkDowngrade(hello.random);
         // Tolerated only as long as TLS 1.3 was still possible.
         if (hs.early_change_cipher_spec) return error.UnexpectedMessage;
     }
     // libssl reads this field as a constant part of the TLS 1.3 message.
-    if (hello.compression_method != 0) return if (version == .tls1_3) error.DecodeError else error.IllegalParameter;
+    if (hello.compression_method != 0) return if (version == .tls1_3) error.DecodeError else error.UnsupportedCompression;
     c.version = version;
     if (version == .tls1_2) return receiveServerHello12(c, hs, m, &hello);
 
     if (!std.mem.eql(u8, hello.session_id, hs.sessionId())) return error.IllegalParameter;
     const suite = hello.cipher_suite;
-    if (std.mem.findScalar(types.CipherSuite, c.config.tls13_suites, suite) == null) return error.IllegalParameter;
-    if (hs.retried and suite != hs.suite) return error.IllegalParameter;
+    if (std.mem.findScalar(types.CipherSuite, c.config.tls13_suites, suite) == null) return error.WrongCipher;
+    if (hs.retried and suite != hs.suite) return error.WrongCipher;
     hs.suite = suite;
     if (hello.isHelloRetryRequest()) return retry(c, hs, m, &hello);
     try receiveServerHello13(c, hs, m, &hello);
@@ -380,7 +381,7 @@ fn receiveServerHello(c: *Connection, hs: *Handshake, m: Message) Error!void {
 fn checkDowngrade(server_random: *const [32]u8) Error!void {
     const tail = server_random[24..];
     for ([_]*const [8]u8{ &messages.downgrade_tls12, &messages.downgrade_tls11, &messages.downgrade_jdk11 }) |marker| {
-        if (std.mem.eql(u8, tail, marker)) return error.IllegalParameter;
+        if (std.mem.eql(u8, tail, marker)) return error.Downgrade;
     }
 }
 
@@ -396,11 +397,11 @@ fn retry(c: *Connection, hs: *Handshake, m: Message, hello: *const messages.Serv
         else => return refuseExtension(hs, entry.kind),
     };
     // A retry that changes nothing would only repeat.
-    if (group == null and cookie == null) return error.IllegalParameter;
+    if (group == null and cookie == null) return error.EmptyRetry;
     if (group) |wanted| {
-        if (std.mem.findScalar(NamedGroup, c.config.groups, wanted) == null) return error.IllegalParameter;
+        if (std.mem.findScalar(NamedGroup, c.config.groups, wanted) == null) return error.WrongCurve;
         for (&hs.shares) |*share| {
-            if (share.*) |*pair| if (pair.group == wanted) return error.IllegalParameter;
+            if (share.*) |*pair| if (pair.group == wanted) return error.WrongCurve;
         }
         hs.wipeShares();
         hs.shares[0] = try .generate(wanted, handshake.random(c));
@@ -430,7 +431,7 @@ fn receiveServerHello13(c: *Connection, hs: *Handshake, m: Message, hello: *cons
         .key_share => share = try messages.serverKeyShare(entry.body),
         .pre_shared_key => {
             if (!sentExtension(hs, .pre_shared_key)) return error.UnsupportedExtension;
-            if (try messages.wholeInt(u16, entry.body) != 0) return error.IllegalParameter;
+            if (try messages.wholeInt(u16, entry.body) != 0) return error.PskIdentityNotFound;
             accepted = true;
         },
         else => return refuseExtension(hs, entry.kind),
@@ -438,15 +439,15 @@ fn receiveServerHello13(c: *Connection, hs: *Handshake, m: Message, hello: *cons
     // Checked while an alert can still go out in the clear.
     try c.requireMessageBoundary();
     // Only psk_dhe_ke is offered, so a share is always needed.
-    const theirs = share orelse return error.MissingExtension;
-    if (hs.retry_group) |group| if (theirs.group != group) return error.IllegalParameter;
+    const theirs = share orelse return error.MissingKeyShare;
+    if (hs.retry_group) |group| if (theirs.group != group) return error.WrongCurve;
     const pair = for (&hs.shares) |*own| {
         if (own.*) |*pair| if (pair.group == theirs.group) break pair;
-    } else return error.IllegalParameter;
+    } else return error.WrongCurve;
     var psk: ?[]const u8 = null;
     if (accepted) {
         const s = hs.offer orelse return error.InternalError;
-        if (s.suite.hash() != hs.hash()) return error.IllegalParameter;
+        if (s.suite.hash() != hs.hash()) return error.SessionHashMismatch;
         psk = s.secretSlice();
     }
 
@@ -472,7 +473,7 @@ fn receiveServerHello13(c: *Connection, hs: *Handshake, m: Message, hello: *cons
 fn receiveAlpn(c: *Connection, hs: *const Handshake, body: []const u8) Error!void {
     if (!sentExtension(hs, .application_layer_protocol_negotiation)) return error.UnsupportedExtension;
     const name = try messages.selectedProtocol(body);
-    if (!messages.offersProtocol(c.config.alpn, name)) return error.IllegalParameter;
+    if (!messages.offersProtocol(c.config.alpn, name)) return error.UnofferedProtocol;
     try c.setAlpn(name);
 }
 
@@ -489,7 +490,7 @@ fn receiveEncryptedExtensions(c: *Connection, hs: *Handshake, m: Message) Error!
             .quic_transport_parameters => try c.setPeerParameters(entry.body),
             // Offered, but with no place here. RFC 8446 section 4.3.1 has
             // illegal_parameter for it; libssl does not tell it apart.
-            else => return error.UnsupportedExtension,
+            else => return error.ForbiddenExtension,
         }
     }
     if (c.config.quic != null) {
@@ -538,7 +539,7 @@ fn receiveCertificate(c: *Connection, hs: *Handshake, m: Message) Error!void {
     else
         try messages.certificate12(m.body(), &buffer);
     // RFC 8446 section 4.4.2.4: a server never goes without.
-    if (chain.len == 0) return error.DecodeError;
+    if (chain.len == 0) return if (c.version == .tls1_3) error.EmptyCertificateList else error.DecodeError;
     try handshake.keepChain(c, hs, chain);
     try hs.absorb(c.gpa, m.raw);
     hs.state = if (c.version == .tls1_3) .client_wait_certificate_verify else .client12_wait_server_key_exchange;
@@ -590,7 +591,7 @@ pub fn receiveTicket13(c: *Connection, m: Message) Error!void {
 
 fn receiveServerHello12(c: *Connection, hs: *Handshake, m: Message, hello: *const messages.ServerHello) Error!void {
     const suite = hello.cipher_suite;
-    if (std.mem.findScalar(types.CipherSuite, c.config.tls12_suites, suite) == null) return error.IllegalParameter;
+    if (std.mem.findScalar(types.CipherSuite, c.config.tls12_suites, suite) == null) return error.WrongCipher;
     hs.suite = suite;
     hs.server_random = hello.random.*;
     hs.wipeShares();
@@ -609,7 +610,7 @@ fn receiveServerHello12(c: *Connection, hs: *Handshake, m: Message, hello: *cons
             .renegotiation_info => if ((try messages.renegotiatedConnection(entry.body)).len != 0) return error.HandshakeFailure,
             .ec_point_formats => {
                 const formats = try messages.pointFormats(entry.body);
-                if (std.mem.findScalar(u8, formats, 0) == null) return error.IllegalParameter;
+                if (std.mem.findScalar(u8, formats, 0) == null) return error.NoUncompressedPoints;
             },
             .session_ticket => {
                 try messages.emptyBody(entry.body);
@@ -635,10 +636,11 @@ fn receiveServerHello12(c: *Connection, hs: *Handshake, m: Message, hello: *cons
         return;
     }
     // Nothing but a TLS 1.2 session justifies the echo.
-    const s = hs.offer orelse return error.IllegalParameter;
-    if (s.version != .tls1_2 or s.suite != suite) return error.IllegalParameter;
+    const s = hs.offer orelse return error.UnknownSessionId;
+    if (s.version != .tls1_2) return error.SessionVersionMismatch;
+    if (s.suite != suite) return error.SessionCipherMismatch;
     // RFC 7627 section 5.3.
-    if (s.extended_master_secret != hs.extended_master_secret) return error.HandshakeFailure;
+    if (s.extended_master_secret != hs.extended_master_secret) return if (s.extended_master_secret) error.ExtendedMasterSecretLost else error.ExtendedMasterSecretGained;
     c.extended_master_secret = hs.extended_master_secret;
     hs.master = s.secret;
     try handshake.restorePeer(c, hs, s);
@@ -651,10 +653,10 @@ fn receiveServerHello12(c: *Connection, hs: *Handshake, m: Message, hello: *cons
 fn receiveServerKeyExchange(c: *Connection, hs: *Handshake, m: Message) Error!void {
     try m.expect(.server_key_exchange);
     const exchange = try messages.ServerKeyExchange.parse(m.body());
-    if (!exchange.group.isAllowedIn(.tls1_2)) return error.IllegalParameter;
-    if (std.mem.findScalar(NamedGroup, c.config.groups, exchange.group) == null) return error.IllegalParameter;
+    if (!exchange.group.isAllowedIn(.tls1_2)) return error.WrongCurve;
+    if (std.mem.findScalar(NamedGroup, c.config.groups, exchange.group) == null) return error.WrongCurve;
     // The suite names the kind of key that signs.
-    if (handshake.authenticationOf(exchange.signature.scheme) != hs.suite.tls12Authentication()) return error.IllegalParameter;
+    if (handshake.authenticationOf(exchange.signature.scheme) != hs.suite.tls12Authentication()) return error.WrongSignatureScheme;
 
     var w = codec.Writer.init(c.gpa);
     defer w.deinit();

@@ -288,6 +288,9 @@ jobs:
       - name: Run all package tests on the Zig TLS backend
         run: zig build test -Dprofile=full -Dtls-backend=zig --summary all
 
+      - name: Check the TLS and socket boundaries between the packages
+        run: zig build audit-boundaries
+
       - name: Run the TLS engine and OpenSSL API unit tests (ReleaseSafe)
         run: zig build test-zig-tls test-zig-tls-abi -Dprofile=tls -Doptimize=ReleaseSafe --summary all
 
@@ -319,3 +322,168 @@ jobs:
           for mode in zig zig-store; do
             bash packages/tls/zig_tls/harness/bogo.sh "${runner%/ssl/test/runner/runner.go}" "$RUNNER_TEMP/zig/bin/zig-tls-shim" "$mode" "$RUNNER_TEMP/bogo"
           done
+
+  # The end-to-end checks of test-audit-and-cross-compile that go through TLS.
+  zig-tls-server:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Zig 0.17.1
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+
+      - name: Build binaries on the Zig TLS backend
+        run: zig build -Dprofile=full -Dtls-backend=zig -Doptimize=ReleaseSafe
+
+      - name: Verify HTTP/2 abuse limits and RFC 9113 conformance
+        run: |
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/h2spec.tar.gz" https://github.com/summerwind/h2spec/releases/download/v2.6.0/h2spec_linux_amd64.tar.gz
+          echo "157ee0de702e01ad40e752dbf074b366027e550c8e7504f9450da2809e279318  $RUNNER_TEMP/h2spec.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/h2spec.tar.gz" -C "$RUNNER_TEMP" h2spec
+          python3 tests/h2_abuse.py zig-out/bin/sluice-server --h2spec "$RUNNER_TEMP/h2spec"
+
+      - name: Verify HTTP/3, certificate issuance, TLS versions, admission and proxying
+        run: |
+          python3 -m venv "$RUNNER_TEMP/route-tests"
+          "$RUNNER_TEMP/route-tests/bin/pip" install h2==4.3.0 aioquic==1.9.2
+          for test in h3_abuse tls_min_version acme_issuance admission stream_admission ipv6_proxy cert_directory \
+              head_parity ingress_handover upstream_header_policy route_metrics_h3 udp_idle_shutdown; do
+            "$RUNNER_TEMP/route-tests/bin/python" "tests/$test.py" zig-out/bin/sluice-server
+          done
+          "$RUNNER_TEMP/route-tests/bin/python" tests/managed_routes.py zig-out/bin/sluice-server --http2 --http3
+          "$RUNNER_TEMP/route-tests/bin/python" tests/origin_queues.py zig-out/bin/sluice-server --rounds 3 --http2
+          "$RUNNER_TEMP/route-tests/bin/python" tests/otlp_push.py zig-out/bin/sluice-server --http3
+          "$RUNNER_TEMP/route-tests/bin/python" tests/cli_framing.py zig-out/bin/sluice-client zig-out/bin/sluice-load --h2
+
+      - name: Verify OTLP export to a loopback HTTPS collector with a private test CA
+        run: zig build otlp-tls-test -Dprofile=full -Dtls-backend=zig -Doptimize=ReleaseSafe
+
+      - name: Live TLS 1.3 H1, H2 and admin smoke test
+        run: |
+          SMOKE_TOKEN_FILE="$RUNNER_TEMP/ci-smoke-token"
+          printf '%s' 'ci-smoke' > "$SMOKE_TOKEN_FILE"
+          chmod 600 "$SMOKE_TOKEN_FILE"
+          ./zig-out/bin/sluice-server --port 18443 --max-requests 4 --admin-token-file "$SMOKE_TOKEN_FILE" &
+          SRV_PID=$!
+          sleep 0.5
+          test "$(curl -sk --http1.1 https://127.0.0.1:18443/healthz)" = "ok"
+          test "$(curl -sk --http2 https://127.0.0.1:18443/api/jobs/42)" = "42"
+          curl -sk --http1.1 -H 'Authorization: Bearer ci-smoke' https://127.0.0.1:18443/metrics | grep -q "sluice_http_request_duration_seconds_count"
+          test "$(curl -sk --http1.1 -H 'Authorization: Bearer ci-smoke' https://127.0.0.1:18443/admin/health)" = '{"status":"ok"}'
+          wait $SRV_PID
+
+  zig-tls-release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Zig 0.17.1
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+
+      - name: Run all package tests on the Zig TLS backend (ReleaseSafe)
+        run: zig build test -Dprofile=full -Dtls-backend=zig -Doptimize=ReleaseSafe --summary all
+
+      - name: Live ReleaseFast 8-probe sluice-audit gate + SIGTERM drain
+        run: |
+          zig build -Dprofile=full -Dtls-backend=zig -Doptimize=ReleaseFast
+          AUDIT_CERT_DIR="$RUNNER_TEMP/audit-certs"
+          rm -rf "$AUDIT_CERT_DIR"
+          mkdir -p "$AUDIT_CERT_DIR"
+          AUDIT_TOKEN_FILE="$RUNNER_TEMP/ci-audit-token"
+          printf '%s' 'ci-audit-secret' > "$AUDIT_TOKEN_FILE"
+          chmod 600 "$AUDIT_TOKEN_FILE"
+          ./zig-out/bin/sluice-server --port 18444 --workers 4 --admin-token-file "$AUDIT_TOKEN_FILE" --max-body-bytes 1048576 --cert-dir "$AUDIT_CERT_DIR" &
+          SRV_PID=$!
+          for _ in $(seq 1 50); do
+            if [ -s "$AUDIT_CERT_DIR/current/fullchain.pem" ]; then
+              break
+            fi
+            if ! kill -0 "$SRV_PID" 2>/dev/null; then
+              wait "$SRV_PID"
+              exit 1
+            fi
+            sleep 0.1
+          done
+          test -s "$AUDIT_CERT_DIR/current/fullchain.pem"
+          sleep 0.2
+          ./zig-out/bin/sluice-audit --port 18444 --admin-token ci-audit-secret --cacert "$AUDIT_CERT_DIR/current/fullchain.pem"
+          kill -TERM $SRV_PID
+          wait $SRV_PID
+
+      - name: Cross-compile ARM64 Linux and macOS
+        run: |
+          zig build -Dprofile=full -Dtls-backend=zig -Dtarget=aarch64-linux-gnu
+          zig build -Dprofile=full -Dtls-backend=zig -Dtarget=aarch64-macos
+
+  # What takes too long for every push: the scripts of tlsfuzzer, TLS-Anvil, and
+  # a comparison of the speed of both backends, which is for reading only.
+  zig-tls-nightly:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [tlsfuzzer, anvil-server, anvil-client, bench]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Zig 0.17.1
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+
+      - name: Build the conformance programs
+        run: zig build zig-tls-harness -Dprofile=tls -Dtls-backend=zig -Doptimize=ReleaseSafe --prefix "$RUNNER_TEMP/zig"
+
+      - name: Check out the pinned tlsfuzzer
+        if: matrix.suite != 'bench'
+        run: |
+          git init -q "$RUNNER_TEMP/tlsfuzzer"
+          cd "$RUNNER_TEMP/tlsfuzzer"
+          git fetch -q --depth 1 https://github.com/tlsfuzzer/tlsfuzzer 51aad6e9ae42f5b045fa9b76129fe0746631784d
+          git checkout -q FETCH_HEAD
+
+      - name: Run tlsfuzzer against the Zig TLS backend
+        if: matrix.suite == 'tlsfuzzer'
+        run: |
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install tlslite-ng==0.9.0b2 ecdsa==0.19.2 kyber-py==1.2.0 six==1.17.0
+          python3 packages/tls/zig_tls/harness/tlsfuzzer.py "$RUNNER_TEMP/tlsfuzzer" "$RUNNER_TEMP/venv/bin/python" \
+            "$RUNNER_TEMP/zig/bin/zig-tls-peer" "$RUNNER_TEMP/results" --jobs 4
+
+      - name: Run TLS-Anvil against the Zig TLS backend
+        if: startsWith(matrix.suite, 'anvil-')
+        run: |
+          role=${{ matrix.suite }}
+          bash packages/tls/zig_tls/harness/anvil.sh "${role#anvil-}" "$RUNNER_TEMP/zig/bin/zig-tls-peer" \
+            "$RUNNER_TEMP/tlsfuzzer/tests/serverX509Cert.pem" "$RUNNER_TEMP/tlsfuzzer/tests/serverX509Key.pem" "$RUNNER_TEMP/results"
+
+      - name: Compare the speed of both TLS backends
+        if: matrix.suite == 'bench'
+        run: |
+          zig build zig-tls-harness -Dprofile=tls -Dtls-backend=aws-lc -Doptimize=ReleaseSafe --prefix "$RUNNER_TEMP/aws-lc"
+          grep -m1 'model name' /proc/cpuinfo
+          for _ in 1 2 3 4 5; do
+            for backend in aws-lc zig; do
+              echo "== $backend"
+              "$RUNNER_TEMP/$backend/bin/zig-tls-bench" 1024 2000 2>&1
+            done
+          done
+
+      - name: Keep the results
+        if: always() && matrix.suite != 'bench'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.suite }}
+          path: ${{ runner.temp }}/results
+          retention-days: 14

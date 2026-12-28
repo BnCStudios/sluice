@@ -201,8 +201,14 @@ fn setCiphersuites(ctx: ?*c.SSL_CTX, text: [*c]const u8) callconv(.c) c_int {
 fn copySchemes(prefs: [*c]const u16, count: usize) ?[]const SignatureScheme {
     // Never freed: a harness process makes a few contexts and exits.
     const list = gpa.alloc(SignatureScheme, count) catch return null;
-    for (prefs[0..count], list) |number, *scheme| scheme.* = @fromBackingInt(number);
-    return list;
+    var kept: usize = 0;
+    for (prefs[0..count]) |number| {
+        // libssl's own name for MD5 with SHA-1 never goes on the wire.
+        if (number == c.SSL_SIGN_RSA_PKCS1_MD5_SHA1) continue;
+        list[kept] = @fromBackingInt(number);
+        kept += 1;
+    }
+    return list[0..kept];
 }
 
 fn setVerifySchemes(ctx: ?*c.SSL_CTX, prefs: [*c]const u16, count: usize) callconv(.c) c_int {
