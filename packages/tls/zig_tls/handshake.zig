@@ -366,6 +366,8 @@ pub fn restorePeer(c: *Connection, hs: *Handshake, session: *const Session) Erro
     session_file.freeChain(c.gpa, c.peer_chain);
     c.peer_chain = chain;
     hs.resumed = true;
+    // Known from here on: a server seals its new tickets before `complete`.
+    c.resumed = true;
     hs.peer_authenticated = true;
     // Not ours from the config: tickets from this connection inherit it.
     try c.setVerifiedIdentity(session.verified_identity);

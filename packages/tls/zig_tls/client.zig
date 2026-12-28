@@ -21,8 +21,11 @@ const NamedGroup = types.NamedGroup;
 const Session = session_file.Session;
 const SignatureScheme = types.SignatureScheme;
 
-/// Larger tickets are not offered, so that every ClientHello can be encoded.
-const ticket_offer_max = 32 * 1024;
+/// Servers may refuse a longer ClientHello, as this engine and libssl do. A
+/// session that does not fit is left out, which costs a full handshake.
+const hello_max = types.limits.handshake_message_max;
+/// Kept free in the first ClientHello for the cookie of a HelloRetryRequest.
+const cookie_reserve = 512;
 const session_id_max = 32;
 
 fn offers13(c: *const Connection) bool {
@@ -59,7 +62,7 @@ fn usableSession(c: *Connection) ?*const Session {
     const cfg = c.config;
     const s = cfg.session orelse return null;
     if (!cfg.enable_tickets) return null;
-    if (s.ticket.len == 0 or s.ticket.len > @as(usize, if (s.by_id) session_id_max else ticket_offer_max)) return null;
+    if (s.ticket.len == 0 or s.ticket.len > @as(usize, if (s.by_id) session_id_max else hello_max)) return null;
     if (s.version != .tls1_2 and (s.version != .tls1_3 or s.by_id)) return null;
     if (s.suite.version() != s.version) return null;
     if (!s.isFresh(handshake.nowMs(c))) return null;
@@ -129,6 +132,60 @@ fn refuseExtension(hs: *const Handshake, kind: ExtensionType) Error {
 }
 
 fn sendClientHello(c: *Connection, hs: *Handshake, cookie: ?[]const u8) Error!void {
+    const w = &c.handshake_out;
+    var d = try encodeClientHello(c, hs, cookie);
+    const holds_ticket = hs.ticket12.len != 0 or (hs.offer != null and hs.offer.?.version == .tls1_3);
+    if (holds_ticket and w.written().len - d.start - 4 > hello_max -| retryReserve(c, hs)) {
+        w.list.shrinkRetainingCapacity(d.start);
+        dropOffer(c, hs);
+        d = try encodeClientHello(c, hs, cookie);
+    }
+    if (hs.offer) |s| if (s.version == .tls1_3) signBinder(hs, s, w.written()[d.start..]);
+    try d.end(c, hs);
+}
+
+/// How much longer the second ClientHello may get than the first: by a cookie
+/// and by one share of the largest group. Without this a retry could push out
+/// a session that the server already means to resume.
+fn retryReserve(c: *const Connection, hs: *const Handshake) usize {
+    if (hs.retried or !offers13(c)) return 0;
+    var sent: usize = 0;
+    for (&hs.shares) |*share| if (share.*) |*pair| {
+        sent += 4 + pair.publicKey().len;
+    };
+    var largest: usize = 0;
+    for (c.config.groups) |group| largest = @max(largest, 4 + kx.clientPublicLength(group));
+    return cookie_reserve + (largest -| sent);
+}
+
+/// Goes on with a full handshake. After a retry with an unusually long cookie
+/// this also changes the TLS 1.2 ticket, against RFC 8446 section 4.1.2, since
+/// a hello over the limit would have no chance at all.
+fn dropOffer(c: *const Connection, hs: *Handshake) void {
+    hs.offer = null;
+    hs.ticket12 = &.{};
+    // It only served to recognise the resumption.
+    if (!offers13(c)) hs.session_id_length = 0;
+}
+
+/// Fills in the binder at the end of `raw` (RFC 8446 section 4.2.11.2).
+fn signBinder(hs: *const Handshake, s: *const Session, raw: []u8) void {
+    const hash = s.suite.hash();
+    const size = hash.digestLength();
+    var schedule: key_schedule.Schedule = .init(hash, s.secretSlice());
+    defer schedule.wipe();
+    var key = schedule.binderKey(.resumption);
+    defer key.wipe();
+    var partial = hs.transcript;
+    partial.update(raw[0 .. raw.len - size - 3]);
+    partial.select(hash);
+    const th = partial.current();
+    const mac = key_schedule.finishedMac(hash, key.slice(), th.slice());
+    @memcpy(raw[raw.len - size ..], mac.slice());
+}
+
+/// Writes the whole message, except that the binder is still zero.
+fn encodeClientHello(c: *Connection, hs: *Handshake, cookie: ?[]const u8) Error!Draft {
     const cfg = c.config;
     const w = &c.handshake_out;
     hs.sent_extensions_count = 0;
@@ -222,9 +279,7 @@ fn sendClientHello(c: *Connection, hs: *Handshake, cookie: ?[]const u8) Error!vo
         try e.close(w);
     }
     if (cfg.quic == null) try padHello(c, hs, w.written().len - d.start);
-    var binder: ?*const Session = null;
     if (hs.offer) |s| if (s.version == .tls1_3) {
-        binder = s;
         const e = try extension(c, hs, .pre_shared_key);
         const identities = try w.open(u16);
         try w.vector(u16, s.ticket);
@@ -240,22 +295,7 @@ fn sendClientHello(c: *Connection, hs: *Handshake, cookie: ?[]const u8) Error!vo
     };
     try extensions.close(w);
     try d.length.close(w);
-    if (binder) |s| {
-        const hash = s.suite.hash();
-        const raw = w.written()[d.start..];
-        const size = hash.digestLength();
-        var schedule: key_schedule.Schedule = .init(hash, s.secretSlice());
-        defer schedule.wipe();
-        var key = schedule.binderKey(.resumption);
-        defer key.wipe();
-        var partial = hs.transcript;
-        partial.update(raw[0 .. raw.len - size - 3]);
-        partial.select(hash);
-        const th = partial.current();
-        const mac = key_schedule.finishedMac(hash, key.slice(), th.slice());
-        @memcpy(raw[raw.len - size ..], mac.slice());
-    }
-    try d.end(c, hs);
+    return d;
 }
 
 /// Some old middleboxes hang on hellos of 256 to 511 bytes (RFC 7685).

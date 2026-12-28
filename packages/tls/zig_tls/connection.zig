@@ -421,9 +421,9 @@ pub const Connection = struct {
             .initial, .application => limits.handshake_message_max,
             .early_data => 0,
             .handshake => if (c.config.role == .client)
-                2 * c.largeMessageMax()
+                2 * c.largeFlightMax()
             else if (c.hs != null and c.hs.?.certificate_requested)
-                c.largeMessageMax()
+                c.largeFlightMax()
             else
                 limits.handshake_message_max,
         };
@@ -521,7 +521,6 @@ pub const Connection = struct {
         c.master = hs.master;
         c.client_random = hs.client_random;
         c.server_random = hs.server_random;
-        c.resumed = hs.resumed;
         hs.destroy(c.gpa);
         c.hs = null;
         c.handshake_in.clearAndFree(c.gpa);
@@ -634,8 +633,9 @@ pub const Connection = struct {
         try c.handshake_in.appendSlice(c.gpa, bytes);
     }
 
-    /// Certificates, lists of authorities and tickets may take more room.
-    fn largeMessageMax(c: *const Connection) usize {
+    /// What may wait of a flight with certificates. Its other messages need
+    /// their room even when certificates get less.
+    fn largeFlightMax(c: *const Connection) usize {
         return @max(limits.handshake_message_max, c.config.certificate_message_max);
     }
 
@@ -674,7 +674,7 @@ pub const Connection = struct {
         };
         if (!expected) return unexpected(length);
         const most = switch (kind) {
-            .certificate, .certificate_request, .new_session_ticket => c.largeMessageMax(),
+            .certificate, .certificate_request, .new_session_ticket => c.config.certificate_message_max,
             else => limits.handshake_message_max,
         };
         if (length > most) return error.MessageTooLong;
@@ -695,7 +695,7 @@ pub const Connection = struct {
             return;
         }
         if (kind == .new_session_ticket and from_server) {
-            if (length > c.largeMessageMax()) return error.MessageTooLong;
+            if (length > c.config.certificate_message_max) return error.MessageTooLong;
             return;
         }
         if (kind != .key_update or c.config.quic != null) return unexpected(length);

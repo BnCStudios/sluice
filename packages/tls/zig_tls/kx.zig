@@ -33,6 +33,17 @@ pub const Random = struct {
 
 pub const public_length_max = mlkem_public_length + x25519_length;
 
+/// Length of a client's public key, or zero for a group that is not known.
+pub fn clientPublicLength(group: NamedGroup) usize {
+    return switch (group) {
+        .x25519 => x25519_length,
+        .secp256r1 => 65,
+        .secp384r1 => 97,
+        .x25519_mlkem768 => public_length_max,
+        _ => 0,
+    };
+}
+
 const secret_length_max = MlKem768.shared_length + X25519.shared_length;
 
 pub const SharedSecret = struct {

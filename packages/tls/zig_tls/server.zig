@@ -29,9 +29,11 @@ const identities_max = 4;
 const skipped_early_data_max = 16 * 1024;
 /// How far the client's idea of a ticket's age may be off.
 const age_tolerance_ms = 60 * 1000;
-/// Room for what sealing adds to a ticket, and the largest ticket sent.
+/// Room for what sealing adds to a ticket.
 const ticket_overhead = 512;
-const ticket_max = 16 * 1024;
+/// The largest ticket sent. It comes back inside a ClientHello, which has
+/// `handshake_message_max` for everything, so a quarter is left for the rest.
+pub const ticket_max = types.limits.handshake_message_max / 4 * 3;
 
 pub fn onMessage(c: *Connection, hs: *Handshake, m: Message) Error!void {
     switch (hs.state) {

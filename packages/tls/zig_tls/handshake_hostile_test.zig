@@ -1332,10 +1332,197 @@ test "a client chain too large for a ticket gets none" {
     };
 }
 
+test "every ticket the server issues to a client with a long chain resumes" {
+    const id = try Identity.create(.ed25519, "server");
+    defer id.destroy();
+    const filler: [16 * 1024]u8 = @splat(0x30);
+    var issued: usize = 0;
+    var withheld: usize = 0;
+    for (both_versions) |version| for ([_]usize{ 11_000, 11_700, 12_300, 13_000, 14_000, 15_000, 15_500, 16_000 }) |size| {
+        errdefer std.debug.print("{t} {d}\n", .{ version, size });
+        const p = try Pair.create(id);
+        defer p.destroy();
+        p.setVersion(version);
+        // As much beside the ticket as a client usually sends, and a retry.
+        for ([_]*config.Config{ &p.client_config, &p.server_config }) |cfg| cfg.groups = &.{ .x25519_mlkem768, .x25519, .secp256r1 };
+        if (version == .tls1_3) p.server_config.groups = &.{.secp256r1};
+        p.client_config.alpn = "\x02h2\x08http/1.1";
+        const chain = [_][]const u8{ id.chain[0], filler[0..size] };
+        var credential = id.credential;
+        credential.chain = &chain;
+        p.client_config.credential = &credential;
+        p.server_config.client_auth = .require;
+        try p.connect();
+        try p.drainTickets();
+        if (p.client_side.sessions.items.len == 0) {
+            withheld += 1;
+            continue;
+        }
+        issued += 1;
+        var session = try p.client_side.sessions.items[0].clone(gpa);
+        defer session.free(gpa);
+        try expect(session.ticket.len <= @import("server.zig").ticket_max);
+        p.client_config.session = &session;
+        try p.connect();
+        try expect(p.client.info().resumed and p.server.info().resumed);
+    };
+    try expect(issued >= 4 and withheld >= 4);
+}
+
+/// Opens tickets that a test has made longer.
+const Padded = struct {
+    var length: usize = 0;
+    var inner: @FieldType(config.Hooks, "openTicketFn") = null;
+
+    fn open(ptr: *anyopaque, ticket: []const u8, out: []u8) ?usize {
+        return inner.?(ptr, ticket[0..@min(ticket.len, length)], out);
+    }
+
+    /// Gives `session` a ticket of `size` bytes. Its first bytes are `real`.
+    fn resize(session: *types_session, buffer: []u8, real: []const u8, size: usize) void {
+        @memset(buffer, 't');
+        @memcpy(buffer[0..real.len], real);
+        length = real.len;
+        session.ticket = buffer[0..size];
+    }
+};
+
+/// Notes the size of each ClientHello and whether it offers a session.
+const Hellos = struct {
+    sizes: [2]usize = @splat(0),
+    offered: [2]bool = @splat(false),
+    count: usize = 0,
+
+    fn tamper(h: *Hellos) @import("handshake.zig").Tamper {
+        return .{ .ptr = h, .rewriteFn = record };
+    }
+
+    fn record(ptr: *anyopaque, original: []const u8, out: *@import("codec.zig").Writer) Error!void {
+        const h: *Hellos = @ptrCast(@alignCast(ptr));
+        try out.bytes(original);
+        if (original[0] != @backingInt(types.HandshakeType.client_hello)) return;
+        const hello = try messages.ClientHello.parse(original[4..]);
+        h.sizes[h.count] = original.len - 4;
+        const ticket: []const u8 = hello.session_ticket orelse "";
+        h.offered[h.count] = hello.psk != null or ticket.len != 0;
+        h.count += 1;
+    }
+};
+
+test "a session goes along as long as the whole hello fits, and is left out after that" {
+    const id = try Identity.create(.ed25519, "server");
+    defer id.destroy();
+    const most = types.limits.handshake_message_max;
+    const Shape = struct { version: types.ProtocolVersion, newest: types.ProtocolVersion, retry: bool = false, reserve: usize };
+    for ([_]Shape{
+        .{ .version = .tls1_3, .newest = .tls1_3, .reserve = 512 },
+        .{ .version = .tls1_3, .newest = .tls1_3, .retry = true, .reserve = 512 + 1184 },
+        .{ .version = .tls1_2, .newest = .tls1_2, .reserve = 0 },
+        .{ .version = .tls1_2, .newest = .tls1_3, .reserve = 512 },
+    }) |shape| {
+        const p = try Pair.create(id);
+        defer p.destroy();
+        p.setVersion(shape.version);
+        var owned = try (try p.obtainSession()).clone(gpa);
+        defer owned.free(gpa);
+        Padded.inner = p.server_config.hooks.openTicketFn;
+        p.server_config.hooks.openTicketFn = Padded.open;
+        p.client_config.max_version = shape.newest;
+        if (shape.retry) {
+            p.client_config.groups = &.{ .x25519, .x25519_mlkem768 };
+            p.client_config.key_share_groups = &.{.x25519};
+            p.server_config.groups = &.{.x25519_mlkem768};
+        }
+        var session = owned;
+        var buffer: [most + 1]u8 = undefined;
+        p.client_config.session = &session;
+        // The largest ticket that goes along follows from any smaller one.
+        var fits: usize = 1000;
+        for (0..8) |step_number| {
+            const size = switch (step_number) {
+                0 => 1000,
+                1 => fits - 1,
+                2 => fits,
+                3 => fits + 1,
+                4 => fits + (most - fits) / 2,
+                5 => most - 300,
+                6 => most,
+                else => most + 1,
+            };
+            errdefer std.debug.print("{any} ticket of {d}, limit {d}\n", .{ shape, size, fits });
+            Padded.resize(&session, &buffer, owned.ticket, size);
+            var hellos: Hellos = .{};
+            const tamper = hellos.tamper();
+            try p.start();
+            p.client.tamper = &tamper;
+            const out = p.run();
+            try expectEqual(@as(?Error, null), out.client);
+            try expectEqual(@as(?Error, null), out.server);
+            try expect(p.client.info().handshake_complete and p.server.info().handshake_complete);
+            try expectEqual(@as(usize, if (shape.retry) 2 else 1), hellos.count);
+            for (hellos.sizes[0..hellos.count], hellos.offered[0..hellos.count]) |length, offered| {
+                try expect(length <= most);
+                try expectEqual(size <= fits, offered);
+            }
+            try expectEqual(size <= fits, p.client.info().resumed);
+            try expectEqual(size <= fits, p.server.info().resumed);
+            if (step_number == 0) fits = most - shape.reserve - (hellos.sizes[0] - size);
+        }
+    }
+}
+
+test "a cookie that leaves no room pushes out the session" {
+    const id = try Identity.create(.ed25519, "server");
+    defer id.destroy();
+    const most = types.limits.handshake_message_max;
+    for (both_versions) |version| for ([_]usize{ 500, 600, 4000 }) |cookie_length| {
+        const p = try Pair.create(id);
+        defer p.destroy();
+        p.setVersion(version);
+        var owned = try (try p.obtainSession()).clone(gpa);
+        defer owned.free(gpa);
+        var session = owned;
+        var buffer: [most]u8 = undefined;
+        p.client_config.session = &session;
+        p.client_config.max_version = .tls1_3;
+        var hellos: Hellos = .{};
+        const tamper = hellos.tamper();
+        // The first run measures, the second has a ticket that just fits.
+        var size: usize = 1000;
+        for (0..2) |_| {
+            Padded.resize(&session, &buffer, owned.ticket, size);
+            hellos = .{};
+            try p.start();
+            p.client.tamper = &tamper;
+            _ = try p.client.handshake();
+            size += most - 512 - hellos.sizes[0];
+        }
+        try expect(hellos.offered[0]);
+        p.client.outputConsume(p.client.output().len);
+
+        var retry: std.ArrayList(u8) = .empty;
+        defer retry.deinit(gpa);
+        const extensions = 6 + 6 + cookie_length;
+        try retry.appendSlice(gpa, "\x02\x00\x00\x00\x03\x03" ++ messages.hello_retry_random ++ "\x20");
+        try retry.appendSlice(gpa, &p.client.hs.?.session_id_bytes);
+        try retry.appendSlice(gpa, "\x13\x01\x00");
+        for ([_]usize{ extensions, 0x2b, 2, 0x0304, 0x2c, cookie_length + 2, cookie_length }) |value| {
+            try retry.appendSlice(gpa, &.{ @intCast(value >> 8), @truncate(value) });
+        }
+        try retry.appendNTimes(gpa, 'c', cookie_length);
+        std.mem.writeInt(u24, retry.items[1..4], @intCast(retry.items.len - 4), .big);
+        try p.server.queueRecord(.handshake, retry.items);
+        while (p.move(&p.server, &p.client)) _ = try p.client.handshake();
+        try expectEqual(@as(usize, 2), hellos.count);
+        try expect(hellos.sizes[1] <= most);
+        try expectEqual(cookie_length == 500, hellos.offered[1]);
+    };
+}
+
 test "a client offers a session only where it fits" {
     const id = try Identity.create(.ed25519, "server");
     defer id.destroy();
-    const huge: [32 * 1024 + 1]u8 = @splat('t');
+    const huge: [types.limits.handshake_message_max + 1]u8 = @splat('t');
     const Fault = enum { none, tickets_off, no_ticket, huge_ticket, wrong_suite, expired, server_name, context, alpn, version, secret, suite, no_extended_secret };
     for (both_versions) |version| for (std.enums.values(Fault)) |fault| {
         if (fault == .no_extended_secret and version == .tls1_3) continue;
