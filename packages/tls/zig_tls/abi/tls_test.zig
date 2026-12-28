@@ -639,6 +639,51 @@ test "a write behind a KeyUpdate has to be repeated too" {
     }
 }
 
+test "SSL_key_update changes the keys of an open TLS 1.3 connection only" {
+    const certificate = try Certificate.create(.{});
+    defer certificate.deinit();
+    defer dropSession();
+    for (versions) |version| {
+        var pair: Pair = try .init(certificate);
+        defer pair.deinit();
+        try pair.setVersion(version);
+        try pair.start(wide);
+        try expectUpdate(pair.client, c.SSL_KEY_UPDATE_REQUESTED, c.SSL_R_HANDSHAKE_NOT_COMPLETE);
+        try pair.connect();
+        if (version == c.TLS1_2_VERSION) {
+            try expectUpdate(pair.client, c.SSL_KEY_UPDATE_REQUESTED, c.SSL_R_WRONG_SSL_VERSION);
+            continue;
+        }
+        try pair.settle();
+        try expectUpdate(pair.client, 2, c.ERR_R_INTERNAL_ERROR);
+
+        const client = &Ssl.from(pair.client).connection;
+        const server = &Ssl.from(pair.server).connection;
+        var byte: [1]u8 = undefined;
+        for ([_]c_int{ c.SSL_KEY_UPDATE_NOT_REQUESTED, c.SSL_KEY_UPDATE_REQUESTED }) |request| {
+            const sent = client.write_secret;
+            const answered = server.write_secret;
+            try expectUpdate(pair.client, request, 0);
+            try expect(!std.mem.eql(u8, sent.slice(), client.write_secret.slice()));
+            for ([_]*c.SSL{ pair.client, pair.server }, [_]*c.SSL{ pair.server, pair.client }) |from, to| {
+                try expectEqual(1, c.SSL_write(from, "k", 1));
+                try expectEqual(1, c.SSL_read(to, &byte, 1));
+            }
+            // Only a request makes the peer change its own keys.
+            try expectEqual(request == c.SSL_KEY_UPDATE_NOT_REQUESTED, std.mem.eql(u8, answered.slice(), server.write_secret.slice()));
+        }
+
+        try expectEqual(0, c.SSL_shutdown(pair.client));
+        try expectUpdate(pair.client, c.SSL_KEY_UPDATE_REQUESTED, c.SSL_R_PROTOCOL_IS_SHUTDOWN);
+    }
+}
+
+/// Success for no reason.
+fn expectUpdate(ssl: *c.SSL, request: c_int, reason: c_int) !void {
+    try expectEqual(@intFromBool(reason == 0), c.SSL_key_update(ssl, request));
+    try expectEqual(reason, c.ERR_GET_REASON(c.ERR_peek_error()));
+}
+
 test "close_notify in the handshake is an end and not a success" {
     const certificate = try Certificate.create(.{});
     defer certificate.deinit();

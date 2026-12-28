@@ -907,6 +907,31 @@ pub const Ssl = struct {
         return @intFromBool(ssl.read_shutdown == .close_notify);
     }
 
+    /// The new keys, and the wish for new ones from the peer, go out with the
+    /// next write.
+    pub fn keyUpdate(ssl: *Ssl, request: c_int) c_int {
+        if (ssl.refuseReentry()) return 0;
+        ssl.resetErrors();
+        const reason: c_int = if (ssl.role == null)
+            c.SSL_R_UNINITIALIZED
+        else if (ssl.quic_method != null)
+            c.ERR_R_SHOULD_NOT_HAVE_BEEN_CALLED
+        else if (!ssl.complete)
+            c.SSL_R_HANDSHAKE_NOT_COMPLETE
+        else if (ssl.connection.info().version != .tls1_3)
+            c.SSL_R_WRONG_SSL_VERSION
+        else if (request != c.SSL_KEY_UPDATE_REQUESTED and request != c.SSL_KEY_UPDATE_NOT_REQUESTED)
+            c.ERR_R_INTERNAL_ERROR
+        else if (ssl.write_shutdown != .open)
+            c.SSL_R_PROTOCOL_IS_SHUTDOWN
+        else reason: {
+            ssl.connection.requestKeyUpdate(request == c.SSL_KEY_UPDATE_REQUESTED) catch |err| break :reason errors.reasonFor(err, null);
+            return 1;
+        };
+        errors.put(reason);
+        return 0;
+    }
+
     pub fn sendFatalAlert(ssl: *Ssl, alert: u8) c_int {
         if (ssl.refuseReentry()) return -1;
         if (!ssl.started) {

@@ -128,6 +128,7 @@ pub const table = .{
     .{ "SSL_read", read },
     .{ "SSL_write", write },
     .{ "SSL_shutdown", shutdown },
+    .{ "SSL_key_update", keyUpdate },
     .{ "SSL_send_fatal_alert", sendFatalAlert },
     .{ "SSL_get_error", getError },
     .{ "SSL_get_shutdown", getShutdown },
@@ -552,6 +553,10 @@ fn write(ssl: ?*c.SSL, data: ?*const anyopaque, length: c_int) callconv(.c) c_in
 
 fn shutdown(ssl: ?*c.SSL) callconv(.c) c_int {
     return Ssl.from(ssl).shutdown();
+}
+
+fn keyUpdate(ssl: ?*c.SSL, request: c_int) callconv(.c) c_int {
+    return Ssl.from(ssl).keyUpdate(request);
 }
 
 fn sendFatalAlert(ssl: ?*c.SSL, alert: u8) callconv(.c) c_int {
