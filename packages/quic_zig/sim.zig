@@ -127,6 +127,40 @@ pub const Run = struct {
     }
 };
 
+/// Every way to choose the fates of the first `length` datagrams.
+pub fn Combinations(comptime length: usize) type {
+    return struct {
+        fates: []const sim_net.Fate,
+        /// Of the next combination.
+        index: usize = 0,
+        chosen: [length]sim_net.Fate = undefined,
+
+        /// Valid until the next call.
+        pub fn next(self: *@This()) ?[]const sim_net.Fate {
+            var rest = self.index;
+            for (&self.chosen) |*fate| {
+                fate.* = self.fates[rest % self.fates.len];
+                rest /= self.fates.len;
+            }
+            if (rest > 0) return null;
+            self.index += 1;
+            return &self.chosen;
+        }
+    };
+}
+
+test "every combination of fates comes once" {
+    var it: Combinations(3) = .{ .fates = &.{ .deliver, .drop, .delay } };
+    var seen: std.StaticBitSet(64) = .empty;
+    while (it.next()) |chosen| {
+        var key: usize = 0;
+        for (chosen) |fate| key = key * 4 + @backingInt(fate);
+        try std.testing.expect(!seen.isSet(key));
+        seen.set(key);
+    }
+    try std.testing.expectEqual(27, seen.count());
+}
+
 pub const Result = struct {
     digest: u64,
     finished_at: u64,

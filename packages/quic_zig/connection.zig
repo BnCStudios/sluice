@@ -1585,6 +1585,7 @@ pub const Connection = struct {
         var last: ?Packet = null;
         var pos: usize = 0;
         var pad = false;
+        var eliciting = false;
         for ([_]Space{ .initial, .handshake, .application }) |s| {
             if (!c.canWrite(s) or limit < pos + packet_min) continue;
             const state_of = c.space(s);
@@ -1604,6 +1605,7 @@ pub const Connection = struct {
             if (s == .initial and p.ack_eliciting) expand = true;
             if (last) |*previous| try c.finish(previous, out, 0);
             pad = pad or expand;
+            eliciting = eliciting or p.ack_eliciting;
             pos = p.end();
             last = p;
         }
@@ -1614,6 +1616,7 @@ pub const Connection = struct {
         try c.finish(p, out, if (pad) @min(limit, packet.initial_datagram_min) else 0);
         const len = p.end();
         c.amplification.onDatagramSent(len);
+        if (eliciting) c.recovery.onElicitingDatagramSent();
         // The keys were needed up to this packet (RFC 9001 Section 4.9.1).
         if (c.role == .client and c.space(.handshake).next_pn > 0) c.discard(.initial);
         try c.updateAmplification();

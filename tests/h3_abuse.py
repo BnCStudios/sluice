@@ -14,8 +14,9 @@ from aioquic.buffer import encode_uint_var as varint
 from aioquic.h3.connection import H3Connection, H3_ALPN
 from aioquic.h3.events import DataReceived, HeadersReceived
 from aioquic.quic.configuration import QuicConfiguration
-from aioquic.quic.connection import QuicConnection
+from aioquic.quic.connection import QuicConnection, QuicConnectionId
 from aioquic.quic.events import ConnectionTerminated, StopSendingReceived, StreamDataReceived, StreamReset
+from aioquic.tls import Epoch
 import pylsqpack
 
 NO_ERROR, STREAM_CREATION_ERROR, CLOSED_CRITICAL_STREAM = 0x100, 0x103, 0x104
@@ -28,6 +29,7 @@ QPACK_DECOMPRESSION_FAILED, QPACK_ENCODER_STREAM_ERROR, QPACK_DECODER_STREAM_ERR
 # The server gives each connection this long (H3ServerOptions.exchange_timeout_ns).
 EXCHANGE_TIMEOUT = 5
 CONNECTION_REFUSED = 0x02
+CONNECTION_ID_LIMIT_ERROR = 0x09
 NO_APPLICATION_PROTOCOL = 0x178
 SETTINGS = b"\x00\x04\x00"
 
@@ -515,6 +517,47 @@ async def open_idle(target, protocol=Raw):
     return client
 
 
+def forge(client, payload):
+    """Sends frames that aioquic would not, in a 1-RTT packet of the connection."""
+    quic = client._quic
+    number, quic._packet_number = quic._packet_number, quic._packet_number + 1
+    header = b"\x43" + quic._peer_cid.cid + number.to_bytes(4, "big")
+    client._transport.sendto(quic._cryptos[Epoch.ONE_RTT].encrypt_packet(header, payload, number),
+                             quic._network_paths[0].addr)
+
+
+async def connection_ids(target):
+    """A client that retires more connection IDs than the server remembers loses
+    its own connection, and nobody else does."""
+    bystander, attacker = await open_idle(target), await open_idle(target)
+    # The server knows four IDs by now, numbers 0 to 3.
+    await asyncio.wait_for(attacker.ping(), 1)
+    # Two frames that each replace every ID, and then in turn three that add one
+    # and one that replaces all four. The last goes over the limit, and the ID
+    # in use is among those that it retires.
+    payload = b""
+    for at in range(14):
+        number = 4 + at
+        retired_below = number if at < 2 or at % 4 == 1 else number - (at - 2) % 4 - 1
+        cid = bytes([number] * 8)
+        # The client has to know the one that the answer comes to.
+        attacker._quic._host_cids.append(QuicConnectionId(cid=cid, sequence_number=number))
+        attacker._quic._host_cid_seq = number + 1
+        payload += bytes([0x18, number, retired_below, 8]) + cid + bytes([number] * 16)
+    forge(attacker, payload)
+    assert (await exchange(target))[0] == b"200"
+    bystander.write(bystander._quic.get_next_available_stream_id(), GET, True)
+    await bystander.until(lambda: bystander.streams.get(0, b"").endswith(b"\x00\x02ok"), 2, "bystander")
+    bystander._quic.close()
+    bystander.transmit()
+    bystander._transport.close()
+    # The Zig engine gives the reason at once. With ngtcp2 the server says
+    # nothing before the time for the exchange is over.
+    await attacker.until(lambda: attacker.closed is not None, EXCHANGE_TIMEOUT + 1.5, "connection ID limit")
+    assert attacker.closed in (CONNECTION_ID_LIMIT_ERROR, NO_ERROR), hex(attacker.closed)
+    attacker._transport.close()
+
+
 async def farewells(target):
     """Connections without a request also hear when the server gives them up."""
     # TLS refuses this one in the datagram that would open the connection.
@@ -568,7 +611,7 @@ def main(binary):
             config = QuicConfiguration(is_client=True, alpn_protocols=H3_ALPN, server_name="localhost",
                                        verify_mode=ssl.CERT_NONE, idle_timeout=30)
             target = (config, port)
-            for check in (requests, errors, limits, stalls, losses, reuse, farewells):
+            for check in (requests, errors, limits, stalls, losses, reuse, connection_ids, farewells):
                 started = time.monotonic()
                 asyncio.run(check(target))
                 asyncio.run(requests(target))
