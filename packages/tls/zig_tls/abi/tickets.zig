@@ -29,6 +29,12 @@ pub const Key = struct {
         const elapsed = key.age(now_ms);
         return elapsed >= -lag_max_ms and elapsed < rotation_ms;
     }
+
+    /// A retired key still opens tickets for one more period.
+    fn opens(key: *const Key, now_ms: i64) bool {
+        const elapsed = key.age(now_ms);
+        return elapsed >= -lag_max_ms and elapsed < 2 * rotation_ms;
+    }
 };
 
 const Lock = struct {
@@ -86,21 +92,19 @@ pub const Keys = struct {
         for ([_]*const ?Key{ &keys.newest, &keys.previous }) |slot| {
             const key = &(slot.* orelse continue);
             if (!std.mem.eql(u8, &key.name, name)) continue;
-            const elapsed = key.age(now_ms);
-            // A retired key still opens tickets for one more period.
-            return if (elapsed >= -lag_max_ms and elapsed < 2 * rotation_ms) key.* else null;
+            return if (key.opens(now_ms)) key.* else null;
         }
         return null;
     }
 
     /// Encrypts `plaintext` into `out`; null when it does not fit, or when the
-    /// key is another caller's and too far ahead of this one's clock for the
-    /// ticket to open.
+    /// key is another caller's and too far from this one's clock for the ticket
+    /// to open.
     pub fn seal(keys: *Keys, now_ms: i64, random: RandomFn, plaintext: []const u8, out: []u8) ?usize {
         if (out.len < overhead or out.len - overhead < plaintext.len) return null;
         var key = keys.sealing(now_ms, random);
         defer std.crypto.secureZero(u8, std.mem.asBytes(&key));
-        if (key.age(now_ms) < -lag_max_ms) return null;
+        if (!key.opens(now_ms)) return null;
         const nonce = out[name_length..][0..Aead.nonce_length];
         out[0..name_length].* = key.name;
         random(nonce);
@@ -196,13 +200,13 @@ test "a caller with an older time never replaces the key another one installed" 
         try std.testing.expectEqual(2, keys.generation);
     }
     // A ticket that would not open is not made.
-    for ([_]i64{ lag_max_ms, lag_max_ms + 1 }) |lead| {
+    for ([_]i64{ lag_max_ms, lag_max_ms + 1, 1 - 2 * rotation_ms, -2 * rotation_ms }, [_]bool{ true, false, true, false }) |lead, opens| {
         keys.* = .{};
         Overtaken.later = lead;
         var ticket: [128]u8 = undefined;
         var plain: [128]u8 = undefined;
         const length = keys.seal(0, Overtaken.random, "session", &ticket);
-        try std.testing.expectEqual(lead == lag_max_ms, length != null);
+        try std.testing.expectEqual(opens, length != null);
         if (length) |n| try std.testing.expect(keys.open(0, ticket[0..n], &plain) != null);
     }
     // One that comes entirely after the rotation, but read the clock before it.
