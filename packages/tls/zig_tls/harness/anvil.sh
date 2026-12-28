@@ -29,9 +29,11 @@ exec java -jar /apps/TLS-Anvil.jar \"\$@\" client -port 4433 -triggerScript /tmp
   *) echo "server or client" >&2; exit 2 ;;
 esac
 # All files of this run stay in a directory of its own until it is judged, so
-# that another run with the same out dir cannot mix with it.
+# that another run with the same out dir cannot mix with it. One at a time then
+# puts them in their place.
 own=$(mktemp -d "$out/run.XXXXXX")
 finish() {
+  exec 9< "$out"; flock 9
   rm -rf "$out/results" "$out/peer.log" "$out/ended"
   for file in "$own"/*; do rm -rf "$out/${file##*/}"; mv "$file" "$out/"; done
   rm -rf "$own"

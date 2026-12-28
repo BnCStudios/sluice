@@ -454,6 +454,9 @@ class Tlsfuzzer(Case):
             self.assertEqual(self.updated(), plain)
             self.fuzz(False, self.PASSED, {}, plain, *flags, required=required, shows=[f"not refused as required: {name}"])
             self.assertEqual(self.updated(), plain)
+            # Refused once, but accepted another time.
+            self.fuzz(False, self.PASSED + [name], self.REFUSED, plain, *flags, required=required, shows=[f"passed, but must be refused every time: {name}"])
+            self.assertEqual(self.updated(), plain)
         self.fuzz(False, self.PASSED, self.REFUSED, self.EXPECTED, required=required, shows=["listed besides the required refusal"])
         self.fuzz(False, expected=self.EXPECTED, required={"b": required["a"]}, shows=["WRONG b: not a script of the list"])
         self.fuzz(False, required={"a": [{**required["a"][0], "reason": "?"}]}, expected=plain, shows=["no reason for"])

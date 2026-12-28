@@ -119,8 +119,8 @@ COUNTS = ("SKIP", "PASS", "XFAIL", "FAIL", "XPASS")
 
 def read_log(text):
     """Returns the counts at the end of a script's output and a list with the
-    name and the outcome of each conversation that failed. "once" is how many
-    different conversations passed."""
+    name and the outcome of each conversation that failed. "passed" has the
+    name of each one that passed, once."""
     counts = {}
     for name in COUNTS:
         found = re.findall(rf"^{name}: (\d+)", text, re.M)
@@ -146,7 +146,7 @@ def read_log(text):
     listed = text.rsplit("FAILED:\n", 1)[1] if "FAILED:\n" in text else ""
     names = [ast.literal_eval(line.strip()) for line in listed.splitlines() if line.startswith("\t")]
     understood = sorted(names) == sorted(n for n, _ in failed) and len(names) == counts["FAIL"]
-    return {"counts": counts, "once": len(passed), "failed": sorted(failed), "understood": understood}
+    return {"counts": counts, "passed": sorted(passed), "failed": sorted(failed), "understood": understood}
 
 
 def replace(path, text):
@@ -178,7 +178,7 @@ def broke_down(result):
 
 
 def passes(result, entry):
-    return result["once"] if "repeats" in entry else result["counts"]["PASS"]
+    return len(result["passed"]) if "repeats" in entry else result["counts"]["PASS"]
 
 
 def lost_refusals(result, required):
@@ -189,7 +189,8 @@ def lost_refusals(result, required):
     for refusal in required:
         for name in refusal["conversations"]:
             due[name, refusal["outcome"]] += refusal.get("times", 1)
-    return ([f"not refused as required: {n}: {o}" for n, o in sorted((due - actual).elements())]
+    return ([f"passed, but must be refused every time: {n}" for n in result["passed"] if n in names]
+            + [f"not refused as required: {n}: {o}" for n, o in sorted((due - actual).elements())]
             + [f"instead of the required refusal: {n}: {o}" for n, o in sorted((actual - due).elements())])
 
 
