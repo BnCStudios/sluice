@@ -296,15 +296,16 @@ test "a browser's upload goes on after an early success" {
 
 test "a browser's upload times out when the server waits for its early response to be read" {
     const Server = struct {
-        const reply: [unread_body_bytes]u8 = @splat('d');
+        const block: [16 * 1024]u8 = @splat('d');
 
         fn serve(io: Io, stream: net.Stream) anyerror!void {
             var in: [2048]u8 = undefined;
             var reader = stream.reader(io, &in);
             var writer = stream.writer(io, &.{});
             _ = try readHead(&reader.interface);
-            try writer.interface.print("HTTP/1.1 200 OK\r\nContent-Length: {d}\r\n\r\n", .{reply.len});
-            try writer.interface.writeAll(&reply);
+            try writer.interface.print("HTTP/1.1 200 OK\r\nContent-Length: {d}\r\n\r\n", .{unread_body_bytes});
+            // Windows takes a single write of any size into its buffer.
+            for (0..unread_body_bytes / block.len) |_| try writer.interface.writeAll(&block);
             try reader.interface.discardAll(unread_body_bytes);
         }
     };
