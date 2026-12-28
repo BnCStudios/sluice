@@ -579,6 +579,8 @@ const UploadResponse = struct {
     early: ?ResponseHead = null,
     /// A success that came before the end of the upload, which goes on. Some
     /// servers answer without looking at the body, others while they read it.
+    /// Its body stays unread until the upload ends, so a server that stops
+    /// reading until its response is taken stalls the upload.
     accepted: ?ResponseHead = null,
     satisfied: bool = false,
 
@@ -598,6 +600,13 @@ const UploadResponse = struct {
         if (self.early != null) return error.EarlyResponse;
     }
 };
+
+fn isTimeout(err: anyerror) bool {
+    return switch (err) {
+        error.WriteTimeout, error.ReadTimeout, error.IdleTimeout, error.TotalTimeout, error.Timeout => true,
+        else => false,
+    };
+}
 
 fn sendRequest(transport: Transport, opts: RequestOptions, wire_scratch: []u8, receiver: *HeadReader) !?ResponseHead {
     defer std.crypto.secureZero(u8, wire_scratch);
@@ -638,7 +647,10 @@ fn sendRequest(transport: Transport, opts: RequestOptions, wire_scratch: []u8, r
                 transport.writeAllFn(transport.ctx, block);
             sent catch |write_err| {
                 if (write_err == error.Canceled and response.early == null) return write_err;
-                if (response.early orelse response.accepted) |early| {
+                // A server may close once it has answered, but one that takes no
+                // more of the upload has not accepted it.
+                const accepted = if (isTimeout(write_err)) null else response.accepted;
+                if (response.early orelse accepted) |early| {
                     var early_resp = early;
                     early_resp.early_upload_response = true;
                     return early_resp;

@@ -294,6 +294,45 @@ test "a browser's upload goes on after an early success" {
     try peer.finish();
 }
 
+test "a browser's upload times out when the server waits for its early response to be read" {
+    const Server = struct {
+        const reply: [unread_body_bytes]u8 = @splat('d');
+
+        fn serve(io: Io, stream: net.Stream) anyerror!void {
+            var in: [2048]u8 = undefined;
+            var reader = stream.reader(io, &in);
+            var writer = stream.writer(io, &.{});
+            _ = try readHead(&reader.interface);
+            try writer.interface.print("HTTP/1.1 200 OK\r\nContent-Length: {d}\r\n\r\n", .{reply.len});
+            try writer.interface.writeAll(&reply);
+            try reader.interface.discardAll(unread_body_bytes);
+        }
+    };
+    const body = try testing.allocator.alloc(u8, unread_body_bytes);
+    defer testing.allocator.free(body);
+    @memset(body, 'u');
+    var url_buf: [96]u8 = undefined;
+    var response: [1024]u8 = undefined;
+    for ([_]anyerror{ error.WriteTimeout, error.TotalTimeout }) |expected| {
+        var options = local;
+        options.method = .POST;
+        options.body = body;
+        options.framing = .browser;
+        if (expected == error.WriteTimeout) options.read_timeout_ms = 500 else options.total_timeout_ms = 500;
+        var discarded: Io.Writer.Discarding = .init(&.{});
+        options.response_sink = .{ .ctx = &discarded, .selectWriter = struct {
+            fn select(ctx: *anyopaque, _: *const root.ResponseHead) anyerror!*Io.Writer {
+                const into: *Io.Writer.Discarding = @ptrCast(@alignCast(ctx));
+                return &into.writer;
+            }
+        }.select };
+        var peer: Peer = undefined;
+        try peer.start(Server.serve);
+        defer peer.stop();
+        try testing.expectError(expected, root.fetch(testing.io, testing.allocator, peer.url(&url_buf, "http", "/"), options, &response));
+    }
+}
+
 test "an upload does not wake up for input that its probe leaves unread" {
     var peer: Peer = undefined;
     try peer.start(struct {

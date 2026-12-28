@@ -329,6 +329,54 @@ test "failed upload body write returns the waiting rejection or original write e
     }
 }
 
+test "an accepted upload that fails ends with its response, but not after a timeout" {
+    const Peer = struct {
+        failure: anyerror,
+        response: []const u8 = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok",
+        writes: usize = 0,
+
+        fn send(ctx: *anyopaque, _: []const u8) !void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.writes += 1;
+            if (self.writes == 3) return self.failure;
+        }
+        fn receive(ctx: *anyopaque, buf: []u8) !usize {
+            return (try available(ctx, buf)) orelse error.UnexpectedRead;
+        }
+        fn available(ctx: *anyopaque, buf: []u8) !?usize {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (self.writes < 2) return null;
+            const n = @min(self.response.len, buf.len);
+            @memcpy(buf[0..n], self.response[0..n]);
+            self.response = self.response[n..];
+            return n;
+        }
+    };
+    const body: [512]u8 = @splat('a');
+    for ([_]anyerror{
+        error.ConnectionResetByPeer, error.WriteFailed,
+        error.WriteTimeout,          error.ReadTimeout,
+        error.IdleTimeout,           error.TotalTimeout,
+        error.Timeout,               error.Canceled,
+    }, 0..) |failure, i| {
+        var peer: Peer = .{ .failure = failure };
+        var reader: std.Io.Reader = .fixed(&body);
+        var wire: [96]u8 = undefined;
+        var buf: [96]u8 = undefined;
+        const result = client.executeOnTransport(.{ .ctx = &peer, .writeAllFn = Peer.send, .readFn = Peer.receive, .readAvailableFn = Peer.available }, .{
+            .method = .PUT,
+            .upload = .{ .reader = &reader, .length = body.len },
+            .framing = .browser,
+        }, &wire, &buf);
+        if (i < 2) {
+            const response = try result;
+            try expectEqualStrings("ok", response.body);
+            try expect(response.early_upload_response);
+        } else try expectError(failure, result);
+        try expectEqual(3, peer.writes);
+    }
+}
+
 test "buffered and streamed responses reject prefetched bytes beyond the message" {
     for ([_][]const u8{
         "Content-Length: 0\r\n\r\nextra",
