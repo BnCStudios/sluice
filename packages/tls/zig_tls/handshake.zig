@@ -114,11 +114,17 @@ pub const Handshake = struct {
     sent_extensions_count: usize = 0,
     /// The configured session, once it is actually offered.
     offer: ?*const Session = null,
+    /// Its ticket if it is from TLS 1.2. The second ClientHello repeats it
+    /// even though nothing can come of it (RFC 8446 section 4.1.2).
+    ticket12: []const u8 = &.{},
     certificate_requested: bool = false,
     certificate_scheme: ?SignatureScheme = null,
     early_change_cipher_spec: bool = false,
     ticket: []const u8 = &.{},
     ticket_lifetime_hint: u32 = 0,
+    /// The TLS 1.2 server's name for this new session, if it gave one.
+    server_session_id: [32]u8 = undefined,
+    server_session_id_length: u8 = 0,
 
     // Server only.
     selection: config.ServerSelection = undefined,
@@ -230,8 +236,8 @@ pub const Draft = struct {
     }
 };
 
-pub fn random(c: *Connection) kx.Random {
-    return .{ .ptr = c.config.hooks.ptr, .fill = c.config.hooks.randomFn };
+pub fn random(c: *Connection) kx.Source {
+    return .{ .ptr = c.config.hooks.ptr, .fill = c.config.hooks.randomFn, .provider = c.config.key_exchange };
 }
 
 pub fn fillRandom(c: *Connection, out: []u8) void {
@@ -246,10 +252,11 @@ pub fn keyLog(c: *Connection, hs: *const Handshake, label: []const u8, secret: [
     if (c.config.hooks.keyLogFn) |log| log(c.config.hooks.ptr, label, &hs.client_random, secret);
 }
 
-/// Middlebox compatibility mode, RFC 8446 appendix D.4: at most one per side,
-/// and only if the client asked for it with a session id.
+/// Middlebox compatibility mode, RFC 8446 appendix D.4: at most one per side.
+/// Like libssl, also for a client that did not ask for it with a session id:
+/// every peer must drop it.
 pub fn sendCompatChangeCipherSpec(c: *Connection, hs: *Handshake) Error!void {
-    if (hs.sent_change_cipher_spec or hs.session_id_length == 0 or c.config.quic != null) return;
+    if (hs.sent_change_cipher_spec or c.config.quic != null) return;
     hs.sent_change_cipher_spec = true;
     try c.flushHandshake();
     try c.queueRecord(.change_cipher_spec, &.{1});
@@ -257,7 +264,14 @@ pub fn sendCompatChangeCipherSpec(c: *Connection, hs: *Handshake) Error!void {
 
 // Certificates and signatures.
 
-fn defaultSchemes(credential: *const config.Credential) []const SignatureScheme {
+/// Every scheme the key can use, in order of preference. In TLS 1.2 an ECDSA
+/// scheme names only the hash (RFC 5246 section 7.4.1.4.1), in TLS 1.3 the
+/// curve too.
+fn defaultSchemes(credential: *const config.Credential, version: types.ProtocolVersion) []const SignatureScheme {
+    if (version == .tls1_2) switch (credential.key_type) {
+        .ecdsa_p256, .ecdsa_p384, .ecdsa_p521 => return &.{ .ecdsa_secp256r1_sha256, .ecdsa_secp384r1_sha384, .ecdsa_secp521r1_sha512 },
+        else => {},
+    };
     return switch (credential.key_type) {
         .ecdsa_p256 => &.{.ecdsa_secp256r1_sha256},
         .ecdsa_p384 => &.{.ecdsa_secp384r1_sha384},
@@ -272,7 +286,7 @@ fn defaultSchemes(credential: *const config.Credential) []const SignatureScheme 
 }
 
 fn keyFits(credential: *const config.Credential, scheme: SignatureScheme, version: types.ProtocolVersion) bool {
-    if (std.mem.findScalar(SignatureScheme, defaultSchemes(credential), scheme) == null) return false;
+    if (std.mem.findScalar(SignatureScheme, defaultSchemes(credential, version), scheme) == null) return false;
     if (version == .tls1_3 and !scheme.isAllowedInTls13()) return false;
     // PSS with a salt as long as the hash needs two hashes and two bytes.
     const needed: usize = switch (scheme) {
@@ -286,7 +300,7 @@ fn keyFits(credential: *const config.Credential, scheme: SignatureScheme, versio
 
 /// Our first choice among the schemes the peer accepts, or null.
 pub fn chooseScheme(c: *const Connection, credential: *const config.Credential, version: types.ProtocolVersion, peer: []const SignatureScheme) ?SignatureScheme {
-    for (c.config.signing_schemes orelse defaultSchemes(credential)) |scheme| {
+    for (c.config.signing_schemes orelse defaultSchemes(credential, version)) |scheme| {
         if (!keyFits(credential, scheme, version)) continue;
         if (std.mem.findScalar(SignatureScheme, peer, scheme) != null) return scheme;
     }
@@ -320,8 +334,8 @@ pub fn sign(credential: *const config.Credential, scheme: SignatureScheme, messa
 /// caller's policy judge the chain. Both must pass before anything else counts.
 pub fn authenticatePeer(c: *Connection, hs: *Handshake, sig: messages.Signature, message: []const u8) Error!void {
     if (hs.chain.len == 0) return error.InternalError;
-    if (std.mem.findScalar(SignatureScheme, c.config.verify_schemes, sig.scheme) == null) return error.IllegalParameter;
-    if (c.version == .tls1_3 and !sig.scheme.isAllowedInTls13()) return error.IllegalParameter;
+    if (std.mem.findScalar(SignatureScheme, c.config.verify_schemes, sig.scheme) == null) return error.WrongSignatureScheme;
+    if (c.version == .tls1_3 and !sig.scheme.isAllowedInTls13()) return error.WrongSignatureScheme;
     const hooks = &c.config.hooks;
     if (hooks.verifySignatureFn) |verify| {
         try verify(hooks.ptr, c.version.?, sig.scheme, hs.chain[0], message, sig.bytes);
@@ -332,8 +346,11 @@ pub fn authenticatePeer(c: *Connection, hs: *Handshake, sig: messages.Signature,
     }
     if (c.config.verify_peer) {
         const verify = hooks.verifyChainFn orelse return error.UnknownCa;
-        try verify(hooks.ptr, hs.chain);
-        c.peer_verified = true;
+        c.peer_verified = switch (try verify(hooks.ptr, hs.chain)) {
+            .verified => true,
+            .unverified => false,
+        };
+        if (c.peer_verified and c.config.role == .client) try c.setVerifiedIdentity(c.config.identity());
     }
     hs.peer_authenticated = true;
     c.authenticated_ms = nowMs(c);
@@ -349,7 +366,11 @@ pub fn restorePeer(c: *Connection, hs: *Handshake, session: *const Session) Erro
     session_file.freeChain(c.gpa, c.peer_chain);
     c.peer_chain = chain;
     hs.resumed = true;
+    // Known from here on: a server seals its new tickets before `complete`.
+    c.resumed = true;
     hs.peer_authenticated = true;
+    // Not ours from the config: tickets from this connection inherit it.
+    try c.setVerifiedIdentity(session.verified_identity);
     c.peer_verified = session.peer_verified;
     c.authenticated_ms = session.authenticated_ms;
 }
@@ -415,8 +436,8 @@ pub fn receiveFinished13(c: *Connection, hs: *Handshake, m: Message) Error!void 
     const theirs = if (c.config.role == .client) &hs.server_secret else &hs.client_secret;
     const th = hs.transcript.current();
     const mac = key_schedule.finishedMac(hs.hash(), theirs.slice(), th.slice());
-    if (m.body().len != mac.slice().len) return error.DecodeError;
-    if (!equalSecret(m.body(), mac.slice())) return error.DecryptError;
+    // Also for a wrong length, like libssl.
+    if (!equalSecret(m.body(), mac.slice())) return error.WrongDigest;
     try hs.absorb(c.gpa, m.raw);
 }
 
@@ -505,8 +526,7 @@ pub fn receiveFinished12(c: *Connection, hs: *Handshake, m: Message) Error!void 
     const peer: types.Role = if (c.config.role == .client) .server else .client;
     const th = hs.transcript.current();
     const data = prf12.verifyData(hs.hash(), &hs.master, peer, th.slice());
-    if (m.body().len != data.len) return error.DecodeError;
-    if (!equalSecret(m.body(), &data)) return error.DecryptError;
+    if (!equalSecret(m.body(), &data)) return error.WrongDigest;
     try hs.absorb(c.gpa, m.raw);
 }
 
@@ -525,6 +545,7 @@ pub fn sessionTemplate(c: *Connection, session_context: []const u8) Session {
         .session_context = session_context,
         .peer_chain = c.peer_chain,
         .peer_verified = c.peer_verified,
+        .verified_identity = c.verified_identity,
         .authenticated_ms = c.authenticated_ms,
     };
 }

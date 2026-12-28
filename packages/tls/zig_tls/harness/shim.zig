@@ -1,7 +1,8 @@
 //! The shim that BoringSSL's protocol test runner drives. It uses only the
 //! C interface of libssl, so one source tests AWS-LC and the Zig engine.
 //! The runner reads exit status 89 as "not implemented" and 90 as "failed,
-//! whatever was expected".
+//! whatever was expected". A crash becomes 90 too, or it would pass for the
+//! failure that many tests expect.
 
 const std = @import("std");
 const c = @import("harness_c");
@@ -25,8 +26,12 @@ const Config = struct {
 
     key_file: ?[:0]const u8 = null,
     cert_file: ?[:0]const u8 = null,
-    /// Certificates are judged by the callback, so roots change nothing.
+    /// The roots of the runner, split by ','. They matter only with
+    /// -verify-with-store; otherwise the callback judges certificates.
     trust_cert: ?[:0]const u8 = null,
+    /// Not a flag of the runner: leaves certificates to the X509_STORE of the
+    /// context, and makes clients insist on a good one.
+    verify_with_store: bool = false,
     /// "chain file,key file", one for each kind of key.
     multiple_certs_slot: Texts = .empty,
     signing_prefs: Numbers = .empty,
@@ -183,6 +188,8 @@ const State = struct {
     hello_seen: bool = false,
     alpn_selected: bool = false,
     verified: bool = false,
+    /// `checkConnection` ran, which it does once.
+    checked: bool = false,
     throttle: ?*Throttle = null,
 };
 
@@ -336,25 +343,54 @@ fn repeatable(ssl: *c.SSL, comptime call: anytype, arguments: anytype) c_int {
     return result;
 }
 
-fn finishHandshake(ssl: *c.SSL) c_int {
+/// Looks at the connection as soon as a call has completed the handshake,
+/// whichever call that was.
+fn observe(ssl: *c.SSL) Failure!void {
+    if (state.checked or c.SSL_in_init(ssl) != 0) return;
+    state.checked = true;
+    try checkConnection(ssl);
+}
+
+/// The runner would take some of these for the failure it expects.
+fn transportFailed(err: Transport.Error) Failure {
+    return switch (err) {
+        error.Record => fatal("a QUIC record is cut off, malformed or under other keys", .{}),
+        error.Transport => failed("the QUIC transport failed", .{}),
+        error.Handshake => error.Failed,
+    };
+}
+
+fn finishHandshake(ssl: *c.SSL) Failure!void {
     while (true) {
         const result = repeatable(ssl, c.SSL_do_handshake, .{});
         if (Transport.current) |transport| {
-            if (result < 0 and c.SSL_get_error(ssl, result) == c.SSL_ERROR_WANT_READ and transport.readHandshake()) continue;
-            return result;
-        }
-        if (!again(ssl, result)) return result;
+            const waiting = result < 0 and c.SSL_get_error(ssl, result) == c.SSL_ERROR_WANT_READ;
+            if (transport.unflushed and (waiting or result == 1)) fatal("the library left its flight unflushed", .{});
+            if (waiting) {
+                if (transport.readHandshake() catch |err| return transportFailed(err)) continue;
+                return failed("the stream ended during the handshake", .{});
+            }
+        } else if (again(ssl, result)) continue;
+        if (result != 1) return error.Failed;
+        try observe(ssl);
+        return if (state.checked) {} else failed("the handshake returned early", .{});
     }
 }
 
 fn readSome(ssl: *c.SSL, out: []u8) Failure!c_int {
-    if (Transport.current) |transport| return transport.read(out);
+    if (Transport.current) |transport| {
+        const result = transport.read(out) catch |err| return transportFailed(err);
+        if (transport.unflushed) fatal("the library left its flight unflushed", .{});
+        try observe(ssl);
+        return result;
+    }
     const length: c_int = @intCast(out.len);
     const result = while (true) {
         const result = if (state.config.peek_then_read)
             repeatable(ssl, c.SSL_peek, .{ out.ptr, length })
         else
             repeatable(ssl, c.SSL_read, .{ out.ptr, length });
+        try observe(ssl);
         if (state.config.use_exporter_between_reads) {
             var byte: [1]u8 = undefined;
             if (c.SSL_export_keying_material(ssl, &byte, 1, null, 0, null, 0, 0) != 1) return failed("exporter failed between reads", .{});
@@ -375,6 +411,7 @@ fn writeAll(ssl: *c.SSL, bytes: []const u8) Failure!void {
     var rest = bytes;
     while (true) {
         const result = if (Transport.current) |transport| transport.write(rest) else c.SSL_write(ssl, rest.ptr, @intCast(rest.len));
+        try observe(ssl);
         if (result > 0) rest = rest[@intCast(result)..];
         if (again(ssl, result) or (result > 0 and rest.len != 0)) continue;
         return if (result < 0 or rest.len != 0) failed("SSL_write returned {d}", .{result}) else {};
@@ -417,6 +454,32 @@ fn useKey(ctx: *c.SSL_CTX, path: [:0]const u8) void {
     c.EVP_PKEY_free(key);
 }
 
+fn trust(ctx: *c.SSL_CTX, path: [:0]const u8) void {
+    var root: ?*c.X509 = null;
+    var chain: ?*c.struct_stack_st_X509 = null;
+    loadCertificates(path, &root, &chain);
+    check(c.X509_STORE_add_cert(c.SSL_CTX_get_cert_store(ctx), root));
+    c.X509_free(root);
+    c.sk_X509_pop_free(chain, c.X509_free);
+}
+
+/// Good chains lead to a root in the store. The runner names the roots of its
+/// servers only; the certificate that its clients use most is the default one
+/// of the shim. -verify-fail asks for a bad chain, so the store stays empty.
+fn fillStore(ctx: *c.SSL_CTX, config: *const Config) void {
+    if (config.verify_fail) return;
+    if (config.trust_cert) |list| {
+        var paths = std.mem.splitScalar(u8, list, ',');
+        while (paths.next()) |path| {
+            // Empty for a certificate that the runner made for one test.
+            if (path.len != 0) trust(ctx, gpa.dupeSentinel(u8, path, 0) catch fatal("no memory", .{}));
+        }
+    }
+    if (config.server) for ([_]?[:0]const u8{ config.cert_file, config.expect_peer_cert_file }) |path| {
+        if (path) |file| trust(ctx, file);
+    };
+}
+
 /// The runner assumes the library's own defaults, so whatever the factory
 /// chose for the product is taken back.
 fn newContext(server: bool) *c.SSL_CTX {
@@ -447,7 +510,9 @@ fn setUpContext(config: *const Config, old: ?*c.SSL_CTX) *c.SSL_CTX {
     c.SSL_CTX_sess_set_new_cb(ctx, onNewSession);
     c.SSL_CTX_set_current_time_cb(ctx, currentTime);
     c.SSL_CTX_set_client_hello_cb(ctx, onClientHello, null);
-    if (!config.use_custom_verify_callback) c.SSL_CTX_set_cert_verify_callback(ctx, onVerify, null);
+    if (config.verify_with_store) {
+        fillStore(ctx, config);
+    } else if (!config.use_custom_verify_callback) c.SSL_CTX_set_cert_verify_callback(ctx, onVerify, null);
     if (config.expect_server_name != null) _ = c.SSL_CTX_set_tlsext_servername_callback(ctx, onServerName);
     if (config.select_alpn != null or config.decline_alpn or config.reject_alpn or config.select_empty_alpn) {
         c.SSL_CTX_set_alpn_select_cb(ctx, onAlpn, null);
@@ -490,12 +555,12 @@ fn setClientCas(ctx: *c.SSL_CTX, list: []const u8) void {
 
 fn setUpConnection(config: *const Config, ctx: *c.SSL_CTX, offered: ?*c.SSL_SESSION) *c.SSL {
     const ssl = c.SSL_new(ctx) orelse fatal("no connection", .{});
-    if (config.verify_peer) {
+    if (config.verify_peer or (config.verify_with_store and !config.server and !config.verify_fail)) {
         c.SSL_set_verify(ssl, c.SSL_VERIFY_PEER, null);
     } else if (config.require_any_client_certificate) {
         c.SSL_set_verify(ssl, c.SSL_VERIFY_PEER | c.SSL_VERIFY_FAIL_IF_NO_PEER_CERT, null);
     }
-    if (config.use_custom_verify_callback) c.SSL_set_custom_verify(ssl, c.SSL_get_verify_mode(ssl), onCustomVerify);
+    if (config.use_custom_verify_callback and !config.verify_with_store) c.SSL_set_custom_verify(ssl, c.SSL_get_verify_mode(ssl), onCustomVerify);
     if (config.enforce_rsa_key_usage) c.SSL_set_enforce_rsa_key_usage(ssl, 1);
     if (config.partial_write) _ = c.SSL_set_mode(ssl, c.SSL_MODE_ENABLE_PARTIAL_WRITE);
     var options: u32 = 0;
@@ -614,8 +679,8 @@ fn checkConnection(ssl: *c.SSL) Failure!void {
         if (!std.mem.eql(u8, parameters, fromBase64(text))) return failed("wrong transport parameters", .{});
     }
     if (config.expect_verify_result) {
-        const expected: c_long = if (config.verify_fail) c.X509_V_ERR_APPLICATION_VERIFICATION else c.X509_V_OK;
-        if (c.SSL_get_verify_result(ssl) != expected) return failed("verify result {d}", .{c.SSL_get_verify_result(ssl)});
+        const failure: c_long = if (config.verify_with_store) c.X509_V_ERR_DEPTH_ZERO_SELF_SIGNED_CERT else c.X509_V_ERR_APPLICATION_VERIFICATION;
+        if (c.SSL_get_verify_result(ssl) != if (config.verify_fail) failure else c.X509_V_OK) return failed("verify result {d}", .{c.SSL_get_verify_result(ssl)});
     }
     if (config.expect_extended_master_secret and c.SSL_get_extms_support(ssl) != 1) return failed("no extended master secret", .{});
     const scheme = c.SSL_get_peer_signature_algorithm(ssl);
@@ -644,9 +709,8 @@ fn checkConnection(ssl: *c.SSL) Failure!void {
 fn exchange(ssl: *c.SSL) Failure!void {
     const config = state.config;
     if (!config.implicit_handshake) {
-        if (finishHandshake(ssl) != 1) return error.Failed;
-        try checkConnection(ssl);
-        if (config.handshake_twice and finishHandshake(ssl) != 1) return error.Failed;
+        try finishHandshake(ssl);
+        if (config.handshake_twice) try finishHandshake(ssl);
         if (config.no_op_extra_handshake and c.SSL_do_handshake(ssl) != 1) return failed("a second handshake was not a no-op", .{});
     }
     if (config.export_keying_material != 0) {
@@ -751,10 +815,12 @@ fn exchangeOrReport(ssl: *c.SSL) Failure!void {
         c.printErrors();
         return err;
     };
+    if (!state.checked) return failed("the handshake was never complete", .{});
 }
 
 pub export fn main(argc: c_int, argv: [*]const [*:0]const u8) c_int {
     c.ignorePipeSignal();
+    c.reportCrashes();
     var first: Config = .{};
     var later: Config = .{};
     var arguments: Arguments = .{ .rest = argv[1..@intCast(argc)] };

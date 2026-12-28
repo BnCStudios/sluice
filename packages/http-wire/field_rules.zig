@@ -87,6 +87,10 @@ pub const Message = struct {
     /// browsers and proxies tolerate them. Uppercase names, pseudo-headers,
     /// `content-length`, `te` and connection-specific fields stay errors.
     drop_invalid: bool = false,
+    /// Drop `content-length` in trailers, where it frames nothing (RFC 9110
+    /// Section 6.5.1). HTTP/3 peers do so. By default it is held to the same
+    /// rules as in the head: it must match the body and not repeat.
+    drop_trailer_length: bool = false,
 
     pub const Method = enum { head, connect, options, other };
 
@@ -141,10 +145,13 @@ pub const Message = struct {
         if (std.mem.eql(u8, name, "te")) {
             if (!std.ascii.eqlIgnoreCase(value, "trailers")) return error.Malformed;
         }
-        // In trailers too, a length must match the body and not repeat.
-        if (std.mem.eql(u8, name, "content-length")) return message.contentLength(value);
+        if (std.mem.eql(u8, name, "content-length")) {
+            if (message.stage == .trailers and message.drop_trailer_length) return .drop;
+            return message.contentLength(value);
+        }
         if (message.kind == .request and std.mem.eql(u8, name, "host")) {
-            if (message.has_host or !isAuthority(value)) return error.Malformed;
+            // Like :authority, it must not be empty (RFC 9114 Section 4.3.1).
+            if (message.has_host or value.len == 0 or !isAuthority(value)) return error.Malformed;
             message.has_host = true;
         }
         return if (valid_value) .keep else .drop;
@@ -229,7 +236,11 @@ pub const Message = struct {
             .response => |method| {
                 if (!message.seen.contains(.status)) return error.Malformed;
                 if (message.status < 200) {
-                    message.* = .{ .kind = message.kind, .drop_invalid = message.drop_invalid };
+                    message.* = .{
+                        .kind = message.kind,
+                        .drop_invalid = message.drop_invalid,
+                        .drop_trailer_length = message.drop_trailer_length,
+                    };
                     return .informational;
                 }
                 // The length then describes the body a GET would have had.
@@ -366,6 +377,7 @@ test "request heads" {
         .{ "te", "gzip" },
         .{ "te", "trailers, gzip" },
         .{ "host", "user@example.com" },
+        .{ "host", "" },
         .{ "content-length", "" },
         .{ "content-length", "+1" },
         .{ "content-length", "1, 1" },
@@ -501,6 +513,12 @@ test "informational responses, bodies and trailers" {
     _ = try message.finishHead();
     try testing.expectError(error.Malformed, message.data(6));
 
+    message = .init(.{ .request = .{} });
+    for (get) |pair| _ = try message.field(pair[0], pair[1]);
+    _ = try message.finishHead();
+    try message.beginTrailers();
+    try testing.expectEqual(.keep, try message.field("host", "example.com"));
+    try testing.expectError(error.Malformed, message.field("host", "example.com"));
     // A length in the trailers is held to the same rules.
     for ([_]?[]const u8{ null, "5" }) |length| for ([_][]const u8{ "5", "4", "x" }) |trailer| {
         message = .init(.{ .response = .other });
@@ -512,6 +530,22 @@ test "informational responses, bodies and trailers" {
         const result = if (message.field("content-length", trailer)) |_| message.finish() else |err| err;
         if (length == null and trailer[0] == '5') try result else try testing.expectError(error.Malformed, result);
     };
+}
+
+test "a length in the trailers can be dropped" {
+    // An interim response before the final one keeps the choice.
+    var message: Message = .{ .kind = .{ .response = .other }, .drop_trailer_length = true };
+    _ = try message.field(":status", "103");
+    _ = try message.finishHead();
+    _ = try message.field(":status", "200");
+    _ = try message.field("content-length", "5");
+    _ = try message.finishHead();
+    try message.data(5);
+    try message.beginTrailers();
+    for ([_][]const u8{ "7", "x", "5" }) |value| {
+        try testing.expectEqual(.drop, try message.field("content-length", value));
+    }
+    try message.finish();
 }
 
 test "responses without a body ignore the length that a GET would have" {

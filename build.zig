@@ -88,7 +88,7 @@ pub fn build(b: *std.Build) !void {
     const default_quic = allow_c_deps and ((profile_opt == .full) or enable_c_cores);
     const enable_tls = b.option(bool, "tls", "Compile and link AWS-LC for TLS 1.3, TlsPump, and wss://") orelse default_tls;
     const enable_h2 = b.option(bool, "h2", "Serve HTTP/2 where TLS negotiates it (default: true except with -Dprofile=tls)") orelse default_h2;
-    const enable_quic = b.option(bool, "quic", "Compile and link ngtcp2 + nghttp3 for QUIC / HTTP/3") orelse (default_quic and enable_tls);
+    const enable_quic = b.option(bool, "quic", "Compile and link ngtcp2 for QUIC / HTTP/3") orelse (default_quic and enable_tls);
     if (enable_quic and !enable_tls) {
         std.log.err("-Dquic=true requires TLS, enable it with -Dtls=true", .{});
         b.invalid_user_input = true;
@@ -113,14 +113,12 @@ pub fn build(b: *std.Build) !void {
     addProtocolOptions(build_options, enable_tls, enable_h2, enable_quic, aws_lc_no_getenv);
     const build_options_mod = build_options.createModule();
 
-    // Opt-in AWS-LC + ngtcp2 + nghttp3 static libraries (lazy fetched only when enabled).
+    // Opt-in AWS-LC + ngtcp2 static libraries (lazy fetched only when enabled).
     var libngtcp2: ?*std.Build.Step.Compile = null;
-    var libnghttp3: ?*std.Build.Step.Compile = null;
     var libcrypto: ?*std.Build.Step.Compile = null;
     var libssl: ?*std.Build.Step.Compile = null;
 
     var ngtcp2_dep: ?*std.Build.Dependency = null;
-    var nghttp3_dep: ?*std.Build.Dependency = null;
 
     if (enable_tls) {
         if (b.lazyDependency("aws_lc", .{})) |upstream| {
@@ -136,10 +134,6 @@ pub fn build(b: *std.Build) !void {
     }
 
     if (enable_quic and libcrypto != null and libssl != null) {
-        if (b.lazyDependency("nghttp3", .{})) |dep3| {
-            nghttp3_dep = dep3;
-            libnghttp3 = buildNghttp3(b, dep3, target, optimize);
-        }
         if (b.lazyDependency("ngtcp2", .{})) |dept| {
             ngtcp2_dep = dept;
             libngtcp2 = buildNgtcp2(b, dept, target, optimize, libcrypto.?, libssl.?);
@@ -232,13 +226,11 @@ pub fn build(b: *std.Build) !void {
             http_wire_mod.linkLibrary(libssl.?);
             http_wire_mod.linkLibrary(libcrypto.?);
         }
-        if (enable_quic and ngtcp2_dep != null and nghttp3_dep != null and libngtcp2 != null and libnghttp3 != null) {
+        if (enable_quic and ngtcp2_dep != null and libngtcp2 != null) {
             tc.defineCMacro("SLUICE_ENABLE_QUIC", "1");
             tc.addIncludePath(ngtcp2_dep.?.path("lib/includes"));
             tc.addIncludePath(ngtcp2_dep.?.path("crypto/includes"));
-            tc.addIncludePath(nghttp3_dep.?.path("lib/includes"));
             http_wire_mod.linkLibrary(libngtcp2.?);
-            http_wire_mod.linkLibrary(libnghttp3.?);
         }
         http_wire_mod.addImport("c_proto", tc.createModule());
     }
@@ -396,11 +388,14 @@ pub fn build(b: *std.Build) !void {
         "realtime",
         "verified_tls_client",
     });
-    // Everything below needs an operating system, so a WebAssembly or
-    // freestanding `zig build` of this package checks the modules above and
-    // stops. Dependents still get every module declared above.
+    // Everything below needs an operating system, so a WebAssembly `zig build`
+    // of this package checks the modules above and stops, and any other
+    // freestanding one fails. Dependents still get every module declared above.
     if (b.isRoot() and (target.result.cpu.arch.isWasm() or target.result.os.tag == .freestanding)) {
-        b.getInstallStep().dependOn(wasm_check_step);
+        b.getInstallStep().dependOn(if (target.result.cpu.arch.isWasm()) wasm_check_step else &b.addFail(b.fmt(
+            "sluice has no programs for {s}-freestanding; `zig build wasm-check` compiles its socket-free modules for wasm32-freestanding",
+            .{@tagName(target.result.cpu.arch)},
+        )).step);
         return;
     }
 
@@ -662,6 +657,17 @@ pub fn build(b: *std.Build) !void {
     const replay_step = b.step("sim-check", "Replay deterministic duplex streams (-- --seed N --count N)");
     replay_step.dependOn(&replay.step);
 
+    const quic_sim_mod = b.createModule(.{
+        .root_source_file = b.path("packages/quic_zig/sim_replay.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const quic_sim = b.addRunArtifact(b.addExecutable(.{ .name = "quic-sim", .root_module = quic_sim_mod }));
+    quic_sim.addPassthruArgs();
+    quic_sim.has_side_effects = true;
+    const quic_sim_step = b.step("quic-sim", "Run QUIC loss recovery over a seeded faulty network (-- --scenario NAME --seed N --count N)");
+    quic_sim_step.dependOn(&quic_sim.step);
+
     const harness_step = b.step("zig-tls-harness", "Build the TLS conformance test programs against the selected -Dtls-backend");
     if (enable_tls and libcrypto != null and libssl != null) {
         addTlsHarness(b, harness_step, .{
@@ -798,6 +804,7 @@ pub fn build(b: *std.Build) !void {
     });
     const named_tests = [_]NamedTest{
         .{ .step_name = "test-sim", .desc = "Check stream replay and its failure detection", .mod = replay_mod },
+        .{ .step_name = "test-quic-recovery", .desc = "Run QUIC loss recovery, congestion control and network simulation tests", .mod = quic_sim_mod },
         .{
             .step_name = "test-origin-queue",
             .desc = "Run reverse-proxy origin queue unit tests",
@@ -817,6 +824,15 @@ pub fn build(b: *std.Build) !void {
         .{ .step_name = "test-core-io", .desc = "Run core-io unit and simulation tests", .mod = core_io_mod },
         .{ .step_name = "test-tls", .desc = "Run tls package unit tests", .mod = tls_mod },
         .{ .step_name = "test-zig-tls", .desc = "Run Zig TLS engine unit tests", .mod = zig_tls_mod },
+        .{
+            .step_name = "test-quic-zig",
+            .desc = "Run Zig QUIC engine unit tests",
+            .mod = b.createModule(.{
+                .root_source_file = b.path("packages/quic_zig/root.zig"),
+                .target = target,
+                .optimize = optimize,
+            }),
+        },
         .{ .step_name = "test-pki", .desc = "Run pki package unit tests", .mod = pki_mod },
         .{ .step_name = "test-http-framing", .desc = "Run offline zero-C http-framing codec tests", .mod = http_framing_mod },
         .{ .step_name = "test-brotli", .desc = "Run brotli decoder tests", .mod = brotli_mod },
@@ -1054,6 +1070,19 @@ pub fn build(b: *std.Build) !void {
                 },
                 .make_imports = makeSinebarAuditImports,
                 .configure_module = configureSinebarAuditModule,
+            });
+            sinebar_build.addAuditMatrix(b, audit_sinebar_step, .{
+                .name = "quic-recovery-sinebar-audit",
+                .root_source_file = b.path("packages/quic_zig/sim_audit.zig"),
+                .target = target,
+                .modes = &.{ .debug, .safe, .fast },
+                .profile = switch (audit_profile_opt) {
+                    .smoke => .smoke,
+                    .deep => .deep,
+                },
+                .imports = &.{
+                    .{ .name = "sinebar", .module = sinebar_mod },
+                },
             });
         }
     }
@@ -1368,64 +1397,6 @@ const ClientModules = struct {
     }
 };
 
-fn buildNghttp3(
-    b: *std.Build,
-    dep: *std.Build.Dependency,
-    target: std.Build.ResolvedTarget,
-    optimize: std.builtin.OptimizeMode,
-) *std.Build.Step.Compile {
-    const mod = b.createModule(.{
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-    });
-    mod.addIncludePath(dep.path("lib/includes"));
-    mod.addIncludePath(dep.path("lib"));
-    mod.addCMacro("BUILDING_NGHTTP3", "1");
-    mod.addCMacro("NGHTTP3_STATICLIB", "1");
-    mod.addCMacro("HAVE_ARPA_INET_H", "1");
-    mod.addCMacro("HAVE_NETINET_IN_H", "1");
-    mod.addCSourceFiles(.{
-        .root = dep.path(""),
-        .files = &.{
-            "lib/nghttp3_balloc.c",
-            "lib/nghttp3_buf.c",
-            "lib/nghttp3_callbacks.c",
-            "lib/nghttp3_conn.c",
-            "lib/nghttp3_conv.c",
-            "lib/nghttp3_debug.c",
-            "lib/nghttp3_err.c",
-            "lib/nghttp3_frame.c",
-            "lib/nghttp3_gaptr.c",
-            "lib/nghttp3_http.c",
-            "lib/nghttp3_idtr.c",
-            "lib/nghttp3_ksl.c",
-            "lib/nghttp3_map.c",
-            "lib/nghttp3_mem.c",
-            "lib/nghttp3_objalloc.c",
-            "lib/nghttp3_opl.c",
-            "lib/nghttp3_pq.c",
-            "lib/nghttp3_qpack.c",
-            "lib/nghttp3_qpack_huffman.c",
-            "lib/nghttp3_qpack_huffman_data.c",
-            "lib/nghttp3_range.c",
-            "lib/nghttp3_ratelim.c",
-            "lib/nghttp3_rcbuf.c",
-            "lib/nghttp3_ringbuf.c",
-            "lib/nghttp3_settings.c",
-            "lib/nghttp3_str.c",
-            "lib/nghttp3_stream.c",
-            "lib/nghttp3_tnode.c",
-            "lib/nghttp3_unreachable.c",
-            "lib/nghttp3_vec.c",
-            "lib/nghttp3_version.c",
-            "lib/sfparse/sfparse.c",
-        },
-        .flags = &.{ "-std=c11", "-fno-sanitize=undefined" },
-    });
-    return b.addLibrary(.{ .name = "nghttp3", .linkage = .static, .root_module = mod });
-}
-
 fn buildNgtcp2(
     b: *std.Build,
     dep: *std.Build.Dependency,
@@ -1621,8 +1592,12 @@ fn addTlsHarness(
 /// Like AWS-LC, the engine is built optimized even in Debug builds: a debug
 /// build takes 20 ms per handshake and overruns the deadlines of some tests.
 /// Its own unit tests do run in Debug.
-fn tlsLibraryOptimize(optimize: std.builtin.OptimizeMode) std.builtin.OptimizeMode {
-    return if (optimize == .debug) .safe else optimize;
+///
+/// The faster modes keep the safety checks too. This code parses what anyone
+/// on the network sends; a missed bound, an overflow or a null has to stop the
+/// process there instead of being undefined behaviour.
+fn tlsLibraryOptimize(_: std.builtin.OptimizeMode) std.builtin.OptimizeMode {
+    return .safe;
 }
 
 /// A library that takes libssl's place, name included.

@@ -76,7 +76,7 @@ fn encodable(ev: Event, response: *const http.Response) bool {
 
 fn respond(pump: anytype, ev: Event, response: *const http.Response, discard: bool) u16 {
     const inline_body = encodable(ev, response);
-    if (!inline_body) @import("serve_wire.zig").releaseResponseBodyIfStream(response);
+    if (!inline_body) pump.releaseResponse(ev.conn_id, response);
     if (!pump.isRequestLive(ev)) return 499;
     if (discard and ev.body_streaming) pump.abortRequestBody(ev.conn_id, ev.stream_id);
     const resp = if (inline_body) response else &http.Response{ .status = 500 };

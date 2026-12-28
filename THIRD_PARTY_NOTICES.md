@@ -9,9 +9,9 @@ Sluice is MIT licensed (see [LICENSE](LICENSE)). This file lists the third-party
 | `-Dprofile=core` (default) | Zig |
 | `-Dprofile=tls` | Zig, AWS-LC |
 | `-Dprofile=h2` | Zig, AWS-LC |
-| `-Dprofile=full` | Zig, AWS-LC, ngtcp2, nghttp3, sfparse |
+| `-Dprofile=full` | Zig, AWS-LC, ngtcp2 |
 
-`-Dtls=true` adds AWS-LC, `-Dh2=true` adds nothing (HTTP/2 is Zig), `-Dquic=true` adds ngtcp2, nghttp3 and sfparse, and `-Dc_cores=true` is everything in `full`.
+`-Dtls=true` adds AWS-LC, `-Dh2=true` adds nothing (HTTP/2 is Zig), `-Dquic=true` adds ngtcp2, and `-Dc_cores=true` is everything in `full`.
 
 The `brotli` module is Zig source in every profile. A binary that uses it also carries google/brotli's static dictionary. The HTTP client refers to it, so a binary with the client can carry the dictionary even when it never turns on content decoding; the optimizer removes it from some builds.
 
@@ -52,17 +52,3 @@ The jitterentropy library named in AWS-LC's LICENSE is not compiled: these build
 
 - MIT: [licenses/ngtcp2/COPYING](licenses/ngtcp2/COPYING)
 - PCG random number generator (Apache-2.0 or MIT), the notice from `lib/ngtcp2_pcg.c`: [licenses/ngtcp2/pcg-NOTICE](licenses/ngtcp2/pcg-NOTICE)
-
-## nghttp3
-
-[v1.19.0](https://github.com/ngtcp2/nghttp3/tree/v1.19.0). Linked by `full`.
-
-- MIT: [licenses/nghttp3/COPYING](licenses/nghttp3/COPYING)
-
-## sfparse
-
-The structured field parser that nghttp3 carries in its own sources. Linked by `full`.
-
-- MIT: [licenses/sfparse/COPYING](licenses/sfparse/COPYING)
-- The notice from `sfparse.c`: [licenses/sfparse/sfparse.c-header](licenses/sfparse/sfparse.c-header)
-- Its UTF-8 decoder by Bjoern Hoehrmann (MIT): [licenses/sfparse/utf8-dfa-NOTICE](licenses/sfparse/utf8-dfa-NOTICE)

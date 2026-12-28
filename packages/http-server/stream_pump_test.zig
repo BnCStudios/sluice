@@ -852,6 +852,199 @@ test "an HTTP/2 body fails its stream on producer error and short file_region" {
     }
 }
 
+pub const BodyProducer = struct {
+    body: []const u8,
+    /// Fails at the end of the body instead of ending there.
+    fails: bool = false,
+    released: u32 = 0,
+    over: bool = false,
+    /// Calls after the end, an error or the release.
+    late: u32 = 0,
+
+    pub fn source(self: *BodyProducer) http_server.BodySource {
+        return .{ .stream = .{ .ctx = self, .nextFn = next, .releaseFn = release } };
+    }
+
+    fn next(raw: *anyopaque, out: []u8) anyerror!?u32 {
+        const self: *BodyProducer = @ptrCast(@alignCast(raw));
+        if (self.over) self.late += 1;
+        // An empty buffer would be taken for the end of the body.
+        try std.testing.expect(out.len > 0);
+        const len = @min(out.len, self.body.len);
+        if (len == 0) {
+            self.over = true;
+            return if (self.fails) error.StreamBroken else null;
+        }
+        @memcpy(out[0..len], self.body[0..len]);
+        self.body = self.body[len..];
+        return @intCast(len);
+    }
+
+    fn release(raw: *anyopaque) void {
+        const self: *BodyProducer = @ptrCast(@alignCast(raw));
+        self.released += 1;
+        self.over = true;
+    }
+};
+
+test "a callback body that was read ahead ends once, and its slot is clean for the next request" {
+    if (comptime !build_options.enable_h2) return;
+    const t = std.testing;
+    const window = 1000;
+    const End = enum { finished, failed, client_reset, server_reset };
+    for (std.enums.values(End)) |end| {
+        errdefer std.debug.print("end: {t}\n", .{end});
+        const Pump = StreamPump(H2PlainFilter, 1, 32);
+        const pump = try t.allocator.create(Pump);
+        defer t.allocator.destroy(pump);
+        try pump.initInPlace(t.io, .{ .enable_h2 = true });
+        defer pump.deinit();
+        const client: *TestClient = try .create(t.allocator, .{
+            .settings = &.{ .{ .id = .enable_push, .value = 0 }, .{ .id = .initial_window_size, .value = window } },
+            .auto_credit = false,
+        });
+        defer client.destroy();
+        const cid = try pump.openConn(10);
+        const first = try client.request("GET", "/", .{});
+        try exchangeH2ForTest(pump, cid, client);
+        const slot = &pump.slots[0];
+        const st = slot.findH2Stream(first).?;
+
+        const secret: [window + 500]u8 = @splat('S');
+        const has_block = end != .finished and end != .failed;
+        var producer: BodyProducer = .{ .body = secret[0..if (has_block) window + 500 else window], .fails = end == .failed };
+        try pump.respondStream(cid, first, &.{ .status = 200, .body = producer.source() });
+        for (0..4) |_| try exchangeH2ForTest(pump, cid, client);
+        try t.expectEqual(window, client.exchange(first).body.items.len);
+        if (has_block) {
+            // The rest was read ahead, once.
+            try t.expectEqual(500, st.resp_len - st.resp_off);
+            try t.expectEqual(0, producer.body.len);
+            try t.expect(!producer.over);
+            if (end == .client_reset) try client.session.reset(@intCast(first), .cancel) else pump.abortPushResponse(cid, first);
+            for (0..4) |_| try exchangeH2ForTest(pump, cid, client);
+        } else try t.expectEqual(end == .finished, client.exchange(first).ended);
+        const code: http_wire.h2_session.ErrorCode = switch (end) {
+            .finished => .no_error,
+            .failed, .server_reset => .internal_error,
+            .client_reset => .cancel,
+        };
+        try t.expectEqual(code, client.exchange(first).closed.?);
+        try t.expect(!st.active);
+        try t.expectEqual(1, producer.released);
+
+        // The same slot, whose response must bring nothing of the last one.
+        for ([_]enum { none, small, callback, push }{ .none, .small, .callback, .push }) |kind| {
+            const id = try client.request("GET", "/", .{});
+            try exchangeH2ForTest(pump, cid, client);
+            try t.expectEqual(st, slot.findH2Stream(id).?);
+            var second: BodyProducer = .{ .body = "own" };
+            switch (kind) {
+                .none => try pump.respondStream(cid, id, &.{ .status = 200 }),
+                .small => try pump.respondStream(cid, id, &.{ .status = 200, .body = .{ .slice = "own" } }),
+                .callback => try pump.respondStream(cid, id, &.{ .status = 200, .body = second.source() }),
+                .push => {
+                    try pump.beginPushH2Response(cid, id, &.{ .status = 200 }, false);
+                    try t.expectEqual(3, try pump.pushResponseBytes(cid, id, "own"));
+                    try pump.finishPushResponse(cid, id);
+                },
+            }
+            for (0..4) |_| try exchangeH2ForTest(pump, cid, client);
+            try t.expectEqualStrings(if (kind == .none) "" else "own", client.exchange(id).body.items);
+            try t.expectEqual(.no_error, client.exchange(id).closed.?);
+        }
+        try t.expectEqual(1, producer.released);
+        try t.expectEqual(0, producer.late);
+    }
+}
+
+test "an HTTP/2 response of every kind ends when it used up the window" {
+    if (comptime !build_options.enable_h2) return;
+    const t = std.testing;
+    const window = 65535;
+    const Pump = StreamPump(H2PlainFilter, 1, 32);
+    const pump = try t.allocator.create(Pump);
+    defer t.allocator.destroy(pump);
+    try pump.initInPlace(t.io, .{ .enable_h2 = true });
+    defer pump.deinit();
+
+    const body = try t.allocator.alloc(u8, window);
+    defer t.allocator.free(body);
+    for (body, 0..) |*byte, i| byte.* = @truncate(i *% 31 +% i / 256);
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "body.bin", .data = body });
+    var file = try tmp.dir.openFile(t.io, "body.bin", .{});
+    defer file.close(t.io);
+    const Kind = enum { slice, file_region, stream, push, push_trailers };
+    // Without a window, with some of it, and with more to send than it allows.
+    const Case = struct { window: u32, len: usize };
+    for (std.enums.values(Kind)) |kind| {
+        if (builtin.os.tag == .windows and kind == .file_region) continue;
+        for ([_]Case{ .{ .window = 0, .len = 0 }, .{ .window = 5000, .len = 5000 }, .{ .window = window, .len = window }, .{ .window = 5000, .len = 5001 } }) |case| {
+            errdefer std.debug.print("{t}, window {d}, body {d}\n", .{ kind, case.window, case.len });
+            const client: *TestClient = try .create(t.allocator, .{
+                .settings = &.{ .{ .id = .enable_push, .value = 0 }, .{ .id = .initial_window_size, .value = case.window } },
+                // No more window than this.
+                .auto_credit = false,
+            });
+            defer client.destroy();
+            const cid = try pump.openConn(10);
+            const id = try client.request("GET", "/", .{});
+            try exchangeH2ForTest(pump, cid, client);
+            while (pump.pollEvent()) |_| {}
+
+            const content = body[0..case.len];
+            var producer: BodyProducer = .{ .body = content };
+            switch (kind) {
+                .slice => try pump.respondStream(cid, id, &.{ .status = 200, .body = .{ .slice = content } }),
+                .file_region => try pump.respondStream(cid, id, &.{ .status = 200, .body = .{ .file_region = .{ .fd = file.handle, .offset = 0, .len = case.len } } }),
+                .stream => try pump.respondStream(cid, id, &.{ .status = 200, .body = producer.source() }),
+                .push, .push_trailers => {
+                    try pump.beginPushH2Response(cid, id, &.{ .status = 200 }, false);
+                    var rest: []const u8 = content;
+                    while (rest.len > 0) {
+                        rest = rest[try pump.pushResponseBytes(cid, id, rest)..];
+                        try exchangeH2ForTest(pump, cid, client);
+                    }
+                    if (kind == .push) try pump.finishPushResponse(cid, id) else try pump.finishPushResponseWithTrailers(cid, id, "X-Sum: 7\r\n");
+                },
+            }
+            for (0..32) |_| try exchangeH2ForTest(pump, cid, client);
+            const exchange = client.exchange(id);
+            const sent = @min(case.len, case.window);
+            try t.expectEqualSlices(u8, content[0..sent], exchange.body.items);
+            try t.expectEqual(sent == case.len, exchange.ended);
+            if (sent < case.len) {
+                try client.session.enlargeWindow(@intCast(id), 1);
+                try exchangeH2ForTest(pump, cid, client);
+                try t.expectEqualSlices(u8, content, exchange.body.items);
+                try t.expect(exchange.ended);
+            }
+            try t.expectEqual(.no_error, exchange.closed.?);
+            if (kind == .push_trailers) try t.expectEqualStrings("7", exchange.field("x-sum").?);
+            if (kind == .stream) {
+                try t.expectEqual(1, producer.released);
+                try t.expectEqual(0, producer.late);
+            }
+            pump.closeConn(cid);
+            while (pump.pollEvent()) |_| {}
+        }
+    }
+}
+
+pub fn exchangeH2ForTest(pump: anytype, conn_id: ConnId, client: *TestClient) !void {
+    var buffer: [4096]u8 = undefined;
+    for (0..1000) |_| {
+        const got = pump.drainRaw(conn_id, &buffer);
+        try client.receive(buffer[0..got]);
+        const fed = try pump.feedRaw(conn_id, try client.output(), 20);
+        try client.sent(fed);
+        if (got == 0 and fed == 0) return;
+    }
+    return error.TestUnexpectedResult;
+}
+
 test "HttpPump suppresses response bodies on HEAD, 204, 304, and coerces 1xx terminal responses to 500 while releasing streams" {
     const io = std.testing.io;
     var pump = try HttpPump(4, 16).init(io, .{});
@@ -2869,6 +3062,257 @@ test "an HTTP/2 client that opens no window holds a bounded response until the i
     try std.testing.expectEqual(0, rig.pump.activeCount());
 }
 
+/// A client whose responses wait for it, with one PING or more per step.
+const StallRig = struct {
+    const idle = 1000;
+    const step = 100;
+    const ping = "\x00\x00\x08\x06\x00\x00\x00\x00\x0012345678";
+    const connection_update = "\x00\x00\x04\x08\x00\x00\x00\x00\x00\x00\x00\x00\x01";
+    rig: H2Rig,
+    now_ns: i64 = 30,
+
+    fn init(window: u32, request_timeout_ns: i64) !StallRig {
+        return .{ .rig = try .init(
+            .{ .enable_h2 = true, .idle_timeout_ns = idle, .request_timeout_ns = request_timeout_ns },
+            .{ .settings = &.{.{ .id = .initial_window_size, .value = window }}, .auto_credit = false },
+            false,
+        ) };
+    }
+
+    fn respond(self: *StallRig, resp: *const http_server.Response) !i32 {
+        const id = try self.rig.client.request("GET", "/", .{});
+        try self.rig.exchange(self.now_ns);
+        const event = self.rig.pump.pollEvent().?.http_request;
+        try std.testing.expectEqual(id, event.stream_id);
+        try self.rig.pump.respondStream(self.rig.conn_id, id, resp);
+        try self.rig.exchange(self.now_ns);
+        try std.testing.expectEqual(200, self.rig.client.exchange(id).status);
+        return id;
+    }
+
+    /// Returns how many connections the tick closed.
+    fn pass(self: *StallRig) !u32 {
+        self.now_ns += step;
+        _ = try self.rig.pump.feedRaw(self.rig.conn_id, ping, self.now_ns);
+        try self.rig.exchange(self.now_ns);
+        const evicted = self.rig.pump.tick(self.now_ns);
+        try self.rig.exchange(self.now_ns);
+        return evicted;
+    }
+};
+
+test "a response whose client never opens a window is reset whatever else the client sends" {
+    if (comptime !build_options.enable_h2) return;
+    const t = std.testing;
+    const body: [100_000]u8 = @splat('b');
+    // The window that stays closed is the stream's or the connection's.
+    for ([_]u32{ 0, 1 << 20 }) |window| for ([_]i64{ 0, 300 }) |request_timeout_ns| {
+        errdefer std.debug.print("window: {d}, request timeout: {d}\n", .{ window, request_timeout_ns });
+        var self: StallRig = try .init(window, request_timeout_ns);
+        defer self.rig.deinit();
+        const pump = self.rig.pump;
+        var producers: [2]BodyProducer = @splat(.{ .body = &body });
+        var ids: [2]i32 = undefined;
+        for (&ids, &producers) |*id, *producer| id.* = try self.respond(&.{ .status = 200, .body = producer.source() });
+        const since = self.now_ns;
+        // The first tick to see the wait starts it.
+        while (self.now_ns < since + StallRig.idle) {
+            try t.expectEqual(0, try self.pass());
+            for (producers) |producer| try t.expectEqual(0, producer.released);
+            // Neither is a request on another stream progress of these.
+            _ = try self.respond(&.{ .status = 200 });
+        }
+        try t.expectEqual(0, try self.pass());
+        for (&ids, producers) |id, producer| {
+            try t.expectEqual(1, producer.released);
+            try t.expectEqual(.cancel, self.rig.client.exchange(id).closed.?);
+            try t.expect(pump.slots[0].findH2Stream(id) == null);
+        }
+        // Without a stream the usual limits of a connection apply again.
+        try t.expectEqual(1, pump.activeCount());
+        const quiet_ns = if (request_timeout_ns > 0) request_timeout_ns else StallRig.idle;
+        if (request_timeout_ns > 0) {
+            for (0..3) |_| try t.expectEqual(0, try self.pass());
+            try t.expectEqual(1, try self.pass());
+        } else {
+            try t.expectEqual(0, pump.tick(self.now_ns + quiet_ns - 1));
+            try t.expectEqual(1, pump.tick(self.now_ns + quiet_ns));
+        }
+        try t.expectEqual(0, pump.activeCount());
+    };
+}
+
+test "a response whose client never opens a window is reset however rarely the client sends" {
+    if (comptime !build_options.enable_h2) return;
+    const t = std.testing;
+    const body: [100_000]u8 = @splat('b');
+    // Often enough for the connection, and long quiet for most ticks.
+    const spacing = StallRig.idle * 9 / 10;
+    for ([_]u32{ 0, 1 << 20 }) |window| {
+        errdefer std.debug.print("window: {d}\n", .{window});
+        var self: StallRig = try .init(window, 0);
+        defer self.rig.deinit();
+        const pump = self.rig.pump;
+        var producers: [2]BodyProducer = @splat(.{ .body = &body });
+        var ids: [2]i32 = undefined;
+        for (&ids, &producers) |*id, *producer| id.* = try self.respond(&.{ .status = 200, .body = producer.source() });
+        const since = self.now_ns;
+        while (self.now_ns < since + 2 * spacing) {
+            for (producers) |producer| try t.expectEqual(0, producer.released);
+            self.now_ns += StallRig.idle / 20;
+            if (@mod(self.now_ns - since, spacing) == 0) {
+                _ = try pump.feedRaw(self.rig.conn_id, StallRig.ping, self.now_ns);
+            }
+            try t.expectEqual(0, pump.tick(self.now_ns));
+        }
+        // The first PING after an idle timeout of waiting, not the one before it.
+        for (producers) |producer| try t.expectEqual(1, producer.released);
+        try self.rig.exchange(self.now_ns);
+        for (ids) |id| {
+            try t.expectEqual(.cancel, self.rig.client.exchange(id).closed.?);
+            try t.expect(pump.slots[0].findH2Stream(id) == null);
+        }
+        try t.expectEqual(1, pump.activeCount());
+        try t.expectEqual(0, pump.tick(self.now_ns + StallRig.idle - 1));
+        try t.expectEqual(1, pump.tick(self.now_ns + StallRig.idle));
+    }
+}
+
+test "a client that opens its window by an octet at a time makes no progress" {
+    if (comptime !build_options.enable_h2) return;
+    const t = std.testing;
+    const body: [100_000]u8 = @splat('b');
+    // Octets per step: just too few in an idle timeout, and just enough.
+    for ([_]u31{ 1, 102, 103 }) |increment| {
+        errdefer std.debug.print("increment: {d}\n", .{increment});
+        var self: StallRig = try .init(0, 0);
+        defer self.rig.deinit();
+        var producer: BodyProducer = .{ .body = &body };
+        const id = try self.respond(&.{ .status = 200, .body = producer.source() });
+        const item = self.rig.client.exchange(id);
+        var steps: usize = 0;
+        while (steps < 50 and item.closed == null) : (steps += 1) {
+            try self.rig.client.session.enlargeWindow(@intCast(id), increment);
+            try t.expectEqual(0, try self.pass());
+            try t.expectEqual(increment * (steps + 1), item.body.items.len);
+        }
+        try t.expectEqual(@as(usize, if (increment < 103) 11 else 50), steps);
+        try t.expectEqual(@intFromBool(increment < 103), producer.released);
+    }
+}
+
+test "responses that share a slow connection survive until their turn" {
+    if (comptime !build_options.enable_h2) return;
+    const t = std.testing;
+    // The first response has used up the connection's window. Its client goes on
+    // reading slowly, and the second has to wait for all of the first.
+    const bodies = [_][]const u8{ &@as([80_000]u8, @splat('a')), &@as([10_000]u8, @splat('b')) };
+    var self: StallRig = try .init(1 << 20, 300);
+    defer self.rig.deinit();
+    var ids: [2]i32 = undefined;
+    for (&ids, bodies) |*id, body| id.* = try self.respond(&.{ .status = 200, .body = .{ .slice = body } });
+    var first_ns: ?i64 = null;
+    const since = self.now_ns;
+    const second = self.rig.client.exchange(ids[1]);
+    for (0..200) |_| {
+        if (second.ended) break;
+        try self.rig.client.session.enlargeWindow(0, 250);
+        try t.expectEqual(0, try self.pass());
+        if (first_ns == null and second.body.items.len > 0) first_ns = self.now_ns;
+    } else return error.DownloadStuck;
+    try t.expect(first_ns.? - since > 5 * StallRig.idle);
+    for (ids, bodies) |id, body| try t.expectEqualSlices(u8, body, self.rig.client.exchange(id).body.items);
+}
+
+test "a response that waits for its producer has no deadline, and a watched one that of its watcher" {
+    if (comptime !build_options.enable_h2) return;
+    const t = std.testing;
+    var self: StallRig = try .init(5, 0);
+    defer self.rig.deinit();
+    const pump = self.rig.pump;
+    const id = try self.rig.client.request("GET", "/", .{});
+    try self.rig.exchange(self.now_ns);
+    const event = pump.pollEvent().?.http_request;
+    const item = self.rig.client.exchange(id);
+    // Before the head, and after some of the body.
+    for (0..30) |_| try t.expectEqual(0, try self.pass());
+    try pump.beginPushH2Response(self.rig.conn_id, id, &.{ .status = 200 }, false);
+    for (0..30) |_| try t.expectEqual(0, try self.pass());
+    try t.expectEqual(5, try pump.pushResponseBytes(self.rig.conn_id, id, "first"));
+    for (0..30) |_| try t.expectEqual(0, try self.pass());
+    try t.expectEqualStrings("first", item.body.items);
+    // Now the window is closed.
+    try t.expectEqual(6, try pump.pushResponseBytes(self.rig.conn_id, id, "second"));
+    for (0..30) |_| {
+        try t.expectEqual(0, try self.pass());
+        try t.expect(pump.touchRequestIfLive(event, self.now_ns));
+    }
+    try t.expect(item.closed == null);
+    for (0..10) |_| try t.expectEqual(0, try self.pass());
+    try t.expect(item.closed == null);
+    try t.expectEqual(0, try self.pass());
+    try t.expectEqual(.cancel, item.closed.?);
+    try t.expectError(error.UnknownStream, pump.pushResponseBytes(self.rig.conn_id, id, "third"));
+}
+
+test "a client that reads nothing cannot keep its responses with control frames" {
+    if (comptime !build_options.enable_h2) return;
+    const t = std.testing;
+    const body: [200_000]u8 = @splat('b');
+    for ([_]i64{ 0, 300 }) |request_timeout_ns| {
+        errdefer std.debug.print("request timeout: {d}\n", .{request_timeout_ns});
+        var self: StallRig = try .init(1 << 20, request_timeout_ns);
+        defer self.rig.deinit();
+        const pump = self.rig.pump;
+        try self.rig.client.session.enlargeWindow(0, 1 << 20);
+        _ = try self.rig.client.request("GET", "/", .{});
+        try self.rig.exchange(30);
+        const event = pump.pollEvent().?.http_request;
+        var producer: BodyProducer = .{ .body = &body };
+        try pump.respondStream(self.rig.conn_id, event.stream_id, &.{ .status = 200, .body = producer.source() });
+        try t.expect(pump.slots[0].tx_len > 0);
+        var now_ns: i64 = 100;
+        while (pump.activeCount() > 0) : (now_ns += StallRig.step) {
+            _ = try pump.feedRaw(self.rig.conn_id, StallRig.connection_update, now_ns);
+            const evicted = pump.tick(now_ns);
+            try t.expectEqual(@intFromBool(now_ns >= 100 + StallRig.idle), producer.released);
+            // The reset cannot go out either.
+            const last_ns: i64 = if (request_timeout_ns > 0) request_timeout_ns else StallRig.idle;
+            try t.expectEqual(@intFromBool(now_ns == 100 + StallRig.idle + last_ns), evicted);
+        }
+        const reason: CloseReason = if (request_timeout_ns > 0) .request_timeout else .idle_timeout;
+        try t.expectEqual(reason, pump.pollEvent().?.closed.reason);
+    }
+}
+
+test "an upload goes on when the acknowledged window is smaller than what was read before" {
+    if (comptime !build_options.enable_h2) return;
+    const t = std.testing;
+    const pump = try t.allocator.create(H2Rig.Pump);
+    defer t.allocator.destroy(pump);
+    try pump.initInPlace(t.io, .{ .enable_h2 = true });
+    defer pump.deinit();
+    pump.setStreamRequestBodies(true);
+    const cid = try pump.openConn(10);
+    _ = pump.pollEvent();
+    const block: [8192]u8 = @splat('u');
+    const data = "\x00\x20\x00\x00\x00\x00\x00\x00\x01".* ++ block;
+    _ = try pump.feedRaw(cid, "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\x00\x00\x00\x04\x00\x00\x00\x00\x00" ++
+        "\x00\x00\x06\x01\x04\x00\x00\x00\x01\x83\x87\x84\x41\x01a", 20);
+    for (0..2) |_| try t.expectEqual(data.len, try pump.feedRaw(cid, &data, 20));
+    try t.expect(pump.pollEvent().?.http_request.body_streaming);
+    var received: usize = 0;
+    var buf: [4096]u8 = undefined;
+    while (received < 2 * block.len) received += switch (pump.readRequestBody(cid, 1, &buf)) {
+        .bytes => |n| n,
+        else => return error.UploadLost,
+    };
+    while (pump.drainRaw(cid, &buf) > 0) {}
+    _ = try pump.feedRaw(cid, "\x00\x00\x00\x04\x01\x00\x00\x00\x00", 21);
+    const sent = buf[0..pump.drainRaw(cid, &buf)];
+    try t.expect(std.mem.indexOf(u8, sent, "\x00\x00\x04\x08\x00\x00\x00\x00\x01\x00\x00\x40\x00") != null);
+}
+
 test "Http1HeadScanner scans each byte once across tricky CRLF boundaries and size limits" {
     const Scanner = stream_pump.Http1HeadScanner;
 
@@ -3761,4 +4205,126 @@ test "HttpPump stays open while a multi-megabyte response drains slower than the
 
 test "HttpPump closes a stalled download one idle timeout after its last delivery" {
     try checkSlowReader(1024 * 1024);
+}
+
+// The client reads a little at a time and allows the next part of the body only
+// once it has read the last one. Meanwhile a block that was read ahead waits.
+fn checkSlowWindow(stall: enum { none, reading, window }) !void {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    if (comptime !build_options.enable_h2) return;
+    const t = std.testing;
+    const io = t.io;
+    const round_ns = std.time.ns_per_s;
+    const idle_ns = 2 * round_ns;
+    const window = 300_000;
+    const body = try t.allocator.alloc(u8, 2 * window + 5000);
+    defer t.allocator.free(body);
+    for (body, 0..) |*b, i| b.* = @truncate(i % 251);
+
+    var listener = try core_io.os_driver.TcpListener.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 }, 8);
+    defer listener.close(io);
+    try std.posix.setsockopt(listener.handle(), std.posix.IPPROTO.TCP, std.posix.TCP.MAXSEG, &std.mem.toBytes(@as(c_int, 1400)));
+    const Pump = StreamPump(H2PlainFilter, 1, 8);
+    const pump = try t.allocator.create(Pump);
+    defer t.allocator.destroy(pump);
+    try pump.initInPlace(io, .{ .enable_h2 = true, .idle_timeout_ns = idle_ns });
+    defer pump.deinit();
+    const slot = &pump.slots[0];
+
+    const client: *TestClient = try .create(t.allocator, .{
+        .settings = &.{ .{ .id = .enable_push, .value = 0 }, .{ .id = .initial_window_size, .value = window } },
+        .auto_credit = false,
+    });
+    defer client.destroy();
+    try client.session.enlargeWindow(0, 1 << 20);
+    const id = try client.request("GET", "/", .{});
+    var socket = try sendLiveRequest(listener.bound_addr, "");
+    defer socket.close(io);
+    try std.posix.setsockopt(socket.handle(), std.posix.SOL.SOCKET, std.posix.SO.RCVBUF, &std.mem.toBytes(@as(c_int, 32 * 1024)));
+
+    var producer: BodyProducer = .{ .body = body };
+    var now_ns: i64 = 0;
+    var allowed: usize = window;
+    var longest_ns: i64 = 0;
+    var part_ns: i64 = 0;
+    const stop = switch (stall) {
+        .none => body.len,
+        .reading => window + window / 2,
+        .window => window,
+    };
+    const received = &client.exchange(id).body.items;
+    const deadline = std.Io.Clock.awake.now(io).nanoseconds + 20 * std.time.ns_per_s;
+    var delivered: ?u64 = null;
+    while (received.len < stop or (stall == .none and !client.exchange(id).ended)) {
+        if (received.len == allowed) {
+            try t.expect(slot.findH2Stream(id).?.resp_off < slot.findH2Stream(id).?.resp_len);
+            // Nothing but the window holds this stream up.
+            try t.expectEqual(null, pump.responseMovedNs(slot.conn_id, id, false, now_ns, 0));
+            allowed += window;
+            longest_ns = @max(longest_ns, now_ns - part_ns);
+            part_ns = now_ns;
+            try client.session.enlargeWindow(@intCast(id), window);
+        }
+        const bytes = try client.output();
+        if (bytes.len > 0) switch (socket.sendNonBlocking(bytes)) {
+            .bytes => |n| try client.sent(n),
+            .would_block => {},
+            .err => return error.WriteFailed,
+        };
+        for (0..8) |_| pump.stepPoll(io, &listener, 0, now_ns);
+        while (pump.pollEvent()) |ev| switch (ev) {
+            .http_request => |request| {
+                try std.posix.setsockopt(slot.fd, std.posix.SOL.SOCKET, std.posix.SO.SNDBUF, &std.mem.toBytes(@as(c_int, 200 * 1024)));
+                try pump.respondStream(request.conn_id, request.stream_id, &.{ .status = 200, .body = producer.source() });
+            },
+            .closed => return error.SlowClientClosed,
+            else => {},
+        };
+        var buf: [16 * 1024]u8 = undefined;
+        const len = switch (socket.recvNonBlocking(&buf)) {
+            .bytes => |n| n,
+            .would_block => 0,
+            else => return error.ReadFailed,
+        };
+        try client.receive(buf[0..len]);
+        if (len == 0) {
+            if (std.Io.Clock.awake.now(io).nanoseconds > deadline) return error.DownloadStuck;
+            try io.sleep(.fromMilliseconds(1), .awake);
+        }
+        // Time passes only when the client takes a delivery, whenever that was
+        // since the last look.
+        if (core_io.poller.tcpDelivery(slot.fd)) |now| {
+            if (delivered != null and now.delivered != delivered.?) now_ns += round_ns;
+            delivered = now.delivered;
+        }
+    }
+    try t.expectEqualSlices(u8, body[0..received.len], received.*);
+    if (stall == .none) {
+        try t.expect(longest_ns > idle_ns);
+        try t.expect(producer.over);
+    } else {
+        try t.expectEqual(0, producer.released);
+        const step_ns = idle_ns / 50;
+        var moved_ns = slot.last_activity_ns;
+        for (0..500) |_| {
+            now_ns += step_ns;
+            pump.stepPoll(io, &listener, 0, now_ns);
+            if (!slot.active) break;
+            moved_ns = slot.last_activity_ns;
+            try io.sleep(.fromMilliseconds(5), .awake);
+        } else return error.StalledClientKeptOpen;
+        try t.expect(now_ns - moved_ns >= idle_ns and now_ns - moved_ns < idle_ns + step_ns);
+        try t.expectEqual(CloseReason.idle_timeout, pump.pollEvent().?.closed.reason);
+    }
+    try t.expectEqual(1, producer.released);
+    try t.expectEqual(0, producer.late);
+}
+
+test "a slow reader that opens the window in parts gets the whole callback body" {
+    try checkSlowWindow(.none);
+}
+
+test "a reader that stops, or never opens the window again, is closed with its callback body" {
+    try checkSlowWindow(.reading);
+    try checkSlowWindow(.window);
 }

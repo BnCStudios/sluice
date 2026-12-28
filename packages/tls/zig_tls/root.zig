@@ -44,5 +44,6 @@ test {
     _ = server;
     _ = @import("handshake_test.zig");
     _ = @import("handshake_hostile_test.zig");
+    _ = @import("handshake_policy_test.zig");
     _ = @import("handshake_aead_test.zig");
 }

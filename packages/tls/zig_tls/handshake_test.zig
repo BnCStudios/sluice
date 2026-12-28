@@ -139,7 +139,7 @@ test "sides without a common suite, group, scheme or credential fail with handsh
         }
         try p.start();
         const out = p.run();
-        try expectEqual(@as(?Error, error.HandshakeFailure), out.server);
+        try expectEqual(@as(?Error, if (fault == 2) error.NoCommonSignatureScheme else error.HandshakeFailure), out.server);
         try expectEqual(types.AlertDescription.handshake_failure, p.client.info().alert_received.?);
     };
 }
@@ -161,7 +161,7 @@ test "client certificates: none, requested and required" {
             try p.start();
             const out = p.run();
             const modern = version == .tls1_3;
-            try expectEqual(@as(?Error, if (modern) error.CertificateRequired else error.HandshakeFailure), out.server);
+            try expectEqual(@as(?Error, if (modern) error.CertificateRequired else error.ClientCertificateMissing), out.server);
             // A TLS 1.3 client is done before the server judges, and reads
             // the alert later.
             if (modern) {
@@ -179,7 +179,7 @@ test "client certificates: none, requested and required" {
     };
 }
 
-test "a client certificate the server cannot use is not sent" {
+test "a client whose certificate the server cannot use does not go on without it" {
     const id = try Identity.create(.ed25519, "server");
     defer id.destroy();
     for (both_versions) |version| {
@@ -189,8 +189,10 @@ test "a client certificate the server cannot use is not sent" {
         p.server_config.client_auth = .request;
         p.server_config.verify_schemes = &.{.ecdsa_secp256r1_sha256};
         p.client_config.credential = &id.credential;
-        try p.connect();
-        try expectEqual(@as(usize, 0), p.server.info().peer_chain.len);
+        try p.start();
+        try expectEqual(@as(?Error, error.NoCommonSignatureScheme), p.run().client);
+        try expectEqual(@as(?types.AlertDescription, .handshake_failure), p.server.info().alert_received);
+        try expect(!p.server.info().handshake_complete);
     }
 }
 
@@ -584,7 +586,8 @@ test "a fatal alert ends both sides" {
     try expectError(error.PeerAlert, p.client.read(&out));
     try expectEqual(types.AlertDescription.access_denied, p.client.info().alert_received.?);
     try expectEqual(@as(usize, 0), p.client.output().len);
-    try expectError(error.InternalError, p.server.write("x"));
+    try expectError(error.Closed, p.server.write("x"));
+    try expectError(error.Closed, p.server.read(&out));
 }
 
 test "hook errors and the server name reach the right places" {
@@ -848,13 +851,11 @@ test "QUIC refuses data at the wrong level, KeyUpdate and missing parameters" {
     defer q.deinit();
     try q.p.start();
     _ = try q.p.client.handshake();
+    // Refused without harm to the connection.
     try expectError(error.UnexpectedMessage, q.p.client.provideCrypto(.handshake, "x"));
-    try expectEqual(types.AlertDescription.unexpected_message, q.client.alert.?);
-
-    for (q.client.out.items) |chunk| gpa.free(chunk.bytes);
-    q.client.out.clearRetainingCapacity();
-    try q.p.start();
+    try expectEqual(@as(?types.AlertDescription, null), q.client.alert);
     try q.run(100_000);
+    try expect(q.p.client.info().handshake_complete and q.p.server.info().handshake_complete);
     try q.p.client.provideCrypto(.application, &.{ 24, 0, 0, 1, 0 });
     try expectError(error.UnexpectedMessage, q.p.client.handshake());
     try expectEqual(types.EncryptionLevel.application, q.client.alert_level);
@@ -868,7 +869,7 @@ test "QUIC refuses data at the wrong level, KeyUpdate and missing parameters" {
     _ = try c.handshake();
     try q.p.start();
     try q.p.server.provideCrypto(.initial, c.output()[5..]);
-    try expectError(error.IllegalParameter, q.p.server.handshake()); // session id
+    try expectError(error.UnexpectedCompatibilityMode, q.p.server.handshake()); // session id
 
     q.p.server_side.alpn = null;
     try q.p.start();
@@ -898,10 +899,14 @@ test "both QUIC sides insist on parameters and a protocol, and buffer only so mu
             else => {},
         }
         if (fault == .flood) {
-            const chunk: [100_000]u8 = @splat(1);
-            try q.p.server.provideCrypto(.initial, &chunk);
-            try q.p.server.provideCrypto(.initial, &chunk);
-            try expectError(error.UnexpectedMessage, q.p.server.provideCrypto(.initial, &chunk));
+            // A header of a ClientHello as long as it may be, and its body.
+            var chunk: [types.limits.handshake_message_max]u8 = @splat(1);
+            chunk[0..4].* = .{ 1, 0, 0x40, 0 };
+            try q.p.server.provideCrypto(.initial, chunk[0..10_000]);
+            try q.p.server.provideCrypto(.initial, chunk[10_000..]);
+            try expectError(error.MessageTooLong, q.p.server.provideCrypto(.initial, "x"));
+            try expectEqual(chunk.len, q.p.server.handshake_in.items.len);
+            try expectEqual(@as(?types.AlertDescription, null), q.server.alert);
             continue;
         }
         const want: Error = if (fault == .server_alpn or fault == .no_protocol) error.NoApplicationProtocol else error.MissingExtension;

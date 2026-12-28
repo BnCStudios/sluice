@@ -3,13 +3,18 @@
 
 usage: interop.py <zig-tls-peer> <gopeer> <out dir> [--openssl PATH] [--jobs J] [--shard I/N] [--only TEXT]
 
-gopeer is built from gopeer/main.go. Prints every failure and the totals;
-exits 1 if anything failed. The work dir gets throwaway certificates.
+gopeer is built from gopeer/main.go with Go 1.27:
+  zig build zig-tls-harness -Dprofile=tls -Dtls-backend=zig -Doptimize=ReleaseSafe
+  go build -o gopeer packages/tls/zig_tls/harness/gopeer/main.go
+  python3 packages/tls/zig_tls/harness/interop.py zig-out/bin/zig-tls-peer gopeer out
+Prints every failure and the totals; exits 1 if anything failed or no case
+ran. The work dir gets throwaway certificates. Needs OpenSSL 3.
 """
 import argparse
 import concurrent.futures
 import os
 import re
+import signal
 import subprocess
 import sys
 import threading
@@ -27,6 +32,8 @@ options = parser.parse_args()
 peer, gopeer, out = map(os.path.abspath, (options.peer, options.gopeer, options.out))
 os.makedirs(out, exist_ok=True)
 openssl = options.openssl
+# How Zig begins to report one.
+CRASH = re.compile(r"panic: |^(Segmentation fault|Illegal instruction|Bus error|Arithmetic exception|General protection)", re.M)
 
 SUITES = {
     13: {name: name for name in ("TLS_AES_128_GCM_SHA256", "TLS_AES_256_GCM_SHA384", "TLS_CHACHA20_POLY1305_SHA256")},
@@ -83,7 +90,8 @@ class Server:
                     ready.set()
             ready.set()
 
-        threading.Thread(target=read, daemon=True).start()
+        self.reader = threading.Thread(target=read, daemon=True)
+        self.reader.start()
         ready.wait(20)
         if self.port is None:
             raise AssertionError("the server did not start: " + self.output.decode(errors="replace"))
@@ -91,9 +99,20 @@ class Server:
     def __enter__(self):
         return self
 
-    def __exit__(self, *_):
-        self.process.kill()
-        self.process.wait()
+    def __exit__(self, kind, *_):
+        # A server goes on until it is stopped here, so any other end is a
+        # crash. One that still writes its trace has at least begun with it.
+        time.sleep(0.1)
+        early = self.process.poll() is not None
+        self.process.terminate()
+        try:
+            ended = self.process.wait(20)
+        finally:
+            self.process.kill()
+        self.reader.join(5)
+        text = self.output.decode(errors="replace")
+        if kind is None and (early or ended != -signal.SIGTERM or CRASH.search(text)):
+            raise AssertionError(f"the server ended with {ended}: {text}")
 
 
 def our_server(*flags):
@@ -131,7 +150,10 @@ def client(command, lines=None, until=None):
     finally:
         process.kill()
     reader.join(5)
-    return code, b"".join(output).decode(errors="replace")
+    text = b"".join(output).decode(errors="replace")
+    # Some cases expect a failure, which a crash is not.
+    expect(0 <= code < 128, f"the client crashed with {code}", text)
+    return code, text
 
 
 def seen(server, text, count=1):
@@ -146,6 +168,30 @@ def seen(server, text, count=1):
 def expect(condition, *shown):
     if not condition:
         raise AssertionError("\n".join(str(s) for s in shown)[-3000:])
+
+
+# What zig-tls-peer's client ends with when a connection fails there.
+STAGES = {"setup": 1, "connect": 2, "handshake": 3, "data": 4, "check": 5}
+
+
+NOT_CHECKED = 65
+NO_ISSUER = 20
+OTHER_NAME = 62
+
+
+def refused(shown, stage, reason, verify=NOT_CHECKED, code=None):
+    """Whether zig-tls-peer reports just this failure and no connection before
+    it. `verify` is X509_V_ERR_* for the peer's certificate, and `code` is the
+    exit status, if it was the client."""
+    lines = re.findall(r"^failed (stage=.*)$", shown, re.M)
+    late = stage == "data"
+    expect(lines == [f"stage={stage} reason={reason} verify={verify}"] and code in (None, STAGES[stage])
+           and shown.count("version=") == late, f"expected a refusal with {stage} {reason} {verify}", code, shown)
+
+
+def server_refused(server, *what):
+    expect(seen(server, "failed stage="), "the server reports no failure", server.output)
+    refused(server.output.decode(errors="replace"), *what)
 
 
 def our_client(server, *flags):
@@ -213,7 +259,7 @@ SUITE_MATRIX = [(v, s, g) for v in (12, 13) for s in SUITES[v] for g in GROUPS]
 def openssl_client(version, suite, group):
     with our_server(*cert(certificate_for(suite)), *versions(version), "-groups", group_list(version, suite, group)) as server:
         code, text = s_client(server, version, *openssl_suite(version, suite), "-groups", group_list(version, suite, group), lines=[b"GET /100000 HTTP/1.0\r\n\r\n"], answer=SIZE)
-        expect(text.count("z") >= SIZE, code, text[:3000])
+        expect(code == 0 and text.count("z") >= SIZE, code, text[:3000])
         expect("Verify return code: 0 (ok)" in text and f"Cipher is {suite}" in text, text[:3000])
         expect(seen(server, f"group={group} "), server.output)
 
@@ -257,10 +303,13 @@ def certificate_kinds(version, kind):
         code, text = go_client(server, version)
         expect(code == 0, code, text)
         code, text = s_client(server, version, lines=[b"zzz\n"])
-        expect("Verify return code: 0 (ok)" in text, code, text)
+        expect(code == 0 and "Verify return code: 0 (ok)" in text, code, text)
     with go_server(version, *cert(kind)) as server:
         code, text = our_client(server, "-ca", "ca.pem", "-echo", "10", *CURVES)
-        expect((code == 0) == (kind != "ed25519"), code, text)
+        if kind == "ed25519":
+            refused(text, "handshake", "SSLV3_ALERT_HANDSHAKE_FAILURE", code=code)
+        else:
+            expect(code == 0, code, text)
 
 
 @over(BOTH)
@@ -268,9 +317,9 @@ def resumption_openssl_client(version):
     with our_server(*cert("rsa")) as server:
         saved = f"session-{version}.pem"
         code, text = s_client(server, version, "-sess_out", saved)
-        expect("\nNew, TLS" in text, text)
+        expect(code == 0 and "\nNew, TLS" in text, code, text)
         code, text = s_client(server, version, "-sess_in", saved)
-        expect("\nReused, TLS" in text, text)
+        expect(code == 0 and "\nReused, TLS" in text, code, text)
 
 
 @over(BOTH)
@@ -295,11 +344,13 @@ def client_certificate(version, kind):
     with our_server(*cert("rsa"), "-ca", "ca.pem", "-require-cert", "-echo", "1") as server:
         code, text = go_client(server, version, *cert(kind))
         if kind == "ed25519":
-            expect(code != 0 and b"version=" not in server.output, code, text, server.output)
+            expect(code != 0, code, text)
+            # Go finds no scheme for its key and sends no certificate.
+            server_refused(server, "handshake", "PEER_DID_NOT_RETURN_A_CERTIFICATE")
             return
         expect(code == 0, code, text)
         code, text = s_client(server, version, *cert(kind), lines=[b"zzz\n"])
-        expect(seen(server, "peer-certificate=1", 2), code, text, server.output.decode())
+        expect(code == 0 and seen(server, "peer-certificate=1", 2), code, text, server.output.decode())
     with go_server(version, *cert("rsa"), "-require-cert") as server:
         code, text = our_client(server, "-ca", "ca.pem", *cert(kind), "-echo", "1000")
         expect(code == 0, code, text)
@@ -312,38 +363,44 @@ def client_certificate(version, kind):
 def missing_client_certificate_is_refused(version):
     with our_server(*cert("rsa"), "-ca", "ca.pem", "-require-cert", "-echo", "1") as server:
         code, text = go_client(server, version)
-        expect(code != 0 and b"version=" not in server.output, code, text, server.output.decode())
+        expect(code != 0 and f"tls: {'certificate required' if version == 13 else 'handshake failure'}\n" in text, code, text)
+        server_refused(server, "handshake", "PEER_DID_NOT_RETURN_A_CERTIFICATE")
     with go_server(version, *cert("rsa"), "-require-cert") as server:
         code, text = our_client(server, "-ca", "ca.pem", "-echo", "1000")
-        expect(code != 0, code, text)
+        # In TLS 1.3 the client is done before the server looks at its answer.
+        if version == 13:
+            refused(text, "data", "TLSV1_ALERT_CERTIFICATE_REQUIRED", 0, code)
+        else:
+            refused(text, "handshake", "SSLV3_ALERT_HANDSHAKE_FAILURE", 0, code)
 
 
 @over(BOTH)
 def untrusted_client_certificate_is_refused(version):
     with our_server(*cert("rsa"), "-ca", "other-ca.pem", "-require-cert", "-echo", "1") as server:
         code, text = go_client(server, version, *cert("client"))
-        expect(code != 0 and b"version=" not in server.output, code, text, server.output.decode())
+        expect(code != 0 and "tls: unknown certificate authority" in text, code, text)
+        server_refused(server, "handshake", "CERTIFICATE_VERIFY_FAILED", NO_ISSUER)
 
 
 @over(BOTH)
 def untrusted_server_is_refused(version):
     with go_server(version, *cert("rsa")) as server:
         code, text = our_client(server, "-ca", "other-ca.pem", "-echo", "10")
-        expect(code != 0 and "version=" not in text, code, text)
+        refused(text, "handshake", "CERTIFICATE_VERIFY_FAILED", NO_ISSUER, code)
 
 
 @over(BOTH)
 def wrong_name_is_refused(version):
     with go_server(version, *cert("rsa")) as server:
         code, text = our_client(server, "-ca", "ca.pem", "-name", "other.example", "-echo", "10")
-        expect(code != 0 and "version=" not in text, code, text)
+        refused(text, "handshake", "CERTIFICATE_VERIFY_FAILED", OTHER_NAME, code)
 
 
 @over([()])
 def hello_retry_openssl():
     with our_server(*cert("rsa"), "-groups", "P-384") as server:
         code, text = s_client(server, 13, "-groups", "X25519:P-384")
-        expect(seen(server, "hrr=1") and "zzz" in text, text, server.output.decode())
+        expect(code == 0 and seen(server, "hrr=1") and "zzz" in text, code, text, server.output.decode())
     with openssl_server(13, *cert("rsa"), "-groups", "P-384") as server:
         code, text = our_client(server, "-ca", "ca.pem", "-expect-hrr", "-groups", "X25519:P-384")
         expect(code == 0, code, text)
@@ -359,24 +416,39 @@ def hello_retry_go():
         expect(code == 0, code, text)
 
 
+def key_updates(text):
+    """How many KeyUpdate messages OpenSSL's -msg shows as received and sent."""
+    return [len(re.findall(rf"^{way} TLS 1\.3, [^\n]*, KeyUpdate", text, re.M)) for way in ("<<<", ">>>")]
+
+
 @over([()])
 def key_update_openssl():
     with our_server(*cert("rsa"), "-key-update") as server:
-        code, text = s_client(server, 13, "-msg", lines=[b"K\n", b"GET /3 HTTP/1.0\r\n\r\n", b"GET /100000 HTTP/1.0\r\n\r\n"], answer=SIZE)
-        expect(text.count("z") >= SIZE and text.count(", KeyUpdate") >= 3, text[:3000])
-    with openssl_server(13, *cert("rsa")) as server:
+        code, text = s_client(server, 13, "-msg", lines=[b"K\n"] + [b"GET /3 HTTP/1.0\r\n\r\n"] * 2 + [b"GET /100000 HTTP/1.0\r\n\r\n"], answer=SIZE)
+        # Each side asks the other for an update once. The server's goes out
+        # with its second answer, and the client's reply with the last request.
+        expect(code == 0 and text.count("z") >= SIZE and key_updates(text) == [2, 2], code, key_updates(text), text[:3000])
+    with openssl_server(13, *cert("rsa"), "-msg") as server:
         code, text = our_client(server, "-ca", "ca.pem", "-key-update")
         expect(code == 0, code, text)
+        # The last message of each side; all others are there by then.
+        ended = seen(server, "close_notify", 2)
+        shown = server.output.decode(errors="replace")
+        expect(ended and key_updates(shown) == [1, 1], key_updates(shown), shown)
 
 
 @over([()])
 def key_update_go():
     with our_server(*cert("rsa"), "-key-update", "-echo", "1") as server:
         code, text = go_client(server, 13, "-n", "1000000")
-        expect(code == 0, code, text)
+        expect(code == 0 and "new keys: read=true write=true" in text, code, text)
     with go_server(13, *cert("rsa")) as server:
         code, text = our_client(server, "-ca", "ca.pem", "-key-update", "-echo", "1000000")
-        expect(code == 0, code, text)
+        expect(code == 0 and seen(server, "new keys: read=true write=true"), code, text, server.output)
+    # Without an update the keys stay, or the checks above would mean nothing.
+    with our_server(*cert("rsa"), "-echo", "1") as server:
+        code, text = go_client(server, 13)
+        expect(code == 0 and "new keys: read=false write=false" in text, code, text)
 
 
 @over(BOTH)
@@ -386,6 +458,7 @@ def protocols_go(version):
         expect(code == 0 and "alpn=http/1.1" in text, code, text)
         code, text = go_client(server, version, "-alpn", "other")
         expect(code != 0 and "no application protocol" in text, code, text)
+        expect(seen(server, "failed stage=handshake reason=NO_APPLICATION_PROTOCOL"), server.output)
     with go_server(version, *cert("rsa"), "-alpn", "h2") as server:
         code, text = our_client(server, "-ca", "ca.pem", "-alpn", "http/1.1,h2", "-echo", "10")
         expect(code == 0 and "alpn=h2" in text, code, text)
@@ -408,7 +481,8 @@ def run(item):
 failed = 0
 with concurrent.futures.ThreadPoolExecutor(options.jobs) as pool:
     for name, error in pool.map(run, chosen):
-        if error:
+        # An assertion can come without any text.
+        if error is not None:
             failed += 1
             print(f"FAILED {name}\n{error}\n")
 print(f"{len(chosen)} cases: {len(chosen) - failed} pass, {failed} fail")

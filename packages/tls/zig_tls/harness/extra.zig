@@ -15,7 +15,6 @@ const gpa = std.heap.c_allocator;
 comptime {
     abi.exports.exportAll(.{
         .{ "SSL_peek", peek },
-        .{ "SSL_key_update", keyUpdate },
         .{ "SSL_export_keying_material", exportKeyingMaterial },
         .{ "SSL_set_quiet_shutdown", setQuietShutdown },
         .{ "SSL_set_min_proto_version", setMinVersion },
@@ -91,11 +90,6 @@ fn peek(ssl: ?*c.SSL, out: ?*anyopaque, length: c_int) callconv(.c) c_int {
     const count = @min(plain.len, std.math.cast(usize, length) orelse 0);
     @memcpy(bytes[0..count], plain[0..count]);
     return @intCast(count);
-}
-
-fn keyUpdate(ssl: ?*c.SSL, request: c_int) callconv(.c) c_int {
-    Ssl.from(ssl).connection.requestKeyUpdate(request == c.SSL_KEY_UPDATE_REQUESTED) catch return 0;
-    return 1;
 }
 
 fn exportKeyingMaterial(ssl: ?*c.SSL, out: [*c]u8, out_length: usize, label: [*c]const u8, label_length: usize, extra: [*c]const u8, extra_length: usize, use_extra: c_int) callconv(.c) c_int {
@@ -207,8 +201,14 @@ fn setCiphersuites(ctx: ?*c.SSL_CTX, text: [*c]const u8) callconv(.c) c_int {
 fn copySchemes(prefs: [*c]const u16, count: usize) ?[]const SignatureScheme {
     // Never freed: a harness process makes a few contexts and exits.
     const list = gpa.alloc(SignatureScheme, count) catch return null;
-    for (prefs[0..count], list) |number, *scheme| scheme.* = @fromBackingInt(number);
-    return list;
+    var kept: usize = 0;
+    for (prefs[0..count]) |number| {
+        // libssl's own name for MD5 with SHA-1 never goes on the wire.
+        if (number == c.SSL_SIGN_RSA_PKCS1_MD5_SHA1) continue;
+        list[kept] = @fromBackingInt(number);
+        kept += 1;
+    }
+    return list[0..kept];
 }
 
 fn setVerifySchemes(ctx: ?*c.SSL_CTX, prefs: [*c]const u16, count: usize) callconv(.c) c_int {

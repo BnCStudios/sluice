@@ -373,6 +373,35 @@ test "trailing data is rejected or left in the input" {
     }
 }
 
+test "a run of literals without bits needs no input" {
+    // `A` 1048576 times as one insert, in 13 bytes that are read at once.
+    var input: Reader = .fixed("\x5b\xff\xff\x0f\x00\x22\x28\xf0\x0b\xc0\xf7\xf4\x01");
+    var decompress: Decompress = .init(&input, testing.allocator, &.{}, .{ .max_expansion = 0 });
+    defer decompress.deinit();
+    var buffer: [128 * 1024]u8 = undefined;
+    var total: usize = 0;
+    var steps: usize = 0;
+    while (true) : (steps += 1) {
+        var w: Io.Writer = .fixed(&buffer);
+        total += decompress.reader.stream(&w, .unlimited) catch |err| switch (err) {
+            error.EndOfStream => break,
+            else => |e| return e,
+        };
+        try testing.expect(std.mem.allEqual(u8, w.buffered(), 'A'));
+    }
+    try testing.expectEqual(1 << 20, total);
+    try testing.expect(steps <= 32);
+}
+
+test "runs of literals without bits end at a block switch" {
+    // One insert of 9 over two block types of one literal each.
+    const encoded = "\x1b\x08\x00\x11\x05\x10\x00\x42\x09\x00\x00\x00\x00\x00\x00\x00" ++
+        "\xf0\xff\xff\xff\xff\xff\xff\xff\x4f\x04\x85\x50\xe0\x12\xc0\x03";
+    const out = try brotli.decompressAlloc(testing.allocator, encoded, .{});
+    defer testing.allocator.free(out);
+    try testing.expectEqualStrings("AAABBBBAA", out);
+}
+
 test "output inside a meta-block is delivered before waiting for more input" {
     const whole = try brotli.decompressAlloc(testing.allocator, vector("monkey"), .{});
     defer testing.allocator.free(whole);

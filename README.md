@@ -10,14 +10,14 @@ Composable, single-binary Zig 0.17+ networking and application server stack (`v0
 
 > **Upgrading:** the default used to be `full` on every target except Windows. If you relied on the default for TLS, HTTP/2 or HTTP/3, pass `.profile = .full` (or `.tls` / `.h2`) to `b.dependency("sluice", ...)`, and `-Dprofile=full` to `zig build` in this repository. In a `core` build `sluice-server`, `sluice-client`, `sluice-load` and `sluice-audit` still compile, but they have no TLS and exit with an error.
 
-All C dependencies (AWS-LC, `ngtcp2`, `nghttp3`) are marked `.lazy = true` in `build.zig.zon` and only fetched/compiled when enabled by `-Dprofile` (or granular `-Dc_cores`, `-Dtls`, `-Dquic` overrides). HTTP/2 is pure Zig in every profile; `-Dh2=false`, the default of `-Dprofile=tls`, keeps servers on HTTP/1.1:
+All C dependencies (AWS-LC, `ngtcp2`) are marked `.lazy = true` in `build.zig.zon` and only fetched/compiled when enabled by `-Dprofile` (or granular `-Dc_cores`, `-Dtls`, `-Dquic` overrides). HTTP/2 is pure Zig in every profile; `-Dh2=false`, the default of `-Dprofile=tls`, keeps servers on HTTP/1.1:
 
 | Profile | C Dependencies | Included Transports & Pumps |
 | --- | --- | --- |
-| `-Dprofile=core` (default) | None (0 C deps, 0 libc) | `Poller` (POSIX `poll` / Windows `WSAPoll`), `TcpPump`, UDP `SluicePump`, `HttpPump` (`StreamPump(PassThroughFilter)`: HTTP/1.1, `ws://`, SSE, streaming `BodySource`, `serveHttpPump`), `fetch` (HTTP and HTTPS), `requestHttp1`, `ChunkedDecoder`, `SseDecoder`, HTTP/2 sessions (`h2_session`) and cleartext HTTP/2 to proxy origins |
+| `-Dprofile=core` (default) | None (0 C deps, 0 libc) | `Poller` (POSIX `poll` / Windows `WSAPoll`), `TcpPump`, UDP `SluicePump`, `HttpPump` (`StreamPump(PassThroughFilter)`: HTTP/1.1, `ws://`, SSE, streaming `BodySource`, `serveHttpPump`), `fetch` (HTTP and HTTPS), `HttpConnection` (HTTP/2 and HTTP/1.1 client), `requestHttp1`, `ChunkedDecoder`, `SseDecoder`, HTTP/2 sessions (`h2_session`) and cleartext HTTP/2 to proxy origins |
 | `-Dprofile=tls` | AWS-LC only | Everything in `core` + `TlsPump` (`StreamPump(Tls13BioFilter)`: Memory-BIO TLS 1.3, `wss://`, zero-downtime `reloadPemFiles` / `rotateEphemeralLeaf` cert hot-swap, `serveTlsPump`), `requestTls13`, `LoopbackMtlsHarness`, SPKI SHA-256 pinning |
 | `-Dprofile=h2` | AWS-LC only | Everything in `tls` + ALPN HTTP/2 stream multiplexing & streaming `BodySource` on `TlsPump` |
-| `-Dprofile=full` | AWS-LC + `ngtcp2` + `nghttp3` | Full stack including QUIC v1 / HTTP/3 |
+| `-Dprofile=full` | AWS-LC + `ngtcp2` | Full stack including QUIC v1 / HTTP/3 |
 
 QUIC requires TLS and works independently of HTTP/2. Add `-Dquic=true` to the `tls` or `h2` profile. The server opens UDP for HTTP/3 only when `--h3-max` is positive or `--h3-once` is set. An unavailable UDP port fails startup before readiness. The one-shot HTTP/3 client returns `error.H3ResponseTooLarge` above 256 bytes. Use `http_wire.quic_h3.h3GetInto` with caller-owned storage for larger responses. `h3GetStatus` consumes the entire response without storing its body. The client's `timeout_ms` covers the handshake and the complete response.
 
@@ -35,7 +35,7 @@ exe.root_module.addImport("sluice", sluice_dep.module("sluice"));
 
 For airgapped or `--network=none` CI containers:
 
-1. **Zero-C-Dependency Profile (`-Dprofile=core`)**: Because AWS-LC, `ngtcp2`, and `nghttp3` are `.lazy = true`, building with `-Dprofile=core` requires **zero external dependency fetches** beyond the `sluice` source tree itself (can be consumed via `.path = "../sluice"` in `build.zig.zon` with zero network access).
+1. **Zero-C-Dependency Profile (`-Dprofile=core`)**: Because AWS-LC and `ngtcp2` are `.lazy = true`, building with `-Dprofile=core` requires **zero external dependency fetches** beyond the `sluice` source tree itself (can be consumed via `.path = "../sluice"` in `build.zig.zon` with zero network access).
 2. **Pre-warmed Global Cache (`ZIG_GLOBAL_CACHE_DIR`) for TLS/H2/Full Profiles**: Pre-populate Zig's global cache directory once during container image build (`zig build --fetch=all`) and mount or set `ZIG_GLOBAL_CACHE_DIR` inside `--network=none` builds so `zig build` resolves all package hashes from `$ZIG_GLOBAL_CACHE_DIR/p` without network access:
 
 ```bash
@@ -83,13 +83,13 @@ zig build -Dtarget=wasm32-freestanding    # the same check, and nothing else is 
 | `packages/core-io` | Cross-platform `Poller` (POSIX `poll` + Windows Winsock2 `WSAPoll`), `std.Io.net` TCP/UDP driver (`TCP_NODELAY`, `acceptIfReady`, `LISTEN_FDS` inherited socket adoption), pure-Zig zero-libc `TcpPump` and UDP `SluicePump`, batched sans-IO contract, fixed-capacity `TimerWheel`, deterministic `SimNet`, `PROXY` v2 binary parser, GSO coalescing planner, and QUIC-LB CID + `SO_REUSEPORT_ATTACH_BPF` steering (`/admin/io/offload`). |
 | `packages/tls` | Runtime-swappable atomic `HostTlsPolicy`/`CertBundle`, `RevocationList`, opaque external `Signer` hook (HSM/TPM/KMS), and `secureZero` key wiping. |
 | `packages/pki` | AWS-LC X.509 v3 Root CA -> Intermediate CA -> Server/Client Leaf builder (`BasicConstraints`, `KeyUsage`, `EKU`, `SAN`), BIO PEM export/import codec, SPKI & certificate SHA-256 pin verification (`verifySpkiPin`, `verifyCertPin`), reusable `LoopbackMtlsHarness`, and end-to-end mTLS 1.3 verification. |
-| `packages/http-wire` | Strict RFC 9112 HTTP/1.1 request/response parser (`parseHttp1Head`, `parseHttp1HeadSpans`, `parseHttp1ResponseHead`), outbound request encoder (`encodeHttp1Request`), keep-alive-aware response head encoder (`encodeHttp1ResponseHead`), sans-IO `ChunkedDecoder` and `SseDecoder`, `multipart/form-data` iterator (`POST /upload`) and incremental `multipart.Reader`, C-free HTTP/2: HPACK (`hpack`), frame (`h2_frame`) and field-section (`field_rules`) codecs and a sans-IO session engine for servers and clients (`h2_session`), Zig 0.17 `Smith` fuzz targets, unified `ngtcp2`/`nghttp3` C core bindings, and live UDP QUIC/HTTP/3 drivers. |
+| `packages/http-wire` | Strict RFC 9112 HTTP/1.1 request/response parser (`parseHttp1Head`, `parseHttp1HeadSpans`, `parseHttp1ResponseHead`), outbound request encoder (`encodeHttp1Request`), keep-alive-aware response head encoder (`encodeHttp1ResponseHead`), sans-IO `ChunkedDecoder` and `SseDecoder`, `multipart/form-data` iterator (`POST /upload`) and incremental `multipart.Reader`, C-free HTTP/2: HPACK (`hpack`), frame (`h2_frame`) and field-section (`field_rules`) codecs and a sans-IO session engine for servers and clients (`h2_session`), C-free HTTP/3: static-table QPACK (`qpack`) and a sans-IO connection (`h3_session`), Zig 0.17 `Smith` fuzz targets, `ngtcp2` C core bindings, and live UDP QUIC/HTTP/3 drivers. |
 | `packages/brotli` | Pure-Zig streaming brotli (RFC 7932) decoder as a `std.Io.Reader`, with limits on output bytes, expansion ratio and window. It has no socket, file or C dependency. The static dictionary comes from google/brotli (`licenses/brotli/LICENSE`). |
 | `packages/content-coding` | Bounded decoding of `gzip`, `deflate`, `br` and `zstd` bodies over any `std.Io.Reader`, independent of the HTTP version. It checks headers and checksums that `std.compress` does not, and limits output, expansion ratio, window and stacked codings. |
 | `packages/http-middleware` | Traversal-safe static path canonicalizer, `ETag`/`If-None-Match` + HTTP `Range` (`206`), `Accept-Encoding` (`zstd`/`br`/`gzip`), CORS, CSRF `Sec-Fetch-Site`, HSTS/`Alt-Svc` headers, constant-time HTTP request-body HMAC-SHA256 verifier (`verifyHmacSha256Header` with dual-key rotation), and fixed-capacity token-bucket rate limiter. |
 | `packages/http-server` | `comptime`-unrolled `Server` router (`:param`, `/*`, `pre_route` middleware hook, custom `/healthz` & `/readyz`), unified `StreamPump(ByteFilter)`, pure-Zig `HttpPump`, Memory-BIO `TlsPump` (TLS 1.3, ALPN `h2`, `wss://`, SSE, streaming `BodySource`, cert hot-swap), `serveHttpPump`/`serveTlsPump`/`serveHttp1`/`serveTls` runners (with `SIGTERM`/`SIGINT` drain and `>64 KiB` `external_read_buf`), watermark load shedding (`503`), 0-RTT mutation guard (`425`), Admin API, and mTLS `PeerCert` authorization. |
 | `packages/acme` | Sans-IO ACME v2 state machine, signed orders, challenge responders, renewal scheduling and validated certificate activation. The server uses HTTP-01. |
-| `packages/client` | One-call HTTP and HTTPS `fetch` with pure-Zig TLS, hardened zero-heap outbound HTTP/1.1 & TLS 1.3 client (`requestHttp1`, `requestTls13`, `executeOnTransport`, `readResponseHead` with automatic `secureZero` wiping of outbound credential headers), `SsrfPolicy` (opt-in loopback/RFC 1918 while blocking `169.254.169.254`), Happy Eyeballs v2 (RFC 8305) interleaver, fixed-capacity connection pool, circuit breaker, SPKI pin verification, and mTLS config. |
+| `packages/client` | One-call HTTP and HTTPS `fetch` with pure-Zig TLS, multiplexing HTTP/2 client `HttpConnection`, hardened zero-heap outbound HTTP/1.1 & TLS 1.3 client (`requestHttp1`, `requestTls13`, `executeOnTransport`, `readResponseHead` with automatic `secureZero` wiping of outbound credential headers), `SsrfPolicy` (opt-in loopback/RFC 1918 while blocking `169.254.169.254`), Happy Eyeballs v2 (RFC 8305) interleaver, fixed-capacity connection pool, circuit breaker, SPKI pin verification, and mTLS config. |
 | `packages/telemetry` | Pure-Zig W3C `traceparent` codec, drop-on-full `SpanRing`, fixed-bucket `LatencyHistogram`, multi-threaded `AtomicLatencyHistogram`, Prometheus text exposition formatter with custom metric family grouping (`formatPrometheusWithMetrics`), OTLP/HTTP JSON batch serializer, and opt-in bounded OTLP/HTTP span exporter (`otlp_export.SpanExporter`). |
 | `packages/realtime` | RFC 6455 WebSocket `Sec-WebSocket-Accept` + bounded frame codec, multi-line SSE formatter (`formatSseEvent`, `formatSseComment`, `sse_response_headers`), and WHIP/WHEP (`POST /whip` -> `201 Created`) helpers. |
 | `packages/webrtc` | Sans-IO WebRTC session adapter, STUN Binding responder (`--stun-max`, `--stun-port`) and a loopback TURN fixture (`GET /webrtc/turn-credentials`). The fixture uses a random per-run key and a one-hour lifetime measured from request admission. It does not provision a TURN server. |
@@ -175,6 +175,82 @@ const protocol = conn.negotiatedProtocol() orelse "http/1.1";
 
 A `Connection` has no time limits. Run its use in a task and cancel that task.
 
+### Many requests on one connection
+
+`sluice.HttpConnection` keeps one connection to an origin and runs many requests
+on it, over HTTP/2 when the server chooses it by ALPN and one after the other
+over HTTP/1.1 otherwise. It is pure Zig in every profile. Trust, pins, minimum
+TLS version and address checks are those of `fetch`.
+
+```zig
+const conn = try sluice.HttpConnection.open(io, gpa, "https://example.com/", .{});
+defer conn.close();
+const exchange = try conn.start(.{ .url = "https://example.com/items" });
+defer exchange.deinit();
+const head = try exchange.receiveHead(); // head.status, head.get("content-type")
+const body = exchange.reader().allocRemaining(gpa, .limited(1 << 20)) catch |err|
+    return if (err == error.ReadFailed) exchange.cause().? else err;
+defer gpa.free(body);
+```
+
+- `Options.http2` sets the SETTINGS values and their order, the first
+  WINDOW_UPDATE, the order of the pseudo-headers and the priority fields.
+  Combinations that would break the protocol fail before connecting. Headers go
+  out in the order given. `.http2 = null` offers HTTP/1.1 only.
+- `Request.Body.stream` sends a body with `write` and `finish`, which can add
+  trailers over HTTP/2. HTTP/1.1 needs the length. `receiveInterim` returns 1xx
+  responses, and `trailers` the fields after the body, over HTTP/2 only: those of
+  a chunked HTTP/1.1 response are dropped. `content_decoding` works as in
+  [Compressed responses](#compressed-responses).
+- `start` waits while the server's or the client's (`requests_max`) limit of open
+  requests is reached, and waiting calls go on in the order in which they came.
+  The server states its limit when the connection opens. Until that arrives only
+  one request goes out, because the server could refuse more. Requests started in
+  that time wait up to one round trip. `total_timeout_ms` counts from `start` and
+  ends the request even while nobody calls, except that the connection cannot do
+  that while it is stuck sending to a server that no longer reads, or has ended;
+  a call on the request ends in time even then. `read_timeout_ms` bounds how long
+  each later call waits without progress. `open` has its own
+  `connect_timeout_ms` for name resolution, connect and TLS handshake.
+- An error ends one request, unless the connection itself is lost. Nothing is
+  sent again automatically. `RequestNotProcessed`, from `start` or later, means
+  that the server did not act on the request, so it is safe to send again on a new
+  connection. `StreamReset` and `ConnectionClosed` do not promise that.
+  `failureCause` tells why a connection ended.
+- A connection that dies silently is noticed only when a request reaches a time
+  limit. There is no PING check, so set limits that suit you and open a new
+  connection after a timeout.
+- Bytes that have arrived over HTTP/1.1 before the next request is sent end the
+  connection. No client can tell later ones from the answer, even if the server
+  sent them earlier.
+- `canServe` tells whether a request with given options may reuse the connection:
+  the scheme, host, port and security options must be equal. There is no pool,
+  redirect, cookie or proxy handling.
+- `drop_invalid_fields` skips invalid HTTP/2 response fields as browsers do. It
+  does not apply to HTTP/1.1. By default they fail the response.
+
+Unread body bytes stay within `buffered_bytes_max`, which is 16 MiB by default,
+over HTTP/1.1 too, and one response holds at most `initial_window_size` (1 MiB)
+of it. A slow reader does not hold up the others until 12 such responses are unread at the same time.
+Then the server is stopped for all of them until one is read or given up, or
+until their own time limits end them. Do not make reading one response wait for
+another on the same connection when that many can be open. Heads, upload buffers
+(64 KiB per streamed body) and decoders come on top.
+
+Rules for tasks and lifetimes:
+
+- One task may read a response while another sends its body. Any task may call
+  `start`, and `Exchange.abort` until `deinit` begins. `abortRequest` with the
+  exchange's `ticket` (`HttpTicket`) is safe at any time while the connection is open.
+- `deinit` gives up what is left of a request, even while its body is being sent.
+  A body given as `bytes` must stay valid until then.
+- `close` ends open requests with `ConnectionClosed`, and calls that wait in
+  `start` with `RequestNotProcessed`. The exchanges remain valid and still need
+  `deinit`; the connection itself must not be used any more.
+- A call that waits in `start` has no exchange to abort yet. Cancel its task.
+- A canceled call returns `Canceled` and gives up its request. A canceled `open`,
+  or one whose tasks cannot be started, leaves no socket or task behind.
+
 ### Compressed responses
 
 Set `content_decoding` in `FetchOptions` or `RequestOptions` to receive
@@ -196,7 +272,8 @@ of them on top of each other. It is off by default.
   such as `max_output_bytes`. Decoding also fails above 1000 times the received
   size once the output exceeds 1 MiB (`ContentExpansionTooLarge`), and for windows above 8 MiB with `zstd` (RFC 9659)
   or 16 MiB with `br` (`ContentWindowTooLarge`). `content_coding.Options` changes
-  these limits.
+  these limits. `gzip` and `deflate` need 32 KiB, so a `max_window_bytes` below
+  that refuses both.
 - Checksums and sizes are verified. Damaged bodies fail with `ContentTruncated`,
   `ContentCorrupt` or `ContentChecksumMismatch`, and data after the end with
   `ContentTrailingData` unless `trailing_data = .ignore`. A `response_sink` may have
@@ -318,6 +395,54 @@ The server runs one TCP pump. `--workers` sets the worker count for the routing 
 For HTTP/1, `sluice-client` prints the final status line and decoded body. The final response must fit in an 8 KiB buffer including headers. Earlier responses and `sluice-load` samples stream to a discard sink with a 64 MiB body limit. Both tools reject incomplete responses. Load timings include draining the body, and a failed exchange counts as an error even if a 200 status arrived first.
 
 After the TLS handshake, each HTTP/1 exchange has a 30-second deadline and a five-second limit on waiting for progress. The number of TLS records is unrestricted. If a complete response ends the session, `sluice-client -n` reconnects to the selected endpoint for the next request. It never replays an incomplete exchange.
+
+### Choosing the TLS engine
+
+`-Dtls-backend` selects what runs the TLS protocol in the `tls`, `h2` and
+`full` profiles:
+
+| Value | Handshake and records | Keys, certificates and ciphers |
+| --- | --- | --- |
+| `aws-lc` (default) | AWS-LC's `libssl` | AWS-LC's `libcrypto` |
+| `zig` (experimental) | [`packages/tls/zig_tls`](packages/tls/zig_tls), in Zig | AWS-LC's `libcrypto`, with Zig's standard library for hashes and the P-256 and P-384 key exchange |
+
+Both serve the same OpenSSL-compatible C interface, so no code changes with the
+choice. A consumer passes `.@"tls-backend" = .zig` next to `.profile`. The way
+back to `libssl` is a build with `-Dtls-backend=aws-lc`; nothing on disk depends
+on the engine. A ticket from one engine means a full handshake with the other,
+and so does every ticket after a restart.
+
+The Zig engine differs from `libssl` on purpose in these points:
+
+- It has TLS 1.3 and TLS 1.2 with ECDHE and AES-GCM or ChaCha20-Poly1305 only:
+  no CBC suites, static RSA, finite field Diffie-Hellman or renegotiation, and
+  no early data or session cache on the server, which resumes by ticket.
+- It resumes a TLS 1.2 session only with the extended master secret, and any
+  session only for the server name of the first connection. If the server now
+  requires a client certificate that the first connection did not show, it does
+  a full handshake.
+- It sends no ticket above 12 KiB, which a long client certificate chain can
+  reach. Such a client does a full handshake each time.
+- It ends a connection after more than 1000 KeyUpdate messages without data
+  between them. `libssl` has no limit.
+- It refuses a message that is too long or not due when its header arrives,
+  where `libssl` waits for the body, and some alerts and error reasons differ.
+
+On one core of a Xeon X5670 with an ECDSA P-256 certificate and
+AES-128-GCM, client and server together, medians of seven runs
+(`zig-tls-bench`, ReleaseSafe):
+
+| | `aws-lc` | `zig` |
+| --- | --- | --- |
+| TLS 1.3 full handshakes | 1081/s | 983/s |
+| TLS 1.3 resumed handshakes | 1486/s | 1316/s |
+| TLS 1.2 full handshakes | 1759/s | 1630/s |
+| TLS 1.2 resumed handshakes | 9660/s | 9910/s |
+| 16 KiB writes | 423 MiB/s | 419 MiB/s |
+
+[`oracle.json`](packages/tls/zig_tls/harness/oracle.json) lists every difference
+that the comparison of the two finds, and the `bogo-*.txt` files next to it those
+from AWS-LC's own protocol tests, each with a reason.
 
 ### Accepting TLS 1.2 clients
 
@@ -1054,4 +1179,4 @@ HTTP/1.1 over TCP and TLS, and multiplexed HTTP/2 over TLS.
 
 ## Third-party notices
 
-A `core` build contains only Zig code. The `tls`, `h2` and `full` profiles also link AWS-LC, and `full` adds ngtcp2, nghttp3 and sfparse. Binaries that link C code should ship its license texts. [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) says which profile links what and points at each text.
+A `core` build contains only Zig code. The `tls`, `h2` and `full` profiles also link AWS-LC, and `full` adds ngtcp2. Binaries that link C code should ship its license texts. [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) says which profile links what and points at each text.

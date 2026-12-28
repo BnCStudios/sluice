@@ -668,10 +668,17 @@ pub const Decompress = struct {
                     br.refill();
                     const block = &self.blocks[@backingInt(BlockKind.literal)];
                     if (block.left == 0) try switchBlock(fast, self, &br, .literal);
-                    const run: u32 = @intCast(@min(self.insert_left, block.left, if (fast) stop - position else 1));
                     const contexts = maps.literal_map[@as(usize, block.current) * 64 ..][0..64];
-                    const done = if (maps.single_code[block.current])
-                        try literalRun(fast, self, &br, codes + maps.literal_codes[contexts[0]], ring[position..][0..run])
+                    const single_code = maps.single_code[block.current];
+                    const code = codes + maps.literal_codes[contexts[0]];
+                    // A code with one symbol has no bits, so the run needs no input.
+                    const no_bits = single_code and code[0].bits == 0;
+                    const run: u32 = @intCast(@min(self.insert_left, block.left, if (fast or no_bits) stop - position else 1));
+                    const done = if (no_bits) blk: {
+                        @memset(ring[position..][0..run], @truncate(code[0].value));
+                        break :blk run;
+                    } else if (single_code)
+                        try literalRun(fast, self, &br, code, ring[position..][0..run])
                     else
                         try self.contextLiteralRun(fast, &br, contexts, maps.context_modes[block.current], position, run);
                     position += done;
