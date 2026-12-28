@@ -86,6 +86,17 @@ pub const MinTlsVersion = connection_mod.MinTlsVersion;
 /// One-call HTTP and HTTPS client for a URL; pure Zig in every profile.
 pub const fetch = fetch_mod.fetch;
 
+const http_connection = @import("http_connection.zig");
+/// One HTTP/2 or HTTP/1.1 connection for many requests; pure Zig in every
+/// profile.
+pub const HttpConnection = http_connection.HttpConnection;
+pub const HttpConnectionOptions = http_connection.Options;
+pub const Http2Options = http_connection.Http2Options;
+pub const HttpRequest = http_connection.Request;
+pub const HttpExchange = http_connection.Exchange;
+pub const HttpTicket = http_connection.Ticket;
+pub const HttpHead = http_connection.Head;
+
 pub const content_coding = @import("content_coding");
 const content_decoding = @import("content_decoding.zig");
 pub const ContentDecoding = content_decoding.ContentDecoding;
@@ -271,7 +282,7 @@ pub const BodyBlocks = struct {
 
     /// Takes over the body of `head`. See `ResponseHead.writeBodyTo` for the
     /// rules on buffers.
-    fn init(head: *ResponseHead, transport: Transport, scratch: []u8, limit: u64) !BodyBlocks {
+    pub fn init(head: *ResponseHead, transport: Transport, scratch: []u8, limit: u64) !BodyBlocks {
         if (head.body_started) return error.BodyAlreadyRead;
         head.body_started = true;
         try transport.checkActive();
@@ -1012,7 +1023,9 @@ test {
     _ = tls_transport;
     _ = tls_conn;
     _ = fetch_mod;
+    _ = http_connection;
     _ = @import("content_decoding_test.zig");
+    _ = @import("http_connection_test.zig");
     _ = @import("tls_conn_test.zig");
     _ = @import("fetch_test.zig");
     _ = @import("http_test.zig");
