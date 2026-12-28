@@ -40,6 +40,7 @@ import runpy
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 
@@ -140,6 +141,20 @@ def read_log(text):
     names = [ast.literal_eval(line.strip()) for line in listed.splitlines() if line.startswith("\t")]
     understood = sorted(names) == sorted(n for n, _ in failed) and len(names) == counts["FAIL"]
     return {"counts": counts, "once": len(passed), "failed": sorted(failed), "understood": understood}
+
+
+def replace(path, text):
+    """Whatever stops this, or another update at the same time, leaves a whole
+    file: the old one or a new one."""
+    handle, new = tempfile.mkstemp(prefix=os.path.basename(path) + ".", dir=os.path.dirname(os.path.abspath(path)))
+    try:
+        with open(handle, "w", newline="\n") as f:
+            f.write(text)
+        os.chmod(new, 0o644)
+        os.replace(new, path)
+    except BaseException:
+        os.unlink(new)
+        raise
 
 
 def broke_down(result):
@@ -304,11 +319,7 @@ if options.update:
             expected[r["key"]] = expectation(r, expected.get(r["key"], {}))
     # In the order of the scripts, so that changes stay where they are.
     expected = {key: expected[key] for key in keys if key in expected}
-    # Whatever stops this leaves the old file whole.
-    with open(options.expected + ".new", "w", newline="\n") as f:
-        json.dump(expected, f, indent=1)
-        f.write("\n")
-    os.replace(options.expected + ".new", options.expected)
+    replace(options.expected, json.dumps(expected, indent=1) + "\n")
 bad = sorted(expected.keys() - set(keys))
 for key in bad:
     print(f"WRONG {key}: not a script of the list")

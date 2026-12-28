@@ -6,6 +6,7 @@ usage: python3 -I selftest.py [zig-tls-shim]
 Needs bash, python3, timeout and openssl, and nothing to be built. With a shim
 it also plays a broken QUIC peer to it.
 """
+import ast
 import json
 import os
 import shutil
@@ -45,6 +46,44 @@ class Case(unittest.TestCase):
         for part in shows:
             self.assertIn(part, text)
         return text
+
+
+class Replace(Case):
+    """How both scripts write a list."""
+
+    def test_replace(self):
+        for script in "baseline.py", "tlsfuzzer.py":
+            with open(os.path.join(HERE, script)) as f:
+                source = f.read()
+            function, = [part for part in ast.parse(source).body if isinstance(part, ast.FunctionDef) and part.name == "replace"]
+            places = {"os": os, "tempfile": tempfile}
+            exec(ast.unparse(function), places)
+            replace, path = places["replace"], self.write("lists/list.txt", "old\n")
+
+            def content():
+                self.assertEqual(os.listdir(self.path("lists")), ["list.txt"])
+                with open(path) as f:
+                    return f.read()
+
+            with self.assertRaises(UnicodeEncodeError):
+                replace(path, "a" * 100000 + "\udc00")
+            self.assertEqual(content(), "old\n")
+            # A second, longer update while the first one is about to end.
+            plain = os.replace
+
+            def overtaken(new, old):
+                os.replace = plain
+                replace(path, "second\n" * 9)
+                with open(path) as f:
+                    self.assertEqual(f.read(), "second\n" * 9)
+                plain(new, old)
+
+            os.replace = overtaken
+            try:
+                replace(path, "first\n")
+            finally:
+                os.replace = plain
+            self.assertEqual(content(), "first\n")
 
 
 class Bogo(Case):
@@ -195,13 +234,6 @@ class Bogo(Case):
         with open(self.path("bogo-zig.txt")) as f:
             self.assertEqual(f.read(), "# A comment.\nSKIP A-New\nPASS A-One\nPASS B-One\n")
         self.bogo(False, {**self.GOOD, "B-One": "PASS"}, "--update", shows=["NO REASON"])
-
-    def test_update_replaces_the_list(self):
-        # The new list is written next to the old one, which does not work here.
-        os.mkdir(self.path("bogo-zig.txt.new"))
-        self.bogo(False, {**self.GOOD, "A-Two": "PASS"}, "--update", shows=["IsADirectoryError"])
-        with open(self.path("bogo-zig.txt")) as f:
-            self.assertEqual(f.read(), textwrap.dedent(self.LIST))
 
     def test_update_names_the_lists_that_include_it(self):
         self.assertNotIn("run these again", self.bogo(True, self.GOOD, "--update"))
@@ -379,11 +411,6 @@ class Tlsfuzzer(Case):
         self.assertEqual(self.updated()["a"]["failures"], [{"kind": "known", "reason": "?", "outcome": "AssertionError: other", "conversations": ["insecure renegotiation"]}])
         # A script that is no longer in the list leaves nothing behind.
         self.fuzz(True, self.PASSED, self.REFUSED, {**self.EXPECTED, "b": {"pass": 1}}, "--update")
-        self.assertEqual(self.updated(), self.EXPECTED)
-
-    def test_update_replaces_the_file(self):
-        os.mkdir(self.path("expected.json.new"))
-        self.fuzz(False, self.PASSED + ["two"], self.REFUSED, self.EXPECTED, "--update", shows=["IsADirectoryError"])
         self.assertEqual(self.updated(), self.EXPECTED)
 
     def test_update_keeps_what_broke_down(self):

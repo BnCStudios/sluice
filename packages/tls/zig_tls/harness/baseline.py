@@ -29,6 +29,7 @@ import json
 import os
 import re
 import sys
+import tempfile
 
 # Results that need no explanation.
 QUIET = ("PASS", "CONCEPTUAL", "SKIP", "DISABLED", "ABSENT")
@@ -75,6 +76,20 @@ def load(path):
     return head, base, {name: entry for name, entry in entries.items() if entry[0] != "ABSENT"}
 
 
+def replace(path, text):
+    """Whatever stops this, or another update at the same time, leaves a whole
+    file: the old one or a new one."""
+    handle, new = tempfile.mkstemp(prefix=os.path.basename(path) + ".", dir=os.path.dirname(os.path.abspath(path)))
+    try:
+        with open(handle, "w", newline="\n") as f:
+            f.write(text)
+        os.chmod(new, 0o644)
+        os.replace(new, path)
+    except BaseException:
+        os.unlink(new)
+        raise
+
+
 def save(path, actual, selected):
     """Writes the results of the selected tests; everything else stays."""
     head, base, old = load(path) if os.path.exists(path) else ([], {}, {})
@@ -86,14 +101,11 @@ def save(path, actual, selected):
         new[name] = (result, reason if known == result else "" if result in QUIET else "?")
     changed = {name: entry for name, entry in new.items() if base.get(name) != entry}
     changed.update({name: ("ABSENT", "") for name in base if name not in new})
-    # Whatever stops this leaves the old list whole.
-    with open(path + ".new", "w", newline="\n") as f:
-        for line in head:
-            f.write(line + "\n")
-        for name, (result, reason) in sorted(changed.items()):
-            result, _, how = result.partition(" ")
-            f.write(f"{result} {name}{how and ' ' + how}" + (f"  # {reason}" if reason else "") + "\n")
-    os.replace(path + ".new", path)
+    lines = list(head)
+    for name, (result, reason) in sorted(changed.items()):
+        result, _, how = result.partition(" ")
+        lines.append(f"{result} {name}{how and ' ' + how}" + (f"  # {reason}" if reason else ""))
+    replace(path, "".join(line + "\n" for line in lines))
 
 
 def including(path):
