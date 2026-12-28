@@ -184,13 +184,13 @@ fn one(trace: *Trace, files: *const Files, version: Version, when: When, style: 
             current_policy = &change.to;
         },
     };
-    var pair: Pair = undefined;
-    pair.init(client_ctx, if (when == .between and style == .another_context) second else entry, version);
-    defer pair.deinit();
     // The engine borrows the session, so it must outlive the connection.
     const offered = session;
     session = null;
     defer c.SSL_SESSION_free(offered);
+    var pair: Pair = undefined;
+    pair.init(client_ctx, if (when == .between and style == .another_context) second else entry, version);
+    defer pair.deinit();
     if (when.resumes()) {
         if (offered) |s| oracle.check(c.SSL_set_session(pair.client.ssl, s)) else trace.line("nothing to resume", .{});
     }

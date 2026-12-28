@@ -39,7 +39,25 @@ os.makedirs(certificates, exist_ok=True)
 LIST = os.path.join(os.path.dirname(os.path.abspath(__file__)), "oracle.json")
 # Fewer cases than this mean that a suite did not run.
 FEWEST = {"io": 1700, "swap": 1000, "select": 700, "x509": 400, "quic": 80}
+# Certificates that are refused before anybody judges them, and what shows it.
+UNSENT = {"ed25519": "{} handshake -1 SSL NO_COMMON_SIGNATURE_ALGORITHMS", "usage-agreement": "cannot be used: KEY_USAGE_BIT_INCORRECT"}
 problems = []
+
+
+def verdict_in(case, seen):
+    """None if the case ended without a verdict on the certificate."""
+    _, role, _, name = case.split("/")
+    judge = "client" if role == "server" else "server"
+    if "accepted" in seen:
+        return "accepted" if f"{judge} handshake 1" in seen else None
+    refusals = {f"{judge} handshake -1 SSL {reason}" for reason in ("CERTIFICATE_VERIFY_FAILED", "KEY_USAGE_BIT_INCORRECT")}
+    refusals.add(UNSENT.get(name, "").format(role))
+    return "refused" if refusals.intersection(seen) else None
+
+
+def corpus():
+    with open(os.path.join(certificates, "corpus.tsv")) as f:
+        return [line.rstrip("\n").split("\t") for line in f]
 
 
 def trace(name, peer):
@@ -65,6 +83,12 @@ def trace(name, peer):
             problems.append(f"{name}: {case} delivers wrong bytes")
         if {"client handshake 1", "server handshake 1"} <= set(seen) and any(line.startswith("secrets ") and "false" in line for line in seen):
             problems.append(f"{name}: {case} gives the two sides different secrets")
+        if case.startswith("x509/") and not verdict_in(case, seen):
+            problems.append(f"{name}: {case} has no verdict: {seen}")
+    chains = {f"x509/{role}/{version}/{row[0]}" for role in ("server", "client") for version in ("tls12", "tls13") for row in corpus()}
+    missing = {case for case in chains if options.only in case}.difference(cases)
+    if missing:
+        problems.append(f"{name}: {len(missing)} chains not judged: {sorted(missing)[:4]}")
     return cases
 
 
@@ -102,10 +126,8 @@ def openssl_verdicts():
             problems.append(f"openssl: no verdict on {role}/{name}: exit {done.returncode}: {done.stderr.strip()[-300:]}")
         return f"x509/{role}/{name}", verdict
 
-    with open(os.path.join(certificates, "corpus.tsv")) as f:
-        rows = [line.rstrip("\n").split("\t") for line in f]
     with concurrent.futures.ThreadPoolExecutor(4) as pool:
-        return dict(pool.map(judge, [(role, *row) for role in ("server", "client") for row in rows]))
+        return dict(pool.map(judge, [(role, *row) for role in ("server", "client") for row in corpus()]))
 
 
 subprocess.run([options.corpus, "make", certificates], check=True)
@@ -131,8 +153,8 @@ for judge, verdicts in (("go", go_verdicts()), ("openssl", openssl_verdicts())):
         if seen is None:
             continue
         compared += 1
-        ours = "accepted" if "accepted" in seen else "refused"
-        if verdict and ours != verdict:
+        ours = verdict_in(tls13(name), seen)
+        if ours and verdict and ours != verdict:
             found[judge][name] = ["-" + ours, "+" + verdict]
     if compared != sum(name.startswith("x509/") and "/tls13/" in name for name in reference):
         problems.append(f"{judge} judged {compared} chains")
