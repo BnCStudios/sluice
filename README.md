@@ -251,7 +251,8 @@ of them on top of each other. It is off by default.
   such as `max_output_bytes`. Decoding also fails above 1000 times the received
   size once the output exceeds 1 MiB (`ContentExpansionTooLarge`), and for windows above 8 MiB with `zstd` (RFC 9659)
   or 16 MiB with `br` (`ContentWindowTooLarge`). `content_coding.Options` changes
-  these limits.
+  these limits. `gzip` and `deflate` need 32 KiB, so a `max_window_bytes` below
+  that refuses both.
 - Checksums and sizes are verified. Damaged bodies fail with `ContentTruncated`,
   `ContentCorrupt` or `ContentChecksumMismatch`, and data after the end with
   `ContentTrailingData` unless `trailing_data = .ignore`. A `response_sink` may have

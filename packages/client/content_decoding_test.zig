@@ -282,6 +282,7 @@ test "body limits apply before and after decoding" {
         // The body as sent is one byte too long.
         .{ .{ .max_body_bytes = zeros_gz.len - 1 }, 5 << 20, error.PayloadTooLarge },
         .{ .{}, 5 << 20, error.ContentExpansionTooLarge },
+        .{ .{ .content_decoding = .{ .max_window_bytes = (32 << 10) - 1 } }, 5 << 20, error.ContentWindowTooLarge },
     }) |case| for ([_]Framing{ .fixed, .chunked }) |framing| {
         var origin: Origin = undefined;
         try origin.start("200 OK", "Content-Encoding: gzip\r\n", zeros_gz, framing);

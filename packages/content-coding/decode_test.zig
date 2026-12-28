@@ -339,6 +339,30 @@ test "window limits" {
     try expectFailure(error.WindowLimitExceeded, vector("hello.br"), &.{.br}, .{ .max_window_bytes = 0 });
 }
 
+test "gzip and deflate need a window of 32 KiB, whatever a zlib header declares" {
+    try testing.expectEqual(32 * 1024, content_coding.deflate_window_bytes);
+    // The same data with a declared window of 256 bytes.
+    var small = vector("hello.zlib").*;
+    small[0] = 0x08;
+    small[1] = 0x1d;
+    for ([_]struct { []const u8, Coding }{
+        .{ vector("hello.gz"), .gzip },
+        .{ vector("hello.zlib"), .deflate },
+        .{ &small, .deflate },
+        .{ vector("hello.raw"), .deflate },
+    }) |case| {
+        try expectDecoded(hello, case[0], &.{case[1]}, .{});
+        try expectDecoded(hello, case[0], &.{case[1]}, .{ .max_window_bytes = 32 * 1024 });
+        for ([_]u32{ 32 * 1024 - 1, 256, 0 }) |limit| {
+            try expectFailure(error.WindowLimitExceeded, case[0], &.{case[1]}, .{ .max_window_bytes = limit });
+        }
+        // An empty body needs no window.
+        try expectDecoded("", "", &.{case[1]}, .{ .max_window_bytes = 0 });
+    }
+    // The limit holds for every coding of a body.
+    try expectFailure(error.WindowLimitExceeded, vector("zeros.gz.gz"), &.{ .gzip, .gzip }, .{ .max_window_bytes = 32 * 1024 - 1 });
+}
+
 test "memory follows the output and not the declared window" {
     var buffer: [512 * 1024]u8 = undefined;
     var fixed: std.heap.BufferFirstAllocator = .init(&buffer, testing.failing_allocator);

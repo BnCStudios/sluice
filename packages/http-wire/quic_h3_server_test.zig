@@ -1392,3 +1392,81 @@ test "HTTP/3 rejects IPv6 sockets before IPv4-only Retry or peer admission" {
     const drain = std.atomic.Value(bool).init(true);
     try std.testing.expectError(error.AddressFamilyUnsupported, serveH3WithSource(io, &sock, .{ .fixed = ctx }, .health, null, .{ .draining = &drain }));
 }
+
+/// An `Io` whose sends fail once a request has been answered.
+const DeadUplink = struct {
+    var answered: std.atomic.Value(bool) = .init(false);
+    var failed_sends: std.atomic.Value(u32) = .init(0);
+    var returned: std.atomic.Value(bool) = .init(false);
+    var vtable: std.Io.VTable = undefined;
+
+    fn start() std.Io {
+        answered.store(false, .release);
+        failed_sends.store(0, .release);
+        returned.store(false, .release);
+        vtable = std.testing.io.vtable.*;
+        vtable.operate = operate;
+        return .{ .userdata = std.testing.io.userdata, .vtable = &vtable };
+    }
+
+    fn operate(userdata: ?*anyopaque, operation: std.Io.Operation) std.Io.Cancelable!std.Io.Operation.Result {
+        if (operation == .net_send and answered.load(.acquire)) {
+            _ = failed_sends.fetchAdd(1, .acq_rel);
+            return .{ .net_send = .{ error.NetworkDown, 0 } };
+        }
+        return std.testing.io.vtable.operate(userdata, operation);
+    }
+
+    fn answer(_: ?*anyopaque, _: H3Request, status: *[8]u8, body: []u8) H3DispatchResult {
+        answered.store(true, .release);
+        status[0..3].* = "200".*;
+        body[0..2].* = "ok".*;
+        return .{ .status_len = 3, .body_len = 2 };
+    }
+
+    fn serve(io: std.Io, sock: *const @import("core_io").os_driver.UdpSocket, ctx: *anyopaque) !void {
+        defer returned.store(true, .release);
+        // The deadline of the exchange must not be what ends it.
+        try serveH3WithSource(io, sock, .{ .fixed = ctx }, .{ .request = answer }, null, .{
+            .max_exchanges = 1,
+            .exchange_timeout_ns = 60 * std.time.ns_per_s,
+        });
+    }
+};
+
+test "an exchange whose response cannot be sent counts toward max_exchanges" {
+    if (!build_options.enable_quic) return error.SkipZigTest;
+    const core_io = @import("core_io");
+    const io = std.testing.io;
+
+    const srv_ctx = try initH3ServerContext();
+    defer deinitH3ServerContext(srv_ctx);
+    const self_signed = try generateSelfSignedP256();
+    defer c.X509_free(self_signed.cert);
+    defer c.EVP_PKEY_free(self_signed.pkey);
+    const ssl_ctx: *c.SSL_CTX = @ptrCast(@alignCast(srv_ctx));
+    try std.testing.expectEqual(@as(c_int, 1), c.SSL_CTX_use_certificate(ssl_ctx, self_signed.cert));
+    try std.testing.expectEqual(@as(c_int, 1), c.SSL_CTX_use_PrivateKey(ssl_ctx, self_signed.pkey));
+
+    var srv_sock = try core_io.os_driver.UdpSocket.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 });
+    defer srv_sock.close(io);
+    var server_task = try io.concurrent(DeadUplink.serve, .{ DeadUplink.start(), &srv_sock, srv_ctx });
+    defer server_task.cancel(io) catch {};
+
+    // The client hears nothing after its request and is still waiting when the
+    // server returns.
+    var client_task = try io.concurrent(h3GetWithOptions, .{ io, srv_sock.bound_addr.port, "/", H3ClientOptions{
+        .verify_peer = false,
+        .insecure_skip_verify = true,
+        .timeout_ms = 30_000,
+    } });
+    defer _ = client_task.cancel(io) catch {};
+    for (0..1000) |_| {
+        if (DeadUplink.returned.load(.acquire)) break;
+        try io.sleep(.fromMilliseconds(10), .awake);
+    }
+    try std.testing.expect(DeadUplink.answered.load(.acquire));
+    try std.testing.expect(DeadUplink.failed_sends.load(.acquire) != 0);
+    try std.testing.expect(DeadUplink.returned.load(.acquire));
+    try server_task.await(io);
+}
