@@ -81,7 +81,6 @@ def check_manifest(name, cases, manifest):
     """The cases have to be there, get as far as they claim, and end as they
     should, on each backend for itself."""
     due = {case for case in spelled(manifest["cases"]) if options.only in case}
-    due |= {case for case in chains() if options.only in case}
     for what, some in ("did not run", due - cases.keys()), ("are not in the manifest", cases.keys() - due):
         if some:
             problems.append(f"{name}: {len(some)} cases {what}: {sorted(some)[:4]}")
@@ -108,7 +107,8 @@ def check_manifest(name, cases, manifest):
             if failed or (not updates and "/fixed/" in case):
                 problems.append(f"{name}: {case} did not update its keys: {failed[:1]}")
     for prefix in rekeys:
-        some = [seen for case, seen in cases.items() if case.startswith(prefix)]
+        # One case alone may do without, since they pick what they do at random.
+        some = [seen for case, seen in cases.items() if case.startswith(prefix) and options.only in prefix]
         if some and not any("rekey" in line for seen in some for line in seen):
             problems.append(f"{name}: no case of {prefix} updated any keys")
 
@@ -116,10 +116,6 @@ def check_manifest(name, cases, manifest):
 def corpus():
     with open(os.path.join(certificates, "corpus.tsv")) as f:
         return [line.rstrip("\n").split("\t") for line in f]
-
-
-def chains():
-    return {f"x509/{role}/{version}/{row[0]}" for role in ("server", "client") for version in ("tls12", "tls13") for row in corpus()}
 
 
 def trace(name, peer):

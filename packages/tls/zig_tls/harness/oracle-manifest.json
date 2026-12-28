@@ -1,5 +1,5 @@
 {
-  "about": "What oracle.py must see on both backends, written by hand and not taken from oracle.zig. 'cases' are all cases but the certificate chains, which come from the corpus: {a,b} stands for either and {0-39} for each number. 'ends' has what the last lines of a case must begin with, one line of each kind. 'obtains' are the cases whose first connection must bring a session if it succeeds on both sides. 'rekeys' are the cases in which every SSL_key_update must succeed, and where at least one runs.",
+  "about": "What oracle.py must see on both backends, written by hand and not taken from oracle.zig. 'cases' are all cases, with x509/ for the certificate chains of oracle_corpus.go: {a,b} stands for either and {0-39} for each number. 'ends' has what the last lines of a case must begin with, one line of each kind. 'obtains' are the cases whose first connection must bring a session if it succeeds on both sides. 'rekeys' are the cases in which every SSL_key_update must succeed, and where at least one runs.",
   "cases": [
     "io/{tls12,tls13}/{client,server}/{close,damage}/{plain,partial,moving,partial_moving}/{0-39}",
     "io/tls13/{client,server}/rekey/{plain,partial,moving,partial_moving}/{0-39}",
@@ -19,7 +19,21 @@
     "quic/{full,full-byte-by-byte,full-in-pieces,parameters-early,retry,resumed,resumed-byte-by-byte,resumed-retry}",
     "quic/client-certificate{,-resumed,-retry,-refused,-missing,-optional}",
     "quic/{server-certificate-refused,no-common-protocol,no-client-parameters,no-server-parameters}",
-    "quic/{client,server}/{start,handshake,connected}/{initial_level,early_level,handshake_level,application_level,unknown_message,key_update,finished_again,long_message,long_flight,longest_flight,leftover}"
+    "quic/{client,server}/{start,handshake,connected}/{initial_level,early_level,handshake_level,application_level,unknown_message,key_update,finished_again,long_message,long_flight,longest_flight,leftover}",
+    "x509/{server,client}/{tls12,tls13}/{good,good-intermediate,good-rsa,good-p384}",
+    "x509/{server,client}/{tls12,tls13}/{name-other,name-second,name-upper-case,name-asked-in-upper-case,name-parent,name-child,name-prefix,name-final-dot,name-with-nul,name-with-space,name-empty,name-in-email-only,name-in-uri-only,name-in-subject-only,name-in-subject-beside-another,name-in-subject-beside-address}",
+    "x509/{server,client}/{tls12,tls13}/{address,address-other,address-v6,address-v6-other,address-as-name,address-in-subject,address-for-name,address-short,address-asked-in-brackets}",
+    "x509/{server,client}/{tls12,tls13}/{wildcard,wildcard-two-labels,wildcard-parent,wildcard-partial-front,wildcard-partial-back,wildcard-partial-middle,wildcard-second-label,wildcard-double,wildcard-top-level,wildcard-alone,wildcard-idna-label,wildcard-idna-partial,wildcard-for-address,wildcard-in-subject,wildcard-underscore}",
+    "x509/{server,client}/{tls12,tls13}/{purpose-server,purpose-client,purpose-any,purpose-none,purpose-code-signing,purpose-intermediate-server,purpose-intermediate-client,purpose-intermediate-any}",
+    "x509/{server,client}/{tls12,tls13}/{usage-absent,usage-encipherment-rsa,usage-agreement,usage-signs-certificates-rsa,usage-intermediate}",
+    "x509/{server,client}/{tls12,tls13}/{time-expired,time-early,time-expired-and-other-name,time-intermediate-expired,time-root-expired,time-intermediate-early,time-root-early}",
+    "x509/{server,client}/{tls12,tls13}/{names-permitted,names-permitted-itself,names-permitted-other,names-permitted-look-alike,names-permitted-one-of-two,names-permitted-wildcard,names-permitted-wildcard-above,names-permitted-upper-case,names-permitted-dot,names-permitted-subject-only,names-excluded,names-excluded-other,names-excluded-unasked,names-excluded-wildcard-below,names-permitted-address,names-permitted-other-address,names-excluded-address,names-permitted-address-leaves-names,names-permitted-by-root}",
+    "x509/{server,client}/{tls12,tls13}/{chain-missing-intermediate,chain-missing-upper,chain-missing-lower,chain-three,chain-swapped,chain-with-root,chain-with-stranger,chain-leaf-twice,chain-intermediate-trusted,chain-wrong-root,chain-wrong-root-sent,chain-root-of-same-name,chain-root-of-same-name-without-ids}",
+    "x509/{server,client}/{tls12,tls13}/{self-signed,self-signed-trusted}",
+    "x509/{server,client}/{tls12,tls13}/{path-length,path-length-exceeded}",
+    "x509/{server,client}/{tls12,tls13}/{issuer-is-a-leaf,issuer-without-constraints}",
+    "x509/{server,client}/{tls12,tls13}/{unknown-extension,unknown-critical-extension,unknown-critical-extension-intermediate}",
+    "x509/{server,client}/{tls12,tls13}/{ed25519,leaf-is-a-ca,signature-wrong}"
   ],
   "ends": [
     {

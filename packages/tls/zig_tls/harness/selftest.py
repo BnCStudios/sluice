@@ -369,18 +369,18 @@ class Tlsfuzzer(Case):
         log += "".join(f"{name} ...\nError encountered\nError while processing\nTraceback (most recent call last):\n  File \"x\", line 1\n    raise\n{error}\n\n" for name, error in failed.items())
         log += f"Test end\nTOTAL: 9\nSKIP: {skipped}\nPASS: {len(passed)}\nXFAIL: 0\nFAIL: {len(failed) if fail_count is None else fail_count}\nXPASS: 0\n"
         log += "FAILED:\n\t" + "\n\t".join(map(repr, failed)) + "\n" if failed else ""
-        self.write("scripts/test-a.py", f"import os, sys, time\nprint({log!r}, flush=True)\n{end}\nsys.exit({int(bool(failed)) if status is None else status})\n")
+        self.write("checkout/scripts/test-a.py", f"import os, sys, time\nprint({log!r}, flush=True)\n{end}\nsys.exit({int(bool(failed)) if status is None else status})\n")
         self.write("list.json", json.dumps({"scripts": {}, "required": required or {}, "groups": [{"server": [], "tests": [["test-a.py", *arguments]]}]}))
         self.write("expected.json", json.dumps(expected))
         self.git("init", "-q")
         self.git("add", "scripts")
         self.git("commit", "-q", "--allow-empty", "-m", "x")
-        return self.run_script(good, sys.executable, "-I", os.path.join(HERE, "tlsfuzzer.py"), self.dir, sys.executable, "peer", "out",
+        return self.run_script(good, sys.executable, "-I", os.path.join(HERE, "tlsfuzzer.py"), self.path("checkout"), sys.executable, "peer", "out",
                                "--list", "list.json", "--expected", "expected.json", "--commit", commit or self.git("rev-parse", "HEAD"), *flags, shows=shows)
 
     def git(self, *arguments):
         done = subprocess.run(["git", "-c", "user.name=x", "-c", "user.email=x", "-c", "commit.gpgsign=false", *arguments],
-                              cwd=self.dir, check=True, capture_output=True, text=True)
+                              cwd=self.path("checkout"), check=True, capture_output=True, text=True)
         return done.stdout.strip()
 
     def variant(self, **changes):
@@ -436,12 +436,20 @@ class Tlsfuzzer(Case):
     def test_checkout(self):
         self.fuzz(False, commit="0" * 40, shows=["the tlsfuzzer checkout is ", "not " + "0" * 40])
         self.fuzz(True)
-        command = [sys.executable, "-I", os.path.join(HERE, "tlsfuzzer.py"), self.dir, sys.executable, "peer", "out", "--list", "list.json", "--expected", "expected.json"]
+        command = [sys.executable, "-I", os.path.join(HERE, "tlsfuzzer.py"), self.path("checkout"), sys.executable, "peer", "out", "--list", "list.json", "--expected", "expected.json"]
         self.run_script(False, *command, shows=["not 51aad6e9ae42f5b045fa9b76129fe0746631784d"])
-        with open(self.path("scripts/test-a.py"), "a") as f:
+        with open(self.path("checkout/scripts/test-a.py"), "a") as f:
             f.write("# changed\n")
         self.run_script(False, *command, "--commit", self.git("rev-parse", "HEAD"), shows=["the tlsfuzzer checkout has changes"])
-        shutil.rmtree(self.path(".git"))
+        self.git("checkout", "-q", ".")
+        self.run_script(True, *command, "--commit", self.git("rev-parse", "HEAD"))
+        self.write("checkout/tlsfuzzer/__pycache__/a.pyc", "")
+        self.run_script(True, *command, "--commit", self.git("rev-parse", "HEAD"))
+        for ignored in "", "json.py\n":
+            self.write("checkout/.git/info/exclude", ignored)
+            self.write("checkout/json.py", "")
+            self.run_script(False, *command, "--commit", self.git("rev-parse", "HEAD"), shows=["the tlsfuzzer checkout has changes", "json.py"])
+        shutil.rmtree(self.path("checkout/.git"))
         self.run_script(False, *command, shows=["is not a checkout that can be verified"])
 
     def test_repeats(self):
@@ -551,7 +559,7 @@ class Tlsfuzzer(Case):
         self.fuzz(True)
         script = shutil.copy(os.path.join(HERE, "tlsfuzzer.py"), self.dir)
         shutil.copy(self.path("expected.json"), self.path("tlsfuzzer-expected.json"))
-        command = [sys.executable, "-I", script, self.dir, sys.executable, "peer", "out", "--list", "list.json", "--commit", self.git("rev-parse", "HEAD")]
+        command = [sys.executable, "-I", script, self.path("checkout"), sys.executable, "peer", "out", "--list", "list.json", "--commit", self.git("rev-parse", "HEAD")]
         self.run_script(True, *command)
         self.run_script(False, *command, "--update", shows=["needs an --expected of your own"])
 
@@ -559,6 +567,8 @@ class Tlsfuzzer(Case):
         self.fuzz(False, [], {}, self.EXPECTED, "--update", shows=["the script broke down"])
         self.assertEqual(self.updated(), self.EXPECTED)
         self.fuzz(False, self.PASSED[:1], {}, self.EXPECTED, "--update", end="os.kill(os.getpid(), 9)", shows=["the script broke down"])
+        self.assertEqual(self.updated(), self.EXPECTED)
+        self.fuzz(False, ["sanity", "sanity", "two"], self.REFUSED, self.EXPECTED, "--update", skipped=1, shows=["1 conversations skipped"])
         self.assertEqual(self.updated(), self.EXPECTED)
 
     def test_no_expectation(self):
@@ -573,7 +583,7 @@ class Oracle(Case):
     """oracle.py with two peers that print prepared traces."""
 
     MANIFEST = {
-        "cases": ["io/{tls12,tls13}/{0-1}", "io/rekey/a", "swap/resumed"],
+        "cases": ["io/{tls12,tls13}/{0-1}", "io/rekey/a", "swap/resumed", "x509/{server,client}/{tls12,tls13}/good"],
         "ends": [{"cases": ["swap/resumed"], "lines": ["again, with a session: true", "client handshake 1", "client peer=server-one verdict=0 resumed=1"]}],
         "obtains": ["swap/"], "rekeys": ["io/rekey/"],
     }
@@ -635,6 +645,11 @@ class Oracle(Case):
         self.oracle(False, self.changed("io/rekey/a", "1 rekey 0 -> 1 pending=0", "2 peer rekeys 1 -> 0 SSL X"), shows=["zig: io/rekey/a did not update its keys"])
         self.oracle(False, self.changed("io/rekey/a", "1 rekey 0 -> -1 SSL X pending=0"), shows=["io/rekey/a did not update its keys"])
         self.oracle(False, self.changed("io/rekey/a", "a"), shows=["no case of io/rekey/ updated any keys"])
+
+    def test_one_random_case_may_do_without_an_update(self):
+        cases = {"io/rekey/a": ["a"]}
+        self.oracle(True, cases, None, "--only", "rekey/a")
+        self.oracle(False, cases, None, "--only", "rekey/", shows=["no case of io/rekey/ updated any keys"])
 
     def test_difference(self):
         self.oracle(False, self.GOOD, self.changed("io/tls12/0", "b"), shows=["zig: io/tls12/0 differs"])

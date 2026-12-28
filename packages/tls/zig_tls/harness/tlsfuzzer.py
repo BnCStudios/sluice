@@ -316,8 +316,10 @@ if os.path.realpath(git("rev-parse", "--show-toplevel")) != os.path.realpath(sou
     sys.exit(f"{source} is not the top of a checkout")
 if (commit := git("rev-parse", "HEAD")) != options.commit:
     sys.exit(f"the tlsfuzzer checkout is {commit}, not {options.commit}")
-if changed := git("status", "--porcelain", "--untracked-files=no"):
-    sys.exit(f"the tlsfuzzer checkout has changes:\n{changed}")
+# Its scripts import from there, so files that git does not know count too.
+changed = [line for line in git("status", "--porcelain", "--untracked-files=all", "--ignored").splitlines() if not re.fullmatch(r"(?:!!|\?\?) (.*/)?__pycache__/(.*)", line)]
+if changed:
+    sys.exit("the tlsfuzzer checkout has changes:\n" + "\n".join(changed))
 out = os.path.abspath(options.out)
 os.makedirs(out, exist_ok=True)
 with open(options.list) as f:
@@ -408,7 +410,7 @@ for group in groups:
 if options.update:
     for r in results:
         refusals = required.get(r["key"], [])
-        if not broke_down(r) and not lost_refusals(r, refusals):
+        if not broke_down(r) and not lost_refusals(r, refusals) and not wrong_skips(r):
             expected[r["key"]] = expectation(r, expected.get(r["key"], {}), refusals)
     # In the order of the scripts, so that changes stay where they are.
     for key in sorted(expected.keys() - set(keys)):

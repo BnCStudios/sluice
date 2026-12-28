@@ -112,7 +112,8 @@ const Pair = struct {
 };
 
 pub export fn main(argc: c_int, argv: [*]const [*:0]const u8) c_int {
-    const mib = if (argc > 1) std.fmt.parseInt(usize, std.mem.span(argv[1]), 10) catch 256 else 256;
+    // At least one, since the tickets of TLS 1.3 come with the data.
+    const mib = if (argc > 1) @max(1, std.fmt.parseInt(usize, std.mem.span(argv[1]), 10) catch 256) else 256;
     std.debug.print("AES in hardware: {}\n", .{c.EVP_has_aes_hardware() == 1});
     var block: [16384]u8 = @splat(0x5a);
     const handshakes = if (argc > 2) @max(1, std.fmt.parseInt(usize, std.mem.span(argv[2]), 10) catch 100) else 100;
