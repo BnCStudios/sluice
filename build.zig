@@ -981,7 +981,7 @@ pub fn build(b: *std.Build) !void {
     }
     if (test_filters.len != 0) test_step.dependOn(&run_filtered_tests.step);
 
-    const audit_step = b.step("audit", "Check formatting, boundary invariants, package tests, and cross-compile Windows and mobile PIC client targets");
+    const audit_step = b.step("audit", "Check formatting, boundary invariants, package tests, a downstream consumer, and cross-compile Windows and mobile PIC client targets");
     const fmt_check = b.addFmt(.{
         .paths = &.{ b.path("build.zig"), b.path("build.zig.zon"), b.path("packages"), b.path("cmd"), b.path("examples"), b.path("tools"), b.path("vendor") },
         .exclude_paths = try exampleOutputs(b),
@@ -1012,6 +1012,17 @@ pub fn build(b: *std.Build) !void {
     audit_map_step.dependOn(&run_audit_map.step);
     audit_step.dependOn(audit_boundaries_step);
     audit_step.dependOn(test_step);
+    // A separate package that depends on this one by path, built by its own `zig build`.
+    const consumer_smoke = std.Build.Step.Run.create(b, "test examples/consumer_smoke");
+    consumer_smoke.addFileArg(.zig_exe);
+    consumer_smoke.addArgs(&.{ "build", "test", "-j2", "--cache-dir" });
+    // Kept out of examples/, which fmt-check may be reading at the same time.
+    consumer_smoke.addDirectoryArg(std.Build.LazyPath.cache_root.path(b, "consumer_smoke"));
+    consumer_smoke.setCwd(b.path("examples/consumer_smoke"));
+    consumer_smoke.has_side_effects = true;
+    const consumer_smoke_step = b.step("consumer-smoke", "Test examples/consumer_smoke, a downstream package that uses the default profile");
+    consumer_smoke_step.dependOn(&consumer_smoke.step);
+    audit_step.dependOn(consumer_smoke_step);
     const windows = b.resolveTargetQuery(.{ .cpu_arch = .x86_64, .os_tag = .windows });
     const core_cross_options = b.addOptions();
     addProtocolOptions(core_cross_options, false, false, false, false);
@@ -1551,7 +1562,8 @@ fn buildNgtcp2(
             "lib/ngtcp2_version.c",
             "lib/ngtcp2_wf.c",
         },
-        .flags = &.{ "-std=c11", "-fno-sanitize=undefined" },
+        // Zig passes clang an argument it does not use when targeting Windows.
+        .flags = &.{ "-std=c11", "-Werror", "-Wno-error=unused-command-line-argument", "-fno-sanitize=undefined" },
     });
     mod.linkLibrary(libssl);
     mod.linkLibrary(libcrypto);
