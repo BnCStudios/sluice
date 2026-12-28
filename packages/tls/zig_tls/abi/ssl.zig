@@ -578,8 +578,8 @@ pub const Ssl = struct {
                 errors.put(c.SSL_R_CERTIFICATE_VERIFY_FAILED);
                 return false;
             }
-            if (info.peer_chain.len != 0) ssl.keepPeer(info.peer_chain[0]) catch {
-                errors.put(c.ERR_R_INTERNAL_ERROR);
+            if (info.peer_chain.len != 0) ssl.keepPeer(info.peer_chain[0]) catch |err| {
+                if (c.ERR_peek_error() == 0) errors.put(errors.reasonFor(err, null));
                 return false;
             };
             ssl.verify_result = ssl.ticket_verify_result;

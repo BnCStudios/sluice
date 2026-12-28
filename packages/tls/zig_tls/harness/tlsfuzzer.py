@@ -321,6 +321,8 @@ changed = [line for line in git("status", "--porcelain", "--untracked-files=all"
 if changed:
     sys.exit("the tlsfuzzer checkout has changes:\n" + "\n".join(changed))
 out = os.path.abspath(options.out)
+if os.path.commonpath([os.path.realpath(out), os.path.realpath(source)]) == os.path.realpath(source):
+    sys.exit("the out dir is inside the tlsfuzzer checkout, which has to stay as it is")
 os.makedirs(out, exist_ok=True)
 with open(options.list) as f:
     lists = json.load(f)

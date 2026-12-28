@@ -379,7 +379,7 @@ class Tlsfuzzer(Case):
                                "--list", "list.json", "--expected", "expected.json", "--commit", commit or self.git("rev-parse", "HEAD"), *flags, shows=shows)
 
     def git(self, *arguments):
-        done = subprocess.run(["git", "-c", "user.name=x", "-c", "user.email=x", "-c", "commit.gpgsign=false", *arguments],
+        done = subprocess.run(["git", "-c", "user.name=x", "-c", "user.email=x", "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null", *arguments],
                               cwd=self.path("checkout"), check=True, capture_output=True, text=True)
         return done.stdout.strip()
 
@@ -449,6 +449,9 @@ class Tlsfuzzer(Case):
             self.write("checkout/.git/info/exclude", ignored)
             self.write("checkout/json.py", "")
             self.run_script(False, *command, "--commit", self.git("rev-parse", "HEAD"), shows=["the tlsfuzzer checkout has changes", "json.py"])
+            os.remove(self.path("checkout/json.py"))
+        inside = [self.path("checkout/out") if part == "out" else part for part in command]
+        self.run_script(False, *inside, "--commit", self.git("rev-parse", "HEAD"), shows=["the out dir is inside the tlsfuzzer checkout"])
         shutil.rmtree(self.path("checkout/.git"))
         self.run_script(False, *command, shows=["is not a checkout that can be verified"])
 
@@ -687,15 +690,16 @@ class Interop(Case):
 
     def test_openssl_status(self):
         """OpenSSL's client can show everything that a case looks for and still fail."""
-        self.write("openssl", """\
-            #!/bin/sh
-            [ "$1" = s_client ] || exit 0
-            echo "New, TLS Reused, TLS Verify return code: 0 (ok) $(printf %0100000d | tr 0 z)"
-            exit 1
-            """, 0o755)
         self.write("peer", "#!/bin/sh\necho listening on 1; exec sleep 60\n", 0o755)
-        self.run_script(False, sys.executable, "-I", os.path.join(HERE, "interop.py"), "peer", "gopeer", "out", "--openssl", self.path("openssl"),
-                        "--only", "resumption-openssl-client", shows=["0 pass, 2 fail"])
+        for status, total in (0, "2 pass, 0 fail"), (1, "0 pass, 2 fail"):
+            self.write("openssl", f"""\
+                #!/bin/sh
+                [ "$1" = s_client ] || exit 0
+                printf 'zzz\\nNew, TLS\\nReused, TLS\\n'
+                exit {status}
+                """, 0o755)
+            self.run_script(status == 0, sys.executable, "-I", os.path.join(HERE, "interop.py"), "peer", "gopeer", "out", "--openssl", self.path("openssl"),
+                            "--only", "resumption-openssl-client", shows=[total])
 
     def test_crashes(self):
         self.interop(True, "client(['sh', '-c', 'exit 1'])")
