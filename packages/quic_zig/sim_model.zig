@@ -336,6 +336,7 @@ pub const Endpoint = struct {
             .meta = meta,
         });
         if (eliciting) {
+            self.recovery.onElicitingDatagramSent();
             self.in_flight_sent += 1;
             if (!exempt and self.recovery.bytes_in_flight > self.recovery.congestion.window) return error.WindowExceeded;
         }

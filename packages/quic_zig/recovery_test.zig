@@ -78,6 +78,7 @@ const Harness = struct {
 
     fn send(self: *Harness, space: Space, pn: u64, at: u64) !void {
         try self.r.onPacketSent(space, packet(pn, at));
+        self.r.onElicitingDatagramSent();
         self.r.checkInvariants();
     }
 
@@ -452,6 +453,27 @@ test "a probe passes a full window and an exhausted pacer" {
     try t.expectEqual(1200, h.r.sendAllowance(at).bytes);
     try h.send(.application, 11, at);
     try t.expectEqual(0, h.r.sendAllowance(at).bytes);
+    try t.expectEqual(14_400, h.r.bytes_in_flight);
+}
+
+test "a probe of several packets in one datagram uses up one of two" {
+    var h = Harness.init(.{ .confirmed = false });
+    defer h.deinit();
+    for (0..5) |pn| {
+        try h.send(.initial, pn, 0);
+        try h.send(.handshake, pn, 0);
+    }
+    const at = h.r.deadline().?;
+    try t.expectEqual(Space.initial, h.timeout(at).probe);
+    for ([_]u64{ 1200, 0 }, 5..) |left, pn| {
+        for ([_]Space{ .initial, .handshake }) |space| {
+            var half = Harness.packet(pn, at);
+            half.size = 600;
+            try h.r.onPacketSent(space, half);
+        }
+        h.r.onElicitingDatagramSent();
+        try t.expectEqual(left, h.r.sendAllowance(at).bytes);
+    }
     try t.expectEqual(14_400, h.r.bytes_in_flight);
 }
 

@@ -22,7 +22,9 @@ const ms = std.time.ns_per_ms;
 const second = std.time.ns_per_s;
 /// The client's address does not change, so any will do for the token.
 const address = "192.0.2.1:4433";
-const token_lifetime = 60 * second;
+/// Longer than any run. When everything is lost for a while the client's
+/// probes come minutes apart.
+const token_lifetime = 3600 * second;
 
 pub const Scenario = enum {
     clean,
@@ -194,6 +196,16 @@ pub fn execute(gpa: std.mem.Allocator, scenario: Scenario, seed: u64) !Result {
     var run = sim.Run.fromSeed(scenario.faults(), seed);
     // A short exchange is over before an update is allowed.
     if (scenario == .key_update) run.work.bytes[1] = @max(run.work.bytes[1], 100_000);
+    return executeRun(gpa, scenario, seed, &run);
+}
+
+/// The network and the work come from `run`. The scenario only decides about
+/// Retry and key updates, and the seed about octets and random faults.
+pub fn executeRun(gpa: std.mem.Allocator, scenario: Scenario, seed: u64, run: *const sim.Run) !Result {
+    var params = test_peer.default_params;
+    // When every datagram up to the last fate is lost, the probes take longer
+    // than an idle timeout. A handshake that locks up must not end by one.
+    if (run.fates.len > 0) params.max_idle_timeout = 0;
     // Data that shows where it belongs.
     const data = try gpa.alloc(u8, @max(run.work.bytes[0], run.work.bytes[1], 1));
     defer gpa.free(data);
@@ -202,7 +214,7 @@ pub fn execute(gpa: std.mem.Allocator, scenario: Scenario, seed: u64) !Result {
     const response = data[0..@max(run.work.bytes[1], 1)];
 
     var client: Side = .{
-        .peer = try Endpoint.create(gpa, .client, seed *% 3 +% 1, .{ .suite = suiteFor(seed) }),
+        .peer = try Endpoint.create(gpa, .client, seed *% 3 +% 1, .{ .params = params, .suite = suiteFor(seed) }),
         .sends = request,
         .expects = response,
         .updates_keys = scenario == .key_update,
@@ -210,7 +222,7 @@ pub fn execute(gpa: std.mem.Allocator, scenario: Scenario, seed: u64) !Result {
     };
     defer client.peer.destroy();
     var server: Side = .{
-        .peer = try Endpoint.create(gpa, .server, seed *% 5 +% 2, .{ .suite = suiteFor(seed), .certificate = run.work.chain, .response = response }),
+        .peer = try Endpoint.create(gpa, .server, seed *% 5 +% 2, .{ .params = params, .suite = suiteFor(seed), .certificate = run.work.chain, .response = response }),
         .sends = response,
         .expects = request,
         .updates_keys = scenario == .key_update,
@@ -224,6 +236,7 @@ pub fn execute(gpa: std.mem.Allocator, scenario: Scenario, seed: u64) !Result {
         .seed = seed,
         .links = run.links,
         .outages = &run.outages,
+        .fates = run.fates,
         .proves_address = provesAddress,
     });
     defer net.deinit();
@@ -272,6 +285,48 @@ pub fn sweep(gpa: std.mem.Allocator, scenario: Scenario, first: u64, count: u64,
     return all.final();
 }
 
+/// Runs all `fates.len ^ length` combinations of fates for the first datagrams
+/// of two connections, on a network without any other fault.
+pub fn exhaust(gpa: std.mem.Allocator, scenario: Scenario, comptime length: usize, fates: []const sim_net.Fate, chain: u32) !void {
+    var it: sim.Combinations(length) = .{ .fates = fates };
+    while (it.next()) |chosen| {
+        const run: sim.Run = .{
+            .work = .{ .chain = chain, .bytes = .{ 1500, 6000 } },
+            .links = @splat(.{ .delay = 10 * ms, .reorder_delay = 35 * ms }),
+            .fates = chosen,
+            .limit = 600 * second,
+        };
+        const result = executeRun(gpa, scenario, it.index, &run) catch |err| {
+            std.debug.print("{t}, certificate message of {d} bytes, fates {any}\n", .{ scenario, chain, chosen });
+            return err;
+        };
+        if (scenario == .retry and result.retries == 0) return error.NoRetry;
+    }
+}
+
+test "two connections complete whichever of their first datagrams are lost" {
+    // `sim_audit.zig` goes further.
+    for ([_]Scenario{ .clean, .retry }) |scenario| {
+        for ([_]u32{ 1000, 12_000 }) |chain| try exhaust(std.testing.allocator, scenario, 6, &.{ .deliver, .drop }, chain);
+    }
+}
+
+test "the fates apply to the datagrams of two connections in order" {
+    const run: sim.Run = .{
+        .work = .{ .chain = 1000, .bytes = .{ 1500, 6000 } },
+        .links = @splat(.{ .delay = 10 * ms }),
+        .fates = &.{ .drop, .drop, .drop },
+        .limit = 600 * second,
+    };
+    const late = try executeRun(std.testing.allocator, .clean, 1, &run);
+    // The ClientHello and both probes a second later are lost, so the next two
+    // follow after two more seconds.
+    try std.testing.expect(late.finished_at > 2900 * ms);
+    var clean = run;
+    clean.fates = &.{};
+    try std.testing.expect((try executeRun(std.testing.allocator, .clean, 1, &clean)).finished_at < 300 * ms);
+}
+
 test "two connections complete in every scenario for a range of seeds" {
     for (std.enums.values(Scenario)) |scenario| {
         var seed: u64 = 0;
@@ -284,5 +339,5 @@ test "two connections complete in every scenario for a range of seeds" {
 
 test "the same seeds give the same connections in every build mode" {
     var seed: u64 = 0;
-    try std.testing.expectEqual(17454689736355388376, try sweep(std.testing.allocator, .chaos, 1000, 16, &seed));
+    try std.testing.expectEqual(16184956149700942760, try sweep(std.testing.allocator, .chaos, 1000, 16, &seed));
 }

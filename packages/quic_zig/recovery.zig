@@ -316,9 +316,15 @@ pub fn Recovery(comptime Meta: type) type {
             if (packet.ack_eliciting) {
                 s.ack_eliciting_packets += 1;
                 s.last_ack_eliciting_at = self.clock;
-                self.exempt_datagrams -|= 1;
             }
             self.timer_set_at = self.clock;
+        }
+
+        /// A datagram with an ack-eliciting packet has left. It uses up one
+        /// exemption, however many packets were in it, so call this once after
+        /// `onPacketSent` for each of them.
+        pub fn onElicitingDatagramSent(self: *Self) void {
+            self.exempt_datagrams -|= 1;
         }
 
         /// Processes an ACK frame. `ranges` start with the largest and must not
