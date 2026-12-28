@@ -159,6 +159,8 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
             send_progress: core_io.SendProgress = .{},
             /// Where the last DATA of any stream ends among the bytes sent.
             h2_data_end: u64 = 0,
+            /// DATA payload sent on all streams.
+            h2_data_sent: u64 = 0,
             request_started_ns: ?i64 = null,
             /// See `setResponseDeadline`.
             response_deadline_ns: ?i64 = null,
@@ -294,6 +296,15 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                 self.req_chunk_decoded_len = 0;
                 self.req_body_content_length = null;
                 self.req_body_decoder = .{};
+            }
+
+            /// Whether a response waits for the client.
+            fn hasMarkedH2Stream(self: *const ConnSlot) bool {
+                if (comptime !use_h2) return false;
+                for (&self.h2_streams) |*st| {
+                    if (st.active and st.mark != null) return true;
+                }
+                return false;
             }
 
             pub fn hasReadyH2Stream(self: *const ConnSlot) bool {
@@ -461,6 +472,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                 slot.last_activity_ns = 0;
                 slot.send_progress = .{};
                 slot.h2_data_end = 0;
+                slot.h2_data_sent = 0;
                 slot.request_started_ns = null;
                 slot.response_deadline_ns = null;
                 if (comptime use_h2) {
@@ -850,9 +862,14 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
 
         /// Queued requests already carry the slot and request generation.
         /// Reject stale events before refreshing any connection's deadline.
+        /// Whoever keeps calling this has its own deadline for a client that does
+        /// not take the response, see `responseMovedNs`.
         pub fn touchRequestIfLive(self: *Self, ev: HttpRequestEvent, now_ns: i64) bool {
             if (!self.isRequestLive(ev)) return false;
             const slot = &self.slots[ev.slot_idx];
+            if (ev.stream_id > 0) {
+                if (slot.findH2Stream(ev.stream_id)) |st| st.mark = null;
+            }
             slot.last_activity_ns = @max(slot.last_activity_ns, now_ns);
             return true;
         }
@@ -1297,7 +1314,8 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                 const sample_ns = @divTrunc(idle_ns, core_io.SendProgress.samples_per_idle);
                 const expired = quiet_ns >= idle_ns;
                 const gap_ns = if (expired) 0 else sample_ns;
-                const draining = quiet_ns >= sample_ns and slot.send_progress.sample(slot.fd, now_ns, gap_ns) and
+                const watched = quiet_ns >= sample_ns or slot.hasMarkedH2Stream();
+                const draining = watched and slot.send_progress.sample(slot.fd, now_ns, gap_ns) and
                     (slot.send_progress.pending or slot.hasPendingTx());
                 if (draining) slot.last_activity_ns = now_ns;
                 if (expired and !draining) {
@@ -1311,6 +1329,15 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                         self.releaseSlot(slot, true, .request_timeout);
                         self.rr_cursor = @intCast((idx + 1) % max_conns);
                         evicted += 1;
+                        continue;
+                    }
+                }
+                if (comptime use_h2) {
+                    const unsent = h2_ops.resetStalled(self, slot, now_ns);
+                    if (unsent) self.releaseSlot(slot, true, .idle_timeout);
+                    if (!slot.active) {
+                        self.rr_cursor = @intCast((idx + 1) % max_conns);
+                        evicted += @intFromBool(unsent);
                         continue;
                     }
                 }

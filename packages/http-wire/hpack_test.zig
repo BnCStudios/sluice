@@ -411,6 +411,21 @@ test "a name taken from an entry that the insertion evicts survives" {
     try expectTable(&decoder.table, 0, &.{});
 }
 
+test "only an encoder hashes the names in its table" {
+    var storage: Storage = .{};
+    var decoder: Decoder = .init(storage.storage());
+    try expectBlock(&decoder, "\x40\x01a\x01b", &.{.{ .name = "a", .value = "b" }});
+    try testing.expectEqual(1, decoder.table.count);
+    try testing.expectEqual(0, decoder.table.entries[0].name_hash);
+
+    var sent: Storage = .{};
+    var encoder: Encoder = .init(sent.storage(), 4096);
+    var out: [64]u8 = undefined;
+    _ = try encoder.encodeField(.{ .name = "a", .value = "b" }, &out);
+    try testing.expectEqual(1, encoder.table.count);
+    try testing.expect(encoder.table.entries[0].name_hash != 0);
+}
+
 test "a name survives when the insertion moves the table's text over it" {
     var storage: Storage = .{};
     var decoder: Decoder = .init(storage.storage());

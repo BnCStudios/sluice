@@ -46,7 +46,8 @@ pub const Options = struct {
     /// with `Event.Field.truncated` set and make their list too large.
     field_bytes_max: u32 = 16 * 1024 + 256,
     /// Received field list, as SETTINGS_MAX_HEADER_LIST_SIZE counts it. Fields
-    /// beyond this or `fields_max` are decoded but not reported.
+    /// beyond this or `fields_max` are decoded but not reported. A list over
+    /// `header_list_excess` times this ends the connection.
     header_list_max: u32 = 64 * 1024,
     fields_max: u32 = 256,
     /// Drop regular response fields with an invalid name or value, as
@@ -78,6 +79,12 @@ pub const Options = struct {
 };
 
 pub const idle_frame_refund_bytes = 1024;
+
+/// Two octets can have the decoder copy an entry of the whole table, so decoding
+/// a list only to keep the tables in step has a limit too. With the default
+/// limits long text alone stays below it, since Huffman coding makes at most 8
+/// octets out of 5.
+pub const header_list_excess = 4;
 
 pub const HeadKind = enum {
     request,
@@ -140,6 +147,16 @@ pub const Read = union(enum) {
     blocked,
     /// The body cannot be completed, so the stream is reset.
     failed,
+};
+
+/// What holds up the rest of a message that we send.
+pub const SendWait = enum {
+    /// The application, or nothing: there is no such message.
+    application,
+    /// The stream's own window, which only the peer can open.
+    stream_window,
+    /// The connection: its window, other streams or the transport.
+    connection,
 };
 
 /// Whether a head we send is followed by a body from the source.
@@ -213,6 +230,7 @@ const ReceiveWindow = struct {
     }
 
     /// Returns the increment to announce, once half of the window is released.
+    /// Anything released is announced while the window is zero or negative.
     fn release(window: *ReceiveWindow, len: usize) ?u31 {
         window.released = @min(window.used, window.released +| (std.math.cast(i64, len) orelse std.math.maxInt(i64)));
         if (window.released == 0 or window.released < @divTrunc(window.size, 2)) return null;
@@ -502,6 +520,16 @@ pub const Session = struct {
     /// Octets the peer still allows us to send on a stream.
     pub fn streamSendWindow(session: *const Session, id: StreamId) ?i64 {
         return if (session.find(id)) |stream| stream.send_window else null;
+    }
+
+    /// What the rest of our message on a stream waits for.
+    pub fn sendWait(session: *const Session, id: StreamId) SendWait {
+        const stream = session.find(id) orelse return .application;
+        if (stream.close != null or stream.end_sent) return .application;
+        // RST_STREAM waits for the transport.
+        if (stream.resetting) return .connection;
+        if (!stream.head_done or stream.body == .blocked) return .application;
+        return if (stream.needs_window and stream.send_window <= 0) .stream_window else .connection;
     }
 
     /// Octets the peer may still send on the connection.
@@ -803,6 +831,8 @@ pub const Session = struct {
         while (session.decoder.next(piece, session.scratch) catch return session.failNull(.compression_error)) |decoded| {
             block.list_size += decoded.size;
             block.fields +|= 1;
+            if (block.list_size > @as(u64, session.options.header_list_max) * header_list_excess)
+                return session.failNull(.enhance_your_calm);
             const stream = block.stream orelse continue;
             if (stream.resetting) continue;
             const field = decoded.field;
@@ -957,6 +987,8 @@ pub const Session = struct {
         session.local_window = window;
         for (session.streams) |*stream| if (stream.id != 0) {
             stream.receive.size += change;
+            // Credit below half of the old window can be all that the new one has.
+            try session.creditStream(stream, 0);
         };
     }
 

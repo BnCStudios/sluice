@@ -145,6 +145,7 @@ pub const TableEntry = struct {
     offset: usize,
     name_len: u32,
     value_len: u32,
+    /// Zero in a table that is not `searchable`.
     name_hash: u32,
 
     fn size(entry: TableEntry) u32 {
@@ -165,6 +166,9 @@ pub const DynamicTable = struct {
     /// Sum of entry sizes; never above `capacity`.
     size: u32 = 0,
     capacity: u32,
+    /// Keep hashes of names for `find`. Only an encoder searches its table, and
+    /// a peer can have a decoder insert a long name for each two octets.
+    searchable: bool = false,
 
     pub fn init(storage: TableStorage, capacity: u32) DynamicTable {
         assert(capacity <= storage.capacityMax());
@@ -221,7 +225,7 @@ pub const DynamicTable = struct {
             .offset = offset,
             .name_len = @intCast(name.len),
             .value_len = @intCast(value.len),
-            .name_hash = hashName(name),
+            .name_hash = if (table.searchable) hashName(name) else 0,
         };
     }
 
@@ -238,6 +242,7 @@ pub const DynamicTable = struct {
 
     /// Finds the newest entry equal to the field, or else the newest with its name.
     fn find(table: *const DynamicTable, field: Field, name_only: bool) ?Match {
+        assert(table.searchable);
         const hash = hashName(field.name);
         var name_match: ?Match = null;
         for (0..table.count) |index| {
@@ -476,8 +481,10 @@ pub const Encoder = struct {
     pub fn init(storage: TableStorage, capacity_max: u32) Encoder {
         assert(capacity_max <= storage.capacityMax());
         const capacity = @min(capacity_max, default_table_capacity);
+        var table: DynamicTable = .init(storage, capacity);
+        table.searchable = true;
         return .{
-            .table = .init(storage, capacity),
+            .table = table,
             .capacity_max = capacity_max,
             .update_owed = if (capacity < default_table_capacity) capacity else null,
         };
