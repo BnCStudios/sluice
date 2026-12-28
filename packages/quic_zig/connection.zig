@@ -57,6 +57,9 @@ const ms = std.time.ns_per_ms;
 const records_per_packet = 32;
 /// CRYPTO data that may wait to be sent or acknowledged at each level.
 pub const crypto_send_max = 256 * 1024;
+/// RFC 9002 Section 6.2.3 wants a limit.
+const early_resends_max = 5;
+const early_resend_gap = 100 * ms;
 /// ACK ranges of one frame that count. The rest is as if it were not there.
 const ack_ranges_max = 256;
 /// PATH_CHALLENGE frames that wait for their answer. More are not answered.
@@ -334,6 +337,9 @@ pub const Connection = struct {
     recovery: Recovery,
     amplification: Amplification,
     amplification_limited: bool = false,
+    /// How often a server may still answer a probe of the client before its own
+    /// probe timeout.
+    early_resends: u8 = early_resends_max,
     records: Records = .{},
     /// A call is running that callbacks must not make.
     busy: bool = false,
@@ -1159,6 +1165,7 @@ pub const Connection = struct {
         }
         c.touch();
 
+        const crypto_before = c.space(s).crypto_in.offset;
         const sender = c.role.other();
         var it: frame.Iterator = try .init(opened.payload, p.type, sender);
         var eliciting = false;
@@ -1176,6 +1183,7 @@ pub const Connection = struct {
             };
             if (c.phase != .open) return true;
         }
+        if (initial and c.role == .server and eliciting and c.space(s).crypto_in.offset == crypto_before) c.resendEarly();
         const delay = if (s == .application) c.params.max_ack_delay * ms else 0;
         if (keep) received.onPacket(opened.pn, c.now, eliciting, ecn, delay);
         if (c.confirmed) {
@@ -1270,6 +1278,20 @@ pub const Connection = struct {
             try c.feedTls(level, more);
             in.consume(c.gpa, more.len);
         }
+    }
+
+    /// The client probes although the server has all that it sent: it misses the
+    /// answer. Without a round trip estimate the probe timeout is a second and
+    /// doubles, so the answer goes out again now (RFC 9002 Section 6.2.3).
+    fn resendEarly(c: *Connection) void {
+        const out = &c.space(.initial).crypto_out;
+        // Nothing is missing, or it is about to be sent anyway.
+        if (c.early_resends == 0 or !out.isInFlight() or out.next() != null) return;
+        // The probe may have crossed the last answer.
+        const sent_at = c.recovery.spaces[@backingInt(Space.initial)].last_ack_eliciting_at;
+        if (c.now -| sent_at < early_resend_gap) return;
+        c.early_resends -= 1;
+        for ([_]Space{ .initial, .handshake }) |s| c.space(s).crypto_out.probe(crypto_send_max);
     }
 
     fn feedTls(c: *Connection, level: Level, bytes: []const u8) FatalError!void {

@@ -7,6 +7,7 @@
 const std = @import("std");
 const sinebar = @import("sinebar");
 const sim = @import("sim.zig");
+const sim_conn = @import("sim_conn.zig");
 const Fate = @import("sim_net.zig").Fate;
 
 const ms = std.time.ns_per_ms;
@@ -57,6 +58,20 @@ test "a range of seeds in every scenario" {
         var seed: u64 = 0;
         _ = sim.sweep(std.testing.allocator, scenario, 100_000, count, &seed) catch |err| {
             std.debug.print("replay: zig build quic-sim -Dprofile=core -- --scenario {t} --seed {d}\n", .{ scenario, seed });
+            return err;
+        };
+    }
+}
+
+test "a range of seeds in every scenario of two complete connections" {
+    const count: u64 = switch (sinebar.activeAuditProfile()) {
+        .smoke => 40,
+        .deep => 1000,
+    };
+    for (std.enums.values(sim_conn.Scenario)) |scenario| {
+        var seed: u64 = 0;
+        _ = sim_conn.sweep(std.testing.allocator, scenario, 100_000, count, &seed) catch |err| {
+            std.debug.print("replay: zig build quic-sim -Dprofile=core -- --connections --scenario {t} --seed {d}\n", .{ scenario, seed });
             return err;
         };
     }

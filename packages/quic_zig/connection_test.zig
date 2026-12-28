@@ -685,6 +685,50 @@ test "an amplification limit is lifted by the client's probes" {
     try testing.expectEqual(null, p.server.conn.failure());
 }
 
+test "a server answers the probes of a client without its handshake at once, five times" {
+    // The client repeats its ClientHello, or knows that it arrived and sends PING.
+    for ([_]bool{ false, true }) |acknowledged| {
+        // Six flights with a small certificate fit into the congestion window.
+        var p: Pair = try .init(testing.allocator, 27, .{}, .{ .certificate = 100 });
+        defer p.deinit();
+        var out: [1500]u8 = undefined;
+        var first: usize = 0;
+        for (0..8) |round| {
+            while (true) {
+                const n = try p.client.next(&out, p.now);
+                if (n == 0) break;
+                if (!p.accepted) try p.accept(out[0..n]);
+                p.server_received += n;
+                try p.server.conn.readPacket(out[0..n], .{}, p.now);
+            }
+            // All of it is lost, and the server's probe timeout never runs.
+            var sent: usize = 0;
+            while (true) {
+                const n = try p.server.next(&out, p.now);
+                if (n == 0) break;
+                sent += n;
+            }
+            p.server_sent += sent;
+            errdefer std.debug.print("round {} sent {} of {}\n", .{ round, sent, first });
+            switch (round) {
+                0 => {
+                    first = sent;
+                    try testing.expect(first >= 1200);
+                },
+                // This probe comes too early to be about the last answer.
+                2, 7 => try testing.expect(sent > 0 and sent < 100),
+                else => try testing.expect(sent >= first),
+            }
+            const crypto_out = &p.client.conn.spaces[0].crypto_out;
+            if (acknowledged) _ = crypto_out.onAcked(testing.allocator, crypto_out.base, @intCast(crypto_out.sent - crypto_out.base));
+            crypto_out.probe(connection.crypto_send_max);
+            p.client.conn.spaces[0].probes = 1;
+            p.now += if (round == 1) 99 * ms else 100 * ms;
+        }
+        try p.connect();
+    }
+}
+
 test "a failing callback ends the connection with a defined error" {
     var p: Pair = try .init(testing.allocator, 23, .{}, .{});
     defer p.deinit();
