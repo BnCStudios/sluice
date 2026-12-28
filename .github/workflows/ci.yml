@@ -421,8 +421,9 @@ jobs:
           kill -TERM $SRV_PID
           wait $SRV_PID
 
-      - name: Cross-compile ARM64 Linux and macOS
+      - name: Cross-compile static Linux, ARM64 Linux and macOS
         run: |
+          zig build -Dprofile=full -Dtls-backend=zig -Dtarget=x86_64-linux-musl
           zig build -Dprofile=full -Dtls-backend=zig -Dtarget=aarch64-linux-gnu
           zig build -Dprofile=full -Dtls-backend=zig -Dtarget=aarch64-macos
 
