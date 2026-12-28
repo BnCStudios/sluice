@@ -223,10 +223,11 @@ pub const Keys = struct {
         assert(secret.len == suite.hash().length());
         var key: PacketKey = try .init(provider, suite, secret);
         errdefer key.deinit();
+        const header = try headerCipher(provider, suite, secret);
         return .{
             .suite = suite,
             .key = key,
-            .header = try headerCipher(provider, suite, secret),
+            .header = header,
             .confidentiality_limit = suite.confidentialityLimit(),
             .integrity_limit = suite.integrityLimit(),
         };
@@ -349,9 +350,11 @@ pub const OneRtt = struct {
         defer following.wipe();
         var next: PacketKey = try .init(o.provider, suite, following.slice());
         errdefer next.deinit();
+        // A failure inside the assignment could leave `reader` half written.
+        const header = try headerCipher(o.provider, suite, secret);
         o.reader = .{
             .suite = suite,
-            .header = try headerCipher(o.provider, suite, secret),
+            .header = header,
             .current = current,
             .next = next,
             .secret = following,
@@ -363,9 +366,10 @@ pub const OneRtt = struct {
         assert(o.writer == null and o.phase == 0 and secret.len == suite.hash().length());
         var current: PacketKey = try .init(o.provider, suite, secret);
         errdefer current.deinit();
+        const header = try headerCipher(o.provider, suite, secret);
         o.writer = .{
             .suite = suite,
-            .header = try headerCipher(o.provider, suite, secret),
+            .header = header,
             .current = current,
             .secret = .init(secret),
             .confidentiality_limit = suite.confidentialityLimit(),
