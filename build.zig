@@ -812,6 +812,15 @@ pub fn build(b: *std.Build) !void {
         .{ .step_name = "test-core-io", .desc = "Run core-io unit and simulation tests", .mod = core_io_mod },
         .{ .step_name = "test-tls", .desc = "Run tls package unit tests", .mod = tls_mod },
         .{ .step_name = "test-zig-tls", .desc = "Run Zig TLS engine unit tests", .mod = zig_tls_mod },
+        .{
+            .step_name = "test-quic-zig",
+            .desc = "Run Zig QUIC engine unit tests",
+            .mod = b.createModule(.{
+                .root_source_file = b.path("packages/quic_zig/root.zig"),
+                .target = target,
+                .optimize = optimize,
+            }),
+        },
         .{ .step_name = "test-pki", .desc = "Run pki package unit tests", .mod = pki_mod },
         .{ .step_name = "test-http-framing", .desc = "Run offline zero-C http-framing codec tests", .mod = http_framing_mod },
         .{ .step_name = "test-brotli", .desc = "Run brotli decoder tests", .mod = brotli_mod },
