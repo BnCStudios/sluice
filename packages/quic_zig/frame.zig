@@ -284,7 +284,14 @@ pub fn writeStreamHeader(w: *Writer, id: u64, offset: u64, length: usize, fin: b
     w.varint(length) catch unreachable;
 }
 
-pub const Role = enum { client, server };
+pub const Role = enum {
+    client,
+    server,
+
+    pub fn other(role: Role) Role {
+        return if (role == .client) .server else .client;
+    }
+};
 
 pub const Error = error{ FrameEncodingError, ProtocolViolation };
 
