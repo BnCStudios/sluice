@@ -15,6 +15,7 @@ import (
 	"log"
 	"net"
 	"os"
+	"reflect"
 	"strings"
 )
 
@@ -105,7 +106,9 @@ func main() {
 					return
 				}
 				describe(conn)
+				read, write := keys(conn)
 				io.Copy(conn, conn)
+				compareKeys(conn, read, write)
 				conn.Close()
 			}()
 		}
@@ -123,6 +126,20 @@ func describe(conn *tls.Conn) {
 	fmt.Printf("version=%x cipher=%s group=%v resumed=%v alpn=%s peer-certificate=%v\n", s.Version, tls.CipherSuiteName(s.CipherSuite), s.CurveID, s.DidResume, s.NegotiatedProtocol, len(s.PeerCertificates) > 0)
 }
 
+// keys returns the traffic secrets. crypto/tls does not tell anyone about a
+// KeyUpdate, but only that replaces them after the handshake.
+func keys(conn *tls.Conn) (read, write []byte) {
+	secret := func(half string) []byte {
+		return bytes.Clone(reflect.ValueOf(conn).Elem().FieldByName(half).FieldByName("trafficSecret").Bytes())
+	}
+	return secret("in"), secret("out")
+}
+
+func compareKeys(conn *tls.Conn, read, write []byte) {
+	newRead, newWrite := keys(conn)
+	fmt.Printf("new keys: read=%v write=%v\n", !bytes.Equal(read, newRead), !bytes.Equal(write, newWrite))
+}
+
 func exchange(addr string, config *tls.Config, size int, resumed bool) {
 	conn, err := tls.Dial("tcp", addr, config)
 	if err != nil {
@@ -132,6 +149,7 @@ func exchange(addr string, config *tls.Config, size int, resumed bool) {
 	if conn.ConnectionState().DidResume != resumed {
 		log.Fatal("resumed: ", !resumed)
 	}
+	read, write := keys(conn)
 	data := make([]byte, size)
 	for i := range data {
 		data[i] = byte(i*31 + i>>8)
@@ -150,5 +168,6 @@ func exchange(addr string, config *tls.Config, size int, resumed bool) {
 	if !bytes.Equal(got, data) {
 		log.Fatalf("the echo differs, %d bytes", len(got))
 	}
+	compareKeys(conn, read, write)
 	conn.Close()
 }

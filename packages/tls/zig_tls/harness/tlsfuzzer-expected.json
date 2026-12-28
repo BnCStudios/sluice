@@ -1,0 +1,1627 @@
+{
+ "tls13-ccs": {
+  "pass": 5
+ },
+ "tls13-connection-abort": {
+  "pass": 140,
+  "failures": [
+   {
+    "kind": "outside",
+    "reason": "the tickets go out with the first answer, which the script does not ask for",
+    "outcome": "AssertionError: Unexpected message from peer: ApplicationData(len=41)",
+    "times": 10,
+    "conversations": [
+     "After NewSessionTicket"
+    ]
+   }
+  ]
+ },
+ "tls13-conversation": {
+  "pass": 3
+ },
+ "tls13-crfg-curves": {
+  "pass": 9,
+  "failures": [
+   {
+    "kind": "known",
+    "reason": "sends decode_error, as AWS-LC does",
+    "outcome": "AssertionError: Expected alert description \"illegal_parameter\" does not match received \"decode_error\"",
+    "conversations": [
+     "empty x25519 key share"
+    ]
+   },
+   {
+    "kind": "outside",
+    "reason": "X448 and finite field Diffie-Hellman are left out",
+    "outcome": "AssertionError: Expected alert description \"illegal_parameter\" does not match received \"decode_error\"",
+    "conversations": [
+     "empty x448 key share"
+    ]
+   },
+   {
+    "kind": "outside",
+    "reason": "X448 and finite field Diffie-Hellman are left out",
+    "outcome": "AssertionError: Expected alert description \"illegal_parameter\" does not match received \"handshake_failure\"",
+    "conversations": [
+     "all zero x448 key share",
+     "too big x448 key share",
+     "too small x448 key share",
+     "x448 key share of \"1\""
+    ]
+   },
+   {
+    "kind": "outside",
+    "reason": "X448 and finite field Diffie-Hellman are left out",
+    "outcome": "AssertionError: Unexpected message from peer: Alert(fatal, handshake_failure)",
+    "conversations": [
+     "sanity x448 with compression ansiX962_compressed_char2",
+     "sanity x448 with compression ansiX962_compressed_prime",
+     "sanity x448 with compression uncompressed"
+    ]
+   }
+  ]
+ },
+ "tls13-dhe-shared-secret-padding": {
+  "pass": 3,
+  "repeats": "until a shared secret starts with a zero byte",
+  "failures": [
+   {
+    "kind": "outside",
+    "reason": "X448 and finite field Diffie-Hellman are left out",
+    "outcome": "AssertionError: Unexpected message from peer: Alert(fatal, handshake_failure)",
+    "conversations": [
+     "TLS 1.3 with ffdhe2048",
+     "TLS 1.3 with ffdhe3072",
+     "TLS 1.3 with x448"
+    ]
+   },
+   {
+    "kind": "outside",
+    "reason": "key exchange over P-521 and P-224 is left out",
+    "outcome": "AssertionError: Unexpected message from peer: Alert(fatal, handshake_failure)",
+    "conversations": [
+     "TLS 1.3 with secp521r1"
+    ]
+   }
+  ]
+ },
+ "tls13-ecdhe-curves": {
+  "pass": 21,
+  "failures": [
+   {
+    "kind": "outside",
+    "reason": "X448 and finite field Diffie-Hellman are left out",
+    "outcome": "AssertionError: Expected alert description \"illegal_parameter\" does not match received \"handshake_failure\"",
+    "conversations": [
+     "x448 - key share from other curve",
+     "x448 - point at infinity",
+     "x448 - right 0-padded key_share",
+     "x448 - right-truncated key_share"
+    ]
+   },
+   {
+    "kind": "outside",
+    "reason": "X448 and finite field Diffie-Hellman are left out",
+    "outcome": "AssertionError: Unexpected message from peer: Alert(fatal, handshake_failure)",
+    "conversations": [
+     "sanity - x448"
+    ]
+   },
+   {
+    "kind": "outside",
+    "reason": "key exchange over P-521 and P-224 is left out",
+    "outcome": "AssertionError: Expected alert description \"illegal_parameter\" does not match received \"handshake_failure\"",
+    "conversations": [
+     "secp521r1 - key share from other curve",
+     "secp521r1 - point at infinity",
+     "secp521r1 - point outside curve",
+     "secp521r1 - right 0-padded key_share",
+     "secp521r1 - right-truncated key_share",
+     "secp521r1 - x=0, y=0"
+    ]
+   },
+   {
+    "kind": "outside",
+    "reason": "key exchange over P-521 and P-224 is left out",
+    "outcome": "AssertionError: Unexpected message from peer: Alert(fatal, handshake_failure)",
+    "conversations": [
+     "sanity - secp521r1"
+    ]
+   }
+  ]
+ },
+ "tls13-empty-alert": {
+  "pass": 10
+ },
+ "tls13-finished": {
+  "pass": 708,
+  "failures": [
+   {
+    "kind": "known",
+    "reason": "a message above the size limit gets illegal_parameter",
+    "outcome": "AssertionError: Expected alert description \"decode_error\" does not match received \"illegal_parameter\"",
+    "conversations": [
+     "padding - cipher TLS_AES_128_GCM_SHA256, pad_byte 0, pad_left 0, pad_right 131072",
+     "padding - cipher TLS_AES_128_GCM_SHA256, pad_byte 0, pad_left 0, pad_right 16777183",
+     "padding - cipher TLS_AES_128_GCM_SHA256, pad_byte 0, pad_left 0, pad_right 196608",
+     "padding - cipher TLS_AES_256_GCM_SHA384, pad_byte 0, pad_left 0, pad_right 131072",
+     "padding - cipher TLS_AES_256_GCM_SHA384, pad_byte 0, pad_left 0, pad_right 16777167",
+     "padding - cipher TLS_AES_256_GCM_SHA384, pad_byte 0, pad_left 0, pad_right 196608"
+    ]
+   }
+  ]
+ },
+ "tls13-finished-plaintext": {
+  "pass": 3
+ },
+ "tls13-hrr": {
+  "pass": 3
+ },
+ "tls13-invalid-ciphers": {
+  "pass": 607
+ },
+ "tls13-keyshare-omitted": {
+  "pass": 5
+ },
+ "tls13-keyupdate": {
+  "pass": 268,
+  "failures": [
+   {
+    "kind": "known",
+    "reason": "answers several requests with one KeyUpdate, as AWS-LC does and RFC 8446 4.6.3 allows",
+    "outcome": "AssertionError: Unexpected message from peer: ApplicationData(len=41)",
+    "conversations": [
+     "multiple KeyUpdate messages"
+    ]
+   },
+   {
+    "kind": "known",
+    "reason": "the answer to a KeyUpdate goes out with the next write, as with AWS-LC",
+    "outcome": "AssertionError: Timeout when waiting for peer message",
+    "conversations": [
+     "app data split, conversation with KeyUpdate msg"
+    ]
+   }
+  ]
+ },
+ "tls13-large-number-of-extensions": {
+  "pass": 80,
+  "failures": [
+   {
+    "kind": "outside",
+    "reason": "extensions 18, 47 and 57 are assigned, so the payload is wrong",
+    "outcome": "AssertionError: Unexpected message from peer: Alert(fatal, decode_error)",
+    "conversations": [
+     "empty unassigned extensions, ids in range from 2 to 4119",
+     "unassigned extensions with random payload, ids in range from 2 to 1047"
+    ]
+   }
+  ]
+ },
+ "tls13-legacy-version": {
+  "pass": 2,
+  "failures": [
+   {
+    "kind": "known",
+    "reason": "legacy_version is ignored when supported_versions is there, as AWS-LC does",
+    "outcome": "AssertionError: Unexpected message from peer: Handshake(server_hello)",
+    "conversations": [
+     "version (0, 0)",
+     "version (0, 1)",
+     "version (0, 2)",
+     "version (1, 0)",
+     "version (1, 2)",
+     "version (1, 3)",
+     "version (2, 0)",
+     "version (3, 0)"
+    ]
+   }
+  ]
+ },
+ "tls13-multiple-ccs-messages": {
+  "pass": 2,
+  "failures": [
+   {
+    "kind": "outside",
+    "reason": "the script sends change_cipher_spec with record version 3.0",
+    "outcome": "AssertionError: Expected alert description \"unexpected_message\" does not match received \"protocol_version\"",
+    "conversations": [
+     "CH and multiple CCS Messages in one TCP packet",
+     "multiple CCS Messages in one TCP packet",
+     "multiple CCS Messages in one TLS record",
+     "second CCS before client finished"
+    ]
+   },
+   {
+    "kind": "outside",
+    "reason": "the script sends change_cipher_spec with record version 3.0",
+    "outcome": "AssertionError: Unexpected message from peer: Alert(fatal, protocol_version)",
+    "conversations": [
+     "sanity with one CCS message"
+    ]
+   }
+  ]
+ },
+ "tls13-nociphers": {
+  "pass": 3
+ },
+ "tls13-pkcs-signature": {
+  "pass": 8
+ },
+ "tls13-record-layer-limits": {
+  "pass": 146
+ },
+ "tls13-record-padding": {
+  "pass": 4
+ },
+ "tls13-rsa-signatures": {
+  "pass": 8
+ },
+ "tls13-serverhello-random": {
+  "pass": 128,
+  "failures": [
+   {
+    "kind": "outside",
+    "reason": "X448 and finite field Diffie-Hellman are left out",
+    "outcome": "AssertionError: Unexpected message from peer: Alert(fatal, handshake_failure)",
+    "times": 32,
+    "conversations": [
+     "TLS 1.3 with ffdhe2048",
+     "TLS 1.3 with ffdhe3072",
+     "TLS 1.3 with x448"
+    ]
+   },
+   {
+    "kind": "outside",
+    "reason": "key exchange over P-521 and P-224 is left out",
+    "outcome": "AssertionError: Unexpected message from peer: Alert(fatal, handshake_failure)",
+    "times": 32,
+    "conversations": [
+     "TLS 1.3 with secp521r1"
+    ]
+   }
+  ]
+ },
+ "tls13-shuffled-extentions": {
+  "pass": 19
+ },
+ "tls13-unencrypted-alert": {
+  "pass": 4
+ },
+ "tls13-unrecognised-groups": {
+  "pass": 20,
+  "failures": [
+   {
+    "kind": "outside",
+    "reason": "X448 and finite field Diffie-Hellman are left out",
+    "outcome": "AssertionError: Unexpected message from peer: Alert(fatal, handshake_failure)",
+    "conversations": [
+     "known group ffdhe2048 and unknown groups from EC range, key_share of size 128",
+     "known group ffdhe2048 and unknown groups from EC range, key_share of size 256",
+     "known group ffdhe2048 and unknown groups from EC range, key_share of size 64",
+     "known group ffdhe2048 and unknown groups from FFDHE range, key_share of size 128",
+     "known group ffdhe2048 and unknown groups from FFDHE range, key_share of size 256",
+     "known group ffdhe2048 and unknown groups from FFDHE range, key_share of size 64",
+     "only unknown key_share from EC range, key_share of size 128 + ffdhe2048 in supported_groups",
+     "only unknown key_share from EC range, key_share of size 256 + ffdhe2048 in supported_groups",
+     "only unknown key_share from EC range, key_share of size 64 + ffdhe2048 in supported_groups",
+     "only unknown key_share from FFDHE range, key_share of size 128 + ffdhe2048 in supported_groups",
+     "only unknown key_share from FFDHE range, key_share of size 256 + ffdhe2048 in supported_groups",
+     "only unknown key_share from FFDHE range, key_share of size 64 + ffdhe2048 in supported_groups"
+    ]
+   }
+  ]
+ },
+ "tls13-zero-content-type": {
+  "pass": 8
+ },
+ "tls13-zero-length-data": {
+  "pass": 11
+ },
+ "tls13-signature-algorithms": {
+  "pass": 282
+ },
+ "tls13-symetric-ciphers": {
+  "pass": 773,
+  "failures": [
+   {
+    "kind": "outside",
+    "reason": "CCM suites are left out",
+    "outcome": "AssertionError: Unexpected message from peer: Alert(fatal, handshake_failure)",
+    "conversations": [
+     "check connection with TLS_AES_128_CCM_8_SHA256",
+     "check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on application data with 1 on pos -1",
+     "check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on application data with 1 on pos -2",
+     "check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on application data with 1 on pos -3",
+     "check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on application data with 1 on pos -4",
+     "check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on application data with 1 on pos -5",
+     "check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on application data with 1 on pos -6",
+     "check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on application data with 1 on pos -7",
+     "check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on application data with 1 on pos -8",
+     "check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on application data with 128 on pos -1",
+     "check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on application data with 128 on pos -2",
+     "check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on application data with 128 on pos -3",
+     "check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on application data with 128 on pos -4",
+     "check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on application data with 128 on pos -5",
+     "check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on application data with 128 on pos -6",
+     "check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on application data with 128 on pos -7",
+     "check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on application data with 128 on pos -8",
+     "check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on application data with 16 on pos -1",
+     "check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on application data with 16 on pos -2",
+     "check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on application data with 16 on pos -3",
+     "check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on application data with 16 on pos -4",
+     "check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on application data with 16 on pos -5",
+     "check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on application data with 16 on pos -6",
+     "check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on application data with 16 on pos -7",
+     "check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on application data with 16 on pos -8",
+     "check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on application data with 2 on pos -1",
+     "check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on application data with 2 on pos -2",
+     "check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on application data with 2 on pos -3",
+     "check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on application data with 2 on pos -4",
+     "check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on application data with 2 on pos -5",
+     "check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on application data with 2 on pos -6",
+     "check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on application data with 2 on pos -7",
+     "check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on application data with 2 on pos -8",
+     "check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on application data with 32 on pos -1",
+     "check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on application data with 32 on pos -2",
+     "check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on application data with 32 on pos -3",
+     "check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on application data with 32 on pos -4",
+     "check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on application data with 32 on pos -5",
+     "check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on application data with 32 on pos -6",
+     "check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on application data with 32 on pos -7",
+     "check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on application data with 32 on pos -8",
+     "check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on application data with 4 on pos -1",
+     "check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on application data with 4 on pos -2",
+     "check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on application data with 4 on pos -3",
+     "check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on application data with 4 on pos -4",
+     "check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on application data with 4 on pos -5",
+     "check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on application data with 4 on pos -6",
+     "check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on application data with 4 on pos -7",
+     "check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on application data with 4 on pos -8",
+     "check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on application data with 64 on pos -1",
+     "check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on application data with 64 on pos -2",
+     "check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on application data with 64 on pos -3",
+     "check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on application data with 64 on pos -4",
+     "check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on application data with 64 on pos -5",
+     "check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on application data with 64 on pos -6",
+     "check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on application data with 64 on pos -7",
+     "check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on application data with 64 on pos -8",
+     "check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on application data with 8 on pos -1",
+     "check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on application data with 8 on pos -2",
+     "check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on application data with 8 on pos -3",
+     "check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on application data with 8 on pos -4",
+     "check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on application data with 8 on pos -5",
+     "check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on application data with 8 on pos -6",
+     "check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on application data with 8 on pos -7",
+     "check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on application data with 8 on pos -8",
+     "check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on finished message with 1 on pos -1",
+     "check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on finished message with 1 on pos -2",
+     "check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on finished message with 1 on pos -3",
+     "check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on finished message with 1 on pos -4",
+     "check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on finished message with 1 on pos -5",
+     "check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on finished message with 1 on pos -6",
+     "check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on finished message with 1 on pos -7",
+     "check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on finished message with 1 on pos -8",
+     "check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on finished message with 128 on pos -1",
+     "check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on finished message with 128 on pos -2",
+     "check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on finished message with 128 on pos -3",
+     "check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on finished message with 128 on pos -4",
+     "check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on finished message with 128 on pos -5",
+     "check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on finished message with 128 on pos -6",
+     "check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on finished message with 128 on pos -7",
+     "check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on finished message with 128 on pos -8",
+     "check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on finished message with 16 on pos -1",
+     "check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on finished message with 16 on pos -2",
+     "check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on finished message with 16 on pos -3",
+     "check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on finished message with 16 on pos -4",
+     "check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on finished message with 16 on pos -5",
+     "check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on finished message with 16 on pos -6",
+     "check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on finished message with 16 on pos -7",
+     "check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on finished message with 16 on pos -8",
+     "check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on finished message with 2 on pos -1",
+     "check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on finished message with 2 on pos -2",
+     "check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on finished message with 2 on pos -3",
+     "check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on finished message with 2 on pos -4",
+     "check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on finished message with 2 on pos -5",
+     "check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on finished message with 2 on pos -6",
+     "check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on finished message with 2 on pos -7",
+     "check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on finished message with 2 on pos -8",
+     "check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on finished message with 32 on pos -1",
+     "check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on finished message with 32 on pos -2",
+     "check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on finished message with 32 on pos -3",
+     "check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on finished message with 32 on pos -4",
+     "check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on finished message with 32 on pos -5",
+     "check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on finished message with 32 on pos -6",
+     "check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on finished message with 32 on pos -7",
+     "check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on finished message with 32 on pos -8",
+     "check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on finished message with 4 on pos -1",
+     "check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on finished message with 4 on pos -2",
+     "check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on finished message with 4 on pos -3",
+     "check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on finished message with 4 on pos -4",
+     "check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on finished message with 4 on pos -5",
+     "check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on finished message with 4 on pos -6",
+     "check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on finished message with 4 on pos -7",
+     "check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on finished message with 4 on pos -8",
+     "check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on finished message with 64 on pos -1",
+     "check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on finished message with 64 on pos -2",
+     "check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on finished message with 64 on pos -3",
+     "check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on finished message with 64 on pos -4",
+     "check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on finished message with 64 on pos -5",
+     "check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on finished message with 64 on pos -6",
+     "check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on finished message with 64 on pos -7",
+     "check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on finished message with 64 on pos -8",
+     "check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on finished message with 8 on pos -1",
+     "check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on finished message with 8 on pos -2",
+     "check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on finished message with 8 on pos -3",
+     "check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on finished message with 8 on pos -4",
+     "check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on finished message with 8 on pos -5",
+     "check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on finished message with 8 on pos -6",
+     "check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on finished message with 8 on pos -7",
+     "check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on finished message with 8 on pos -8",
+     "check connection with TLS_AES_128_CCM_SHA256",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 1 on pos -1",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 1 on pos -10",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 1 on pos -11",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 1 on pos -12",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 1 on pos -13",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 1 on pos -14",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 1 on pos -15",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 1 on pos -16",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 1 on pos -2",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 1 on pos -3",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 1 on pos -4",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 1 on pos -5",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 1 on pos -6",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 1 on pos -7",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 1 on pos -8",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 1 on pos -9",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 128 on pos -1",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 128 on pos -10",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 128 on pos -11",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 128 on pos -12",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 128 on pos -13",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 128 on pos -14",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 128 on pos -15",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 128 on pos -16",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 128 on pos -2",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 128 on pos -3",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 128 on pos -4",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 128 on pos -5",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 128 on pos -6",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 128 on pos -7",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 128 on pos -8",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 128 on pos -9",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 16 on pos -1",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 16 on pos -10",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 16 on pos -11",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 16 on pos -12",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 16 on pos -13",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 16 on pos -14",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 16 on pos -15",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 16 on pos -16",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 16 on pos -2",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 16 on pos -3",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 16 on pos -4",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 16 on pos -5",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 16 on pos -6",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 16 on pos -7",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 16 on pos -8",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 16 on pos -9",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 2 on pos -1",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 2 on pos -10",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 2 on pos -11",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 2 on pos -12",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 2 on pos -13",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 2 on pos -14",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 2 on pos -15",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 2 on pos -16",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 2 on pos -2",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 2 on pos -3",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 2 on pos -4",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 2 on pos -5",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 2 on pos -6",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 2 on pos -7",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 2 on pos -8",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 2 on pos -9",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 32 on pos -1",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 32 on pos -10",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 32 on pos -11",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 32 on pos -12",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 32 on pos -13",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 32 on pos -14",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 32 on pos -15",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 32 on pos -16",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 32 on pos -2",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 32 on pos -3",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 32 on pos -4",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 32 on pos -5",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 32 on pos -6",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 32 on pos -7",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 32 on pos -8",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 32 on pos -9",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 4 on pos -1",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 4 on pos -10",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 4 on pos -11",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 4 on pos -12",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 4 on pos -13",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 4 on pos -14",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 4 on pos -15",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 4 on pos -16",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 4 on pos -2",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 4 on pos -3",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 4 on pos -4",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 4 on pos -5",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 4 on pos -6",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 4 on pos -7",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 4 on pos -8",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 4 on pos -9",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 64 on pos -1",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 64 on pos -10",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 64 on pos -11",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 64 on pos -12",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 64 on pos -13",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 64 on pos -14",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 64 on pos -15",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 64 on pos -16",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 64 on pos -2",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 64 on pos -3",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 64 on pos -4",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 64 on pos -5",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 64 on pos -6",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 64 on pos -7",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 64 on pos -8",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 64 on pos -9",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 8 on pos -1",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 8 on pos -10",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 8 on pos -11",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 8 on pos -12",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 8 on pos -13",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 8 on pos -14",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 8 on pos -15",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 8 on pos -16",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 8 on pos -2",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 8 on pos -3",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 8 on pos -4",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 8 on pos -5",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 8 on pos -6",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 8 on pos -7",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 8 on pos -8",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 8 on pos -9",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 1 on pos -1",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 1 on pos -10",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 1 on pos -11",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 1 on pos -12",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 1 on pos -13",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 1 on pos -14",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 1 on pos -15",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 1 on pos -16",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 1 on pos -2",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 1 on pos -3",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 1 on pos -4",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 1 on pos -5",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 1 on pos -6",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 1 on pos -7",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 1 on pos -8",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 1 on pos -9",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 128 on pos -1",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 128 on pos -10",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 128 on pos -11",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 128 on pos -12",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 128 on pos -13",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 128 on pos -14",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 128 on pos -15",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 128 on pos -16",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 128 on pos -2",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 128 on pos -3",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 128 on pos -4",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 128 on pos -5",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 128 on pos -6",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 128 on pos -7",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 128 on pos -8",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 128 on pos -9",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 16 on pos -1",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 16 on pos -10",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 16 on pos -11",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 16 on pos -12",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 16 on pos -13",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 16 on pos -14",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 16 on pos -15",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 16 on pos -16",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 16 on pos -2",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 16 on pos -3",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 16 on pos -4",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 16 on pos -5",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 16 on pos -6",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 16 on pos -7",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 16 on pos -8",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 16 on pos -9",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 2 on pos -1",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 2 on pos -10",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 2 on pos -11",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 2 on pos -12",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 2 on pos -13",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 2 on pos -14",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 2 on pos -15",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 2 on pos -16",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 2 on pos -2",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 2 on pos -3",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 2 on pos -4",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 2 on pos -5",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 2 on pos -6",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 2 on pos -7",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 2 on pos -8",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 2 on pos -9",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 32 on pos -1",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 32 on pos -10",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 32 on pos -11",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 32 on pos -12",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 32 on pos -13",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 32 on pos -14",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 32 on pos -15",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 32 on pos -16",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 32 on pos -2",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 32 on pos -3",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 32 on pos -4",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 32 on pos -5",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 32 on pos -6",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 32 on pos -7",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 32 on pos -8",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 32 on pos -9",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 4 on pos -1",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 4 on pos -10",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 4 on pos -11",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 4 on pos -12",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 4 on pos -13",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 4 on pos -14",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 4 on pos -15",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 4 on pos -16",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 4 on pos -2",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 4 on pos -3",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 4 on pos -4",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 4 on pos -5",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 4 on pos -6",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 4 on pos -7",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 4 on pos -8",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 4 on pos -9",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 64 on pos -1",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 64 on pos -10",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 64 on pos -11",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 64 on pos -12",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 64 on pos -13",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 64 on pos -14",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 64 on pos -15",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 64 on pos -16",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 64 on pos -2",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 64 on pos -3",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 64 on pos -4",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 64 on pos -5",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 64 on pos -6",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 64 on pos -7",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 64 on pos -8",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 64 on pos -9",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 8 on pos -1",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 8 on pos -10",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 8 on pos -11",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 8 on pos -12",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 8 on pos -13",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 8 on pos -14",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 8 on pos -15",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 8 on pos -16",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 8 on pos -2",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 8 on pos -3",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 8 on pos -4",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 8 on pos -5",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 8 on pos -6",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 8 on pos -7",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 8 on pos -8",
+     "check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 8 on pos -9"
+    ]
+   }
+  ]
+ },
+ "tls13-obsolete-curves": {
+  "pass": 115,
+  "failures": [
+   {
+    "kind": "outside",
+    "reason": "X448 and finite field Diffie-Hellman are left out",
+    "outcome": "AssertionError: Unexpected message from peer: Alert(fatal, handshake_failure)",
+    "conversations": [
+     "x448 in supported_groups and key_share"
+    ]
+   },
+   {
+    "kind": "outside",
+    "reason": "brainpool curves are left out",
+    "outcome": "AssertionError: Expected alert description \"illegal_parameter\" does not match received \"handshake_failure\"",
+    "conversations": [
+     "brainpoolP256r1 in supported_groups and empty key_share",
+     "brainpoolP256r1 in supported_groups and key_share",
+     "brainpoolP384r1 in supported_groups and empty key_share",
+     "brainpoolP384r1 in supported_groups and key_share",
+     "brainpoolP512r1 in supported_groups and empty key_share",
+     "brainpoolP512r1 in supported_groups and key_share"
+    ]
+   },
+   {
+    "kind": "outside",
+    "reason": "key exchange over P-521 and P-224 is left out",
+    "outcome": "AssertionError: Expected alert description \"illegal_parameter\" does not match received \"handshake_failure\"",
+    "conversations": [
+     "secp224r1 in supported_groups and empty key_share",
+     "secp224r1 in supported_groups and key_share"
+    ]
+   },
+   {
+    "kind": "outside",
+    "reason": "key exchange over P-521 and P-224 is left out",
+    "outcome": "AssertionError: Unexpected message from peer: Alert(fatal, handshake_failure)",
+    "conversations": [
+     "secp521r1 in supported_groups and key_share"
+    ]
+   },
+   {
+    "kind": "outside",
+    "reason": "wants illegal_parameter for an obsolete curve; an unknown group is ignored, so this is handshake_failure (RFC 8446 4.2.7)",
+    "outcome": "AssertionError: Expected alert description \"illegal_parameter\" does not match received \"handshake_failure\"",
+    "conversations": [
+     "secp160k1 in supported_groups and empty key_share",
+     "secp160k1 in supported_groups and key_share",
+     "secp160r1 in supported_groups and empty key_share",
+     "secp160r1 in supported_groups and key_share",
+     "secp160r2 in supported_groups and empty key_share",
+     "secp160r2 in supported_groups and key_share",
+     "secp192k1 in supported_groups and empty key_share",
+     "secp192k1 in supported_groups and key_share",
+     "secp192r1 in supported_groups and empty key_share",
+     "secp192r1 in supported_groups and key_share",
+     "secp224k1 in supported_groups and empty key_share",
+     "secp224k1 in supported_groups and key_share",
+     "secp256k1 in supported_groups and empty key_share",
+     "secp256k1 in supported_groups and key_share",
+     "sect163k1 in supported_groups and empty key_share",
+     "sect163k1 in supported_groups and key_share",
+     "sect163r1 in supported_groups and empty key_share",
+     "sect163r1 in supported_groups and key_share",
+     "sect163r2 in supported_groups and empty key_share",
+     "sect163r2 in supported_groups and key_share",
+     "sect193r1 in supported_groups and empty key_share",
+     "sect193r1 in supported_groups and key_share",
+     "sect193r2 in supported_groups and empty key_share",
+     "sect193r2 in supported_groups and key_share",
+     "sect233k1 in supported_groups and empty key_share",
+     "sect233k1 in supported_groups and key_share",
+     "sect233r1 in supported_groups and empty key_share",
+     "sect233r1 in supported_groups and key_share",
+     "sect239k1 in supported_groups and empty key_share",
+     "sect239k1 in supported_groups and key_share",
+     "sect283k1 in supported_groups and empty key_share",
+     "sect283k1 in supported_groups and key_share",
+     "sect283r1 in supported_groups and empty key_share",
+     "sect283r1 in supported_groups and key_share",
+     "sect409k1 in supported_groups and empty key_share",
+     "sect409k1 in supported_groups and key_share",
+     "sect409r1 in supported_groups and empty key_share",
+     "sect409r1 in supported_groups and key_share",
+     "sect571k1 in supported_groups and empty key_share",
+     "sect571k1 in supported_groups and key_share",
+     "sect571r1 in supported_groups and empty key_share",
+     "sect571r1 in supported_groups and key_share",
+     "unknown (65281) in supported_groups and empty key_share",
+     "unknown (65281) in supported_groups and key_share",
+     "unknown (65282) in supported_groups and empty key_share",
+     "unknown (65282) in supported_groups and key_share"
+    ]
+   }
+  ]
+ },
+ "tls13-mlkem": {
+  "pass": 777
+ },
+ "connection-abort": {
+  "pass": 150
+ },
+ "conversation": {
+  "pass": 2
+ },
+ "cve-2004-0079": {
+  "pass": 4
+ },
+ "cve-2016-6309": {
+  "pass": 4
+ },
+ "early-application-data": {
+  "pass": 5
+ },
+ "fuzzed-ciphertext": {
+  "pass": 338
+ },
+ "hello-request-by-client": {
+  "pass": 3
+ },
+ "interleaved-CKE-with-CCS": {
+  "pass": 4
+ },
+ "invalid-client-hello-w-record-overflow": {
+  "pass": 5116
+ },
+ "invalid-compression-methods": {
+  "pass": 4
+ },
+ "invalid-content-type": {
+  "pass": 5
+ },
+ "no-mlkem-in-old-tls": {
+  "pass": 12
+ },
+ "point-extension": {
+  "pass": 9
+ },
+ "record-layer-fragmentation": {
+  "pass": 24
+ },
+ "version-numbers": {
+  "pass": 9
+ },
+ "zero-length-data": {
+  "pass": 3
+ },
+ "conversation#2": {
+  "pass": 2
+ },
+ "cve-2016-7054": {
+  "pass": 130
+ },
+ "truncating-of-client-hello": {
+  "pass": 174,
+  "failures": [
+   {
+    "kind": "known",
+    "reason": "a message above the size limit gets illegal_parameter",
+    "outcome": "AssertionError: Expected alert description \"decode_error\" does not match received \"illegal_parameter\"",
+    "conversations": [
+     "huge pad: 131584 of \"0\" byte padding",
+     "max pad: 16777021 of \"0\" byte padding"
+    ]
+   }
+  ]
+ },
+ "tls13-no-unknown-groups": {
+  "pass": 259
+ },
+ "extensions": {
+  "pass": 255
+ },
+ "x25519": {
+  "pass": 14,
+  "failures": [
+   {
+    "kind": "outside",
+    "reason": "X448 and finite field Diffie-Hellman are left out",
+    "outcome": "AssertionError: Unexpected message from peer: Alert(fatal, handshake_failure)",
+    "conversations": [
+     "all zero x448 key share",
+     "empty x448 key share",
+     "only secp163k1 group - fallback to DHE",
+     "only unknown group - fallback to DHE",
+     "sanity - negotiate x448",
+     "too big x448 key share",
+     "too small x448 key share",
+     "x448 key share of \"1\""
+    ]
+   },
+   {
+    "kind": "outside",
+    "reason": "wants SHA-1 or finite field Diffie-Hellman",
+    "outcome": "AssertionError: Unexpected message from peer: Alert(fatal, handshake_failure)",
+    "conversations": [
+     "default to P-256 when no groups specified"
+    ]
+   }
+  ]
+ },
+ "ecdhe-rsa-key-exchange-with-bad-messages": {
+  "pass": 8
+ },
+ "chacha20": {
+  "pass": 152
+ },
+ "clienthello-md5": {
+  "pass": 4
+ },
+ "empty-extensions": {
+  "pass": 3
+ },
+ "fuzzed-finished": {
+  "pass": 10
+ },
+ "invalid-cipher-suites": {
+  "pass": 27
+ },
+ "invalid-client-hello": {
+  "pass": 7926,
+  "failures": [
+   {
+    "kind": "known",
+    "reason": "the changed length still gives a hello that can be read, so another alert follows, the same as from AWS-LC",
+    "outcome": "AssertionError: Expected alert description \"decode_error\" does not match received \"handshake_failure\"",
+    "conversations": [
+     "cipher suites len fuzz to 16 w/ext",
+     "compression methods len fuzz to 21",
+     "compression methods len fuzz to 26 w/ext"
+    ]
+   },
+   {
+    "kind": "known",
+    "reason": "the changed length still gives a hello that can be read, so another alert follows, the same as from AWS-LC",
+    "outcome": "AssertionError: Expected alert description \"decode_error\" does not match received \"illegal_parameter\"",
+    "conversations": [
+     "cipher suites len fuzz to 30 w/ext"
+    ]
+   }
+  ]
+ },
+ "invalid-session-id": {
+  "pass": 3
+ },
+ "invalid-version": {
+  "pass": 3
+ },
+ "message-duplication": {
+  "pass": 10
+ },
+ "openssl-3712": {
+  "pass": 2
+ },
+ "truncating-of-finished": {
+  "pass": 4
+ },
+ "sig-algs": {
+  "pass": 15,
+  "failures": [
+   {
+    "kind": "outside",
+    "reason": "needs a certificate with an RSA-PSS key",
+    "outcome": "AssertionError: Unexpected message from peer: Alert(fatal, handshake_failure)",
+    "conversations": [
+     "rsa_pss_pss_sha256 only",
+     "rsa_pss_pss_sha384 only",
+     "rsa_pss_pss_sha512 only"
+    ]
+   }
+  ]
+ },
+ "unsupported-curve-fallback": {
+  "pass": 2,
+  "failures": [
+   {
+    "kind": "outside",
+    "reason": "wants finite field Diffie-Hellman when no curve fits",
+    "outcome": "AssertionError: Unexpected message from peer: Alert(fatal, handshake_failure)",
+    "conversations": [
+     "check for unsupported curve fallback"
+    ]
+   }
+  ]
+ },
+ "renegotiation-disabled": {
+  "pass": 2
+ },
+ "renegotiation-disabled-client-cert": {
+  "pass": 2
+ },
+ "signature-algorithms": {
+  "pass": 274
+ },
+ "serverhello-random": {
+  "pass": 96
+ },
+ "ecdhe-padded-shared-secret": {
+  "pass": 4,
+  "repeats": "until a shared secret starts with a zero byte",
+  "failures": [
+   {
+    "kind": "outside",
+    "reason": "X448 and finite field Diffie-Hellman are left out",
+    "outcome": "AssertionError: Unexpected message from peer: Alert(fatal, handshake_failure)",
+    "conversations": [
+     "Protocol (3, 3) with x448 group"
+    ]
+   },
+   {
+    "kind": "outside",
+    "reason": "key exchange over P-521 and P-224 is left out",
+    "outcome": "AssertionError: Unexpected message from peer: Alert(fatal, handshake_failure)",
+    "conversations": [
+     "Protocol (3, 3) with secp521r1 group"
+    ]
+   }
+  ]
+ },
+ "tls13-0rtt-garbage": {
+  "pass": 11
+ },
+ "tls13-session-resumption": {
+  "pass": 4,
+  "failures": [
+   {
+    "kind": "known",
+    "reason": "no ticket without extended master secret, which the script does not offer",
+    "outcome": "AssertionError: Server did not send extension(s): session_ticket",
+    "conversations": [
+     "sanity - TLS 1.2",
+     "use TLS 1.2 ticket in TLS 1.3"
+    ]
+   }
+  ]
+ },
+ "tls13-version-negotiation": {
+  "pass": 268
+ },
+ "atypical-padding": {
+  "pass": 10,
+  "failures": [
+   {
+    "kind": "outside",
+    "reason": "CBC suites are left out",
+    "outcome": "AssertionError: Server did not send extension(s): encrypt_then_mac",
+    "conversations": [
+     "2^14 bytes of AppData with 256 bytes of padding (SHA1 + Encrypt then MAC)",
+     "sanity - encrypt then MAC"
+    ]
+   }
+  ]
+ },
+ "client-compatibility": {
+  "pass": 76
+ },
+ "client-hello-max-size": {
+  "pass": 2,
+  "failures": [
+   {
+    "kind": "known",
+    "reason": "a message above the size limit gets illegal_parameter",
+    "outcome": "AssertionError: Unexpected message from peer: Alert(fatal, illegal_parameter)",
+    "conversations": [
+     "max client hello"
+    ]
+   }
+  ]
+ },
+ "extended-master-secret-extension": {
+  "pass": 10,
+  "failures": [
+   {
+    "kind": "outside",
+    "reason": "resumption from a server's cache, or without a key exchange, is left out",
+    "outcome": "AssertionError: Unexpected message from peer: Handshake(certificate)",
+    "conversations": [
+     "EMS with session resume",
+     "EMS with session resume and SHA384 PRF"
+    ]
+   },
+   {
+    "kind": "outside",
+    "reason": "resumption from a server's cache, or without a key exchange, is left out",
+    "outcome": "AssertionError: Unexpected message from peer: Handshake(server_hello)",
+    "conversations": [
+     "EMS with session resume without extension"
+    ]
+   }
+  ]
+ },
+ "invalid-server-name-extension": {
+  "pass": 8,
+  "failures": [
+   {
+    "kind": "known",
+    "reason": "sends decode_error, as AWS-LC does",
+    "outcome": "AssertionError: Expected alert description \"illegal_parameter\" does not match received \"decode_error\"",
+    "conversations": [
+     "SNI name with NULL",
+     "multiple host_names in SNI, RFC 6066 compliance"
+    ]
+   },
+   {
+    "kind": "known",
+    "reason": "sends decode_error, as AWS-LC does",
+    "outcome": "AssertionError: Unexpected message from peer: Alert(fatal, decode_error)",
+    "conversations": [
+     "multiple types in SNI, host_name first",
+     "multiple types in SNI, host_name last"
+    ]
+   },
+   {
+    "kind": "outside",
+    "reason": "the name is the application's to check",
+    "outcome": "AssertionError: Unexpected message from peer: Handshake(server_hello)",
+    "conversations": [
+     "SNI name with ANSI color escapes code",
+     "SNI name with BEL",
+     "SNI name with UTF-8",
+     "incorrect SNI"
+    ]
+   }
+  ]
+ },
+ "invalid-server-name-extension-resumption": {
+  "pass": 3,
+  "failures": [
+   {
+    "kind": "known",
+    "reason": "sends decode_error, as AWS-LC does",
+    "outcome": "AssertionError: Expected alert description \"illegal_parameter\" does not match received \"decode_error\"",
+    "conversations": [
+     "Sanity check, bad SNI"
+    ]
+   },
+   {
+    "kind": "outside",
+    "reason": "resumption from a server's cache is left out",
+    "outcome": "AssertionError: Unexpected message from peer: Alert(fatal, handshake_failure)",
+    "conversations": [
+     "session resume with different SNI",
+     "session resume with malformed SNI"
+    ]
+   }
+  ]
+ },
+ "large-number-of-extensions": {
+  "pass": 21
+ },
+ "legacy-renegotiation": {
+  "pass": 4
+ },
+ "message-skipping": {
+  "pass": 10,
+  "failures": [
+   {
+    "kind": "outside",
+    "reason": "the script fails on its own",
+    "outcome": "AttributeError: 'NoneType' object has no attribute 'makeClientKeyExchange'",
+    "conversations": [
+     "skip Client Hello"
+    ]
+   }
+  ]
+ },
+ "no-heartbeat": {
+  "pass": 7
+ },
+ "renegotiation-changed-clienthello": {
+  "pass": 2
+ },
+ "resumption-with-wrong-ciphers": {
+  "pass": 3,
+  "failures": [
+   {
+    "kind": "outside",
+    "reason": "resumption from a server's cache is left out, tickets are not",
+    "outcome": "AssertionError: Unexpected message from peer: Handshake(certificate)",
+    "conversations": [
+     "sanity - session ID resume"
+    ]
+   },
+   {
+    "kind": "outside",
+    "reason": "resumption from a server's cache, or without a key exchange, is left out",
+    "outcome": "AssertionError: Expected alert description \"illegal_parameter\" does not match received \"handshake_failure\"",
+    "conversations": [
+     "resumption of safe session with NULL cipher"
+    ]
+   },
+   {
+    "kind": "outside",
+    "reason": "resumption from a server's cache, or without a key exchange, is left out",
+    "outcome": "AssertionError: Unexpected message from peer: Handshake(server_hello)",
+    "conversations": [
+     "resumption with cipher from old CH but not selected by server"
+    ]
+   }
+  ]
+ },
+ "sessionID-resumption": {
+  "pass": 4,
+  "failures": [
+   {
+    "kind": "outside",
+    "reason": "resumption from a server's cache is left out, tickets are not",
+    "outcome": "AssertionError: Unexpected message from peer: Handshake(certificate)",
+    "conversations": [
+     "session ID resume"
+    ]
+   }
+  ]
+ },
+ "session-ticket-resumption": {
+  "pass": 0,
+  "whole": "every conversation needs a ticket without extended master secret",
+  "failures": [
+   {
+    "kind": "known",
+    "reason": "no ticket without extended master secret, which the script does not offer",
+    "outcome": "AssertionError: Server did not send extension(s): session_ticket",
+    "conversations": [
+     "renegotiation with removal of session_ticket ext",
+     "session resumption with empty session_id",
+     "session resumption with random session_id",
+     "session resumption with renegotiation"
+    ]
+   },
+   {
+    "kind": "known",
+    "reason": "no ticket without extended master secret, which the script does not offer",
+    "outcome": "AssertionError: Server did not send extension(s): session_ticket",
+    "times": 2,
+    "conversations": [
+     "sanity"
+    ]
+   }
+  ]
+ },
+ "sig-algs-renegotiation-resumption": {
+  "pass": 3
+ },
+ "ssl-death-alert": {
+  "pass": 2
+ },
+ "fallback-scsv": {
+  "pass": 29
+ },
+ "ecdhe-rsa-key-exchange": {
+  "pass": 3
+ },
+ "ecdhe-rsa-key-share-random": {
+  "pass": 160,
+  "failures": [
+   {
+    "kind": "outside",
+    "reason": "X448 and finite field Diffie-Hellman are left out",
+    "outcome": "AssertionError: Unexpected message from peer: Alert(fatal, handshake_failure)",
+    "times": 32,
+    "conversations": [
+     "Protocol (3, 3) with x448 group"
+    ]
+   },
+   {
+    "kind": "outside",
+    "reason": "key exchange over P-521 and P-224 is left out",
+    "outcome": "AssertionError: Unexpected message from peer: Alert(fatal, handshake_failure)",
+    "times": 32,
+    "conversations": [
+     "Protocol (3, 3) with secp521r1 group"
+    ]
+   }
+  ]
+ },
+ "ccs": {
+  "pass": 2,
+  "failures": [
+   {
+    "kind": "known",
+    "reason": "sends decode_error, as AWS-LC does",
+    "outcome": "AssertionError: Expected alert description \"unexpected_message\" does not match received \"decode_error\"",
+    "conversations": [
+     "two bytes long CCS"
+    ]
+   }
+  ]
+ },
+ "large-hello": {
+  "pass": 3065,
+  "failures": [
+   {
+    "kind": "known",
+    "reason": "a message above the size limit gets illegal_parameter",
+    "outcome": "AssertionError: Unexpected message from peer: Alert(fatal, illegal_parameter)",
+    "conversations": [
+     "huge hello"
+    ]
+   },
+   {
+    "kind": "outside",
+    "reason": "extensions 18, 47 and 57 are assigned, so the payload is wrong",
+    "outcome": "AssertionError: Unexpected message from peer: Alert(fatal, unsupported_extension)",
+    "conversations": [
+     "multiple extensions 16321",
+     "multiple extensions 16322",
+     "multiple extensions 16323",
+     "multiple extensions 16324",
+     "multiple extensions 16325",
+     "multiple extensions 16326",
+     "multiple extensions 16327",
+     "multiple extensions 16328",
+     "multiple extensions 16329",
+     "multiple extensions 16330",
+     "multiple extensions 16331",
+     "multiple extensions 16332",
+     "multiple extensions 16333",
+     "multiple extensions 16334",
+     "multiple extensions 16335",
+     "multiple extensions 16336",
+     "multiple extensions 16337",
+     "multiple extensions 16338",
+     "multiple extensions 16339",
+     "multiple extensions 16340",
+     "multiple extensions 16341",
+     "multiple extensions 16342",
+     "multiple extensions 16343",
+     "multiple extensions 16344",
+     "multiple extensions 16345",
+     "multiple extensions 16346",
+     "multiple extensions 16347",
+     "multiple extensions 16348",
+     "multiple extensions 16349",
+     "multiple extensions 16350",
+     "multiple extensions 16351",
+     "multiple extensions 16352",
+     "multiple extensions 16353",
+     "multiple extensions 16354",
+     "multiple extensions 16355",
+     "multiple extensions 16356",
+     "multiple extensions 16357",
+     "multiple extensions 16358",
+     "multiple extensions 16359",
+     "multiple extensions 16360",
+     "multiple extensions 16361",
+     "multiple extensions 16362",
+     "multiple extensions 16363",
+     "multiple extensions 16364",
+     "multiple extensions 16365",
+     "multiple extensions 16366",
+     "multiple extensions 16367",
+     "multiple extensions 16368",
+     "multiple extensions 16369",
+     "multiple extensions 16370",
+     "multiple extensions 16371",
+     "multiple extensions 16372",
+     "multiple extensions 16373",
+     "multiple extensions 2044",
+     "multiple extensions 2045",
+     "multiple extensions 2046",
+     "multiple extensions 2047",
+     "multiple extensions 2048",
+     "multiple extensions 2049",
+     "multiple extensions 2050",
+     "multiple extensions 2051",
+     "multiple extensions 4032",
+     "multiple extensions 4033",
+     "multiple extensions 4034",
+     "multiple extensions 4035",
+     "multiple extensions 4036",
+     "multiple extensions 4037",
+     "multiple extensions 4038",
+     "multiple extensions 4039",
+     "multiple extensions 4040",
+     "multiple extensions 4041",
+     "multiple extensions 4042",
+     "multiple extensions 4043",
+     "multiple extensions 4044",
+     "multiple extensions 4045",
+     "multiple extensions 4046",
+     "multiple extensions 4047",
+     "multiple extensions 4048",
+     "multiple extensions 4049",
+     "multiple extensions 4050",
+     "multiple extensions 4051",
+     "multiple extensions 4052",
+     "multiple extensions 4053",
+     "multiple extensions 4054",
+     "multiple extensions 4055",
+     "multiple extensions 4056",
+     "multiple extensions 4057",
+     "multiple extensions 4058",
+     "multiple extensions 4059",
+     "multiple extensions 4060",
+     "multiple extensions 4061",
+     "multiple extensions 4062",
+     "multiple extensions 4063",
+     "multiple extensions 4064",
+     "multiple extensions 4065",
+     "multiple extensions 4066",
+     "multiple extensions 4067",
+     "multiple extensions 4068",
+     "multiple extensions 4069",
+     "multiple extensions 4070",
+     "multiple extensions 4071",
+     "multiple extensions 4072",
+     "multiple extensions 4073",
+     "multiple extensions 4074",
+     "multiple extensions 4075",
+     "multiple extensions 4076",
+     "multiple extensions 4077",
+     "multiple extensions 4078",
+     "multiple extensions 4079",
+     "multiple extensions 4080",
+     "multiple extensions 4081",
+     "multiple extensions 4082",
+     "multiple extensions 4083",
+     "multiple extensions 4084",
+     "multiple extensions 4085",
+     "multiple extensions 4086",
+     "multiple extensions 4087",
+     "multiple extensions 4088",
+     "multiple extensions 4089",
+     "multiple extensions 4090",
+     "multiple extensions 4091",
+     "multiple extensions 4092",
+     "multiple extensions 4093",
+     "multiple extensions 4094",
+     "multiple extensions 4095",
+     "multiple extensions 4096",
+     "multiple extensions 4097",
+     "multiple extensions 4098",
+     "multiple extensions 4099",
+     "multiple extensions 9212",
+     "multiple extensions 9213",
+     "multiple extensions 9214",
+     "multiple extensions 9215",
+     "multiple extensions 9216",
+     "multiple extensions 9217",
+     "multiple extensions 9218",
+     "multiple extensions 9219"
+    ]
+   }
+  ]
+ },
+ "extensions#2": {
+  "pass": 35,
+  "failures": [
+   {
+    "kind": "outside",
+    "reason": "the script fails before it connects",
+    "outcome": "ValueError: Can't represent value in specified length",
+    "conversations": [
+     "16383 extensions",
+     "16383 extensions last empty"
+    ]
+   }
+  ]
+ },
+ "alpn-negotiation": {
+  "pass": 13,
+  "failures": [
+   {
+    "kind": "outside",
+    "reason": "resumption from a server's cache is left out",
+    "outcome": "AssertionError: Unexpected message from peer: Handshake(certificate)",
+    "conversations": [
+     "resumption with alpn",
+     "resumption with alpn change",
+     "resumption without alpn change"
+    ]
+   }
+  ]
+ },
+ "tls13-non-support": {
+  "pass": 53
+ },
+ "downgrade-protection": {
+  "pass": 3
+ },
+ "tls13-lengths": {
+  "pass": 1002
+ },
+ "lengths": {
+  "pass": 1002
+ },
+ "tls13-certificate-request": {
+  "pass": 4
+ },
+ "tls13-certificate-verify": {
+  "pass": 2069
+ },
+ "tls13-ecdsa-in-certificate-verify": {
+  "pass": 572
+ },
+ "certificate-malformed": {
+  "pass": 1648,
+  "failures": [
+   {
+    "kind": "known",
+    "reason": "the bytes of the next message complete the certificate, and what is left of it is unexpected_message",
+    "outcome": "AssertionError: Expected alert description \"bad_certificate\" does not match received \"unexpected_message\"",
+    "conversations": [
+     "fuzz empty certificate - overall 7, certs 4, cert 1",
+     "fuzz empty certificate - overall 8, certs 5, cert 2"
+    ]
+   }
+  ]
+ },
+ "certificate-verify": {
+  "pass": 5
+ },
+ "certificate-verify-malformed": {
+  "pass": 267
+ },
+ "certificate-verify-malformed-sig": {
+  "pass": 6
+ },
+ "rsa-sigs-on-certificate-verify": {
+  "pass": 8
+ },
+ "extended-master-secret-extension-with-client-cert": {
+  "pass": 3,
+  "failures": [
+   {
+    "kind": "outside",
+    "reason": "resumption from a server's cache, or without a key exchange, is left out",
+    "outcome": "AssertionError: Unexpected message from peer: Handshake(certificate)",
+    "conversations": [
+     "resume with certificate and EMS"
+    ]
+   }
+  ]
+ },
+ "rsa-pss-sigs-on-certificate-verify": {
+  "pass": 2060,
+  "failures": [
+   {
+    "kind": "outside",
+    "reason": "needs a certificate with an RSA-PSS key",
+    "outcome": "AssertionError: Expected alert description \"decrypt_error\" does not match received \"illegal_parameter\"",
+    "conversations": [
+     "rsa_pss_pss_sha256 in CertificateVerify with rsa key",
+     "rsa_pss_pss_sha384 in CertificateVerify with rsa key",
+     "rsa_pss_pss_sha512 in CertificateVerify with rsa key"
+    ]
+   }
+  ]
+ },
+ "ecdsa-in-certificate-verify": {
+  "pass": 21
+ },
+ "certificate-request": {
+  "pass": 3,
+  "failures": [
+   {
+    "kind": "known",
+    "reason": "lists ecdsa_sign first",
+    "outcome": "AssertionError: Unexpected client certificate types. Got: (ecdsa_sign, rsa_sign), expected: (rsa_sign, ecdsa_sign)",
+    "conversations": [
+     "check cert types in cert request"
+    ]
+   }
+  ]
+ },
+ "tls13-conversation#2": {
+  "pass": 3
+ },
+ "tls13-ecdsa-support": {
+  "pass": 5,
+  "failures": [
+   {
+    "kind": "outside",
+    "reason": "brainpool curves are left out",
+    "outcome": "AssertionError: Unexpected message from peer: Alert(fatal, handshake_failure)",
+    "conversations": [
+     "Test with ecdsa_brainpoolP256r1tls13_sha256",
+     "Test with ecdsa_brainpoolP384r1tls13_sha384",
+     "Test with ecdsa_brainpoolP512r1tls13_sha512"
+    ]
+   },
+   {
+    "kind": "outside",
+    "reason": "needs a P-384 certificate; interop.py has one",
+    "outcome": "AssertionError: Unexpected message from peer: Alert(fatal, handshake_failure)",
+    "conversations": [
+     "Test with ecdsa_secp384r1_sha384"
+    ]
+   },
+   {
+    "kind": "outside",
+    "reason": "needs a P-521 certificate",
+    "outcome": "AssertionError: Unexpected message from peer: Alert(fatal, handshake_failure)",
+    "conversations": [
+     "Test with ecdsa_secp521r1_sha512"
+    ]
+   }
+  ]
+ },
+ "conversation#3": {
+  "pass": 2
+ },
+ "signature-algorithms#2": {
+  "pass": 274
+ }
+}

@@ -1,5 +1,5 @@
 {
-  "AllCurves": [23, 24, 29],
+  "AllCurves": [23, 24, 29, 4588],
   "DisabledTests": {
     "*DTLS*": "DTLS",
     "TLS1-*": "TLS below 1.2",

@@ -1558,8 +1558,12 @@ fn addTlsHarness(
 /// Like AWS-LC, the engine is built optimized even in Debug builds: a debug
 /// build takes 20 ms per handshake and overruns the deadlines of some tests.
 /// Its own unit tests do run in Debug.
-fn tlsLibraryOptimize(optimize: std.builtin.OptimizeMode) std.builtin.OptimizeMode {
-    return if (optimize == .debug) .safe else optimize;
+///
+/// The faster modes keep the safety checks too. This code parses what anyone
+/// on the network sends; a missed bound, an overflow or a null has to stop the
+/// process there instead of being undefined behaviour.
+fn tlsLibraryOptimize(_: std.builtin.OptimizeMode) std.builtin.OptimizeMode {
+    return .safe;
 }
 
 /// A library that takes libssl's place, name included.

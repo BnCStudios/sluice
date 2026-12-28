@@ -270,7 +270,7 @@ const Serve = struct {
             }
             if (serve.config.echo != 0) {
                 if (!writeAll(ssl, request[0..@intCast(got)])) return;
-                if (update_keys) _ = c.SSL_key_update(ssl, c.SSL_KEY_UPDATE_REQUESTED);
+                if (update_keys and !askForUpdate(ssl)) return;
                 update_keys = false;
                 continue;
             }
@@ -294,9 +294,17 @@ const Serve = struct {
                 @memset(answer[0..start], 'z');
                 start = 0;
             }
-            if (update_keys) _ = c.SSL_key_update(ssl, c.SSL_KEY_UPDATE_REQUESTED);
+            if (update_keys and !askForUpdate(ssl)) return;
             update_keys = false;
         }
+    }
+
+    /// Without an update the connection ends, which the client notices.
+    fn askForUpdate(ssl: *c.SSL) bool {
+        if (c.SSL_key_update(ssl, c.SSL_KEY_UPDATE_REQUESTED) == 1) return true;
+        std.debug.print("no key update\n", .{});
+        c.printErrors();
+        return false;
     }
 
     fn bodyLength(request: []const u8) usize {
