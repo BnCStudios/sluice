@@ -117,6 +117,8 @@ const Stream = struct {
     in: std.ArrayList(u8) = .empty,
     /// What hq-interop sends, borrowed. HTTP/3 keeps its own account.
     out: []const u8 = "",
+    /// The request line of an hq-interop client.
+    line: []const u8 = "",
     sent: usize = 0,
     answered: bool = false,
     fin_sent: bool = false,
@@ -201,35 +203,39 @@ const Conn = struct {
                     .{ .name = ":path", .value = url.path },
                 }, true);
             } else {
-                stream.out = try std.fmt.allocPrint(gpa, "GET {s}\r\n", .{url.path});
+                stream.line = try std.fmt.allocPrint(gpa, "GET {s}\r\n", .{url.path});
+                stream.out = stream.line;
                 stream.answered = true;
             }
         }
     }
 
     fn addStream(conn: *Conn, id: i64) !*Stream {
-        const entry = try conn.streams.getOrPut(gpa, id);
-        if (!entry.found_existing) {
-            entry.value_ptr.* = try gpa.create(Stream);
-            entry.value_ptr.*.* = .{};
-        }
-        return entry.value_ptr.*;
+        if (conn.streams.get(id)) |known| return known;
+        const stream = try gpa.create(Stream);
+        errdefer gpa.destroy(stream);
+        stream.* = .{};
+        try conn.streams.put(gpa, id, stream);
+        return stream;
     }
 
     /// The path of a request is complete.
     fn answer(conn: *Conn, id: i64, stream: *Stream, path: []const u8) !void {
-        const file = conn.endpoint.file(path);
+        const file: ?[]const u8, const failure = if (conn.endpoint.file(path)) |bytes| .{ bytes, "" } else |err| blk: {
+            std.debug.print("cannot send {s}: {t}\n", .{ path, err });
+            break :blk .{ null, if (err == error.FileNotFound) "404" else "500" };
+        };
         if (conn.session) |session| {
             var buffer: [20]u8 = undefined;
             const length = std.fmt.bufPrint(&buffer, "{d}", .{if (file) |bytes| bytes.len else 0}) catch unreachable;
             try session.sendResponse(@intCast(id), &.{
-                .{ .name = ":status", .value = if (file == null) "404" else "200" },
+                .{ .name = ":status", .value = if (file == null) failure else "200" },
                 .{ .name = "content-length", .value = length },
             }, file == null);
             if (file) |bytes| try session.sendBody(@intCast(id), bytes, true);
             return;
         }
-        // HTTP/0.9 has no other way to say that there is no such file.
+        // HTTP/0.9 has no other way to say that there is no file.
         stream.out = file orelse {
             _ = c.ngtcp2_conn_shutdown_stream(conn.quic, 0, id, 1);
             return;
@@ -412,6 +418,7 @@ fn vec(bytes: []const u8) c.ngtcp2_vec {
 
 fn destroyStream(stream: *Stream) void {
     stream.in.deinit(gpa);
+    gpa.free(stream.line);
     gpa.destroy(stream);
 }
 
@@ -555,12 +562,12 @@ const Endpoint = struct {
         while (linux.errno(linux.sendto(ep.fd, bytes.ptr, bytes.len, 0, @ptrCast(&to.storage), to.len)) == .INTR) {}
     }
 
-    fn file(ep: *Endpoint, path: []const u8) ?[]const u8 {
+    fn file(ep: *Endpoint, path: []const u8) ![]const u8 {
         if (ep.files.get(path)) |bytes| return bytes;
-        if (std.mem.find(u8, path, "..") != null) return null;
-        const name = std.mem.concat(gpa, u8, &.{ ep.config.www, path }) catch return null;
+        if (std.mem.find(u8, path, "..") != null) return error.FileNotFound;
+        const name = try std.mem.concat(gpa, u8, &.{ ep.config.www, path });
         defer gpa.free(name);
-        const bytes = std.Io.Dir.cwd().readFileAlloc(ep.io, name, gpa, .limited(1 << 30)) catch return null;
+        const bytes = try std.Io.Dir.cwd().readFileAlloc(ep.io, name, gpa, .limited(1 << 30));
         ep.files.put(gpa, gpa.dupe(u8, path) catch outOfMemory(), bytes) catch outOfMemory();
         return bytes;
     }
@@ -811,6 +818,13 @@ fn fetch(ep: *Endpoint) !void {
     const urls = try gpa.alloc(Url, ep.config.urls.items.len);
     for (urls, ep.config.urls.items) |*url, text| url.* = parseUrl(text) catch fatal("bad URL: {s}", .{text});
     if (urls.len == 0) fatal("no URL", .{});
+    var names: std.StringHashMapUnmanaged(void) = .empty;
+    defer names.deinit(gpa);
+    for (urls) |*url| {
+        if (!std.mem.eql(u8, url.authority, urls[0].authority)) fatal("all URLs must name the same server", .{});
+        const entry = try names.getOrPut(gpa, std.fs.path.basename(url.path));
+        if (entry.found_existing and ep.config.downloads != null) fatal("two files would be stored as {s}", .{entry.key_ptr.*});
+    }
     ep.urls = urls;
     const remote = resolve(&urls[0]);
     ep.open(if (remote.storage.family == linux.AF.INET6) .{ .ip6 = .unspecified(0) } else .{ .ip4 = .unspecified(0) });

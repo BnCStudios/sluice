@@ -59,6 +59,7 @@ fn download(identity: peer.Identity, path: *const Path, seed: u64, small: bool) 
 pub fn main(init: std.process.Init) !void {
     const arguments = init.minimal.args.vector;
     const count = if (arguments.len >= 2) try std.fmt.parseInt(usize, std.mem.span(arguments[1]), 10) else 7;
+    if (count == 0) return error.NoSeeds;
     const small = arguments.len == 3 and std.mem.eql(u8, std.mem.span(arguments[2]), "small");
     const identity = try peer.Identity.init();
     defer identity.deinit();
