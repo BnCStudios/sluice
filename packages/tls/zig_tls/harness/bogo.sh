@@ -8,10 +8,10 @@
 # the runner's roots, instead of a callback that decides on its own.
 # The other three lists build on bogo-zig.txt: after --update for zig, run
 # their modes again.
-# The Zig engine gets -loose-errors, since the runner compares libssl's reason
-# codes; alerts are still checked. No mode runs the tests that bogo.json turns
-# off, so that both backends have the same ones. The source is what the build
-# fetched:
+# The runner compares alerts and libssl's reason codes in every mode. Where the
+# Zig engine gives another reason on purpose, the list has both reasons and
+# why. No mode runs the tests that bogo.json turns off, so that both backends
+# have the same ones. The source is what the build fetched:
 #   zig build zig-tls-harness -Dprofile=tls -Dtls-backend=zig -Doptimize=ReleaseSafe
 #   bash packages/tls/zig_tls/harness/bogo.sh zig-pkg/N-V-__8AAE0N8* zig-out/bin/zig-tls-shim zig out
 # Needs go and python3. WORKERS sets the number of tests at once (default 8);
@@ -32,8 +32,7 @@ while [ $# -gt 0 ]; do
 done
 flags=(-pipe -allow-unimplemented -shim-path "$shim" -num-workers "${WORKERS:-8}" -shim-config "$here/bogo.json")
 case $mode in
-  zig | zig-store) flags+=(-loose-errors) ;;
-  aws-lc | aws-lc-store) ;;
+  zig | zig-store | aws-lc | aws-lc-store) ;;
   *) echo "unknown mode $mode" >&2; exit 2 ;;
 esac
 case $mode in *-store) flags+=(-shim-extra-flags -verify-with-store) ;; esac

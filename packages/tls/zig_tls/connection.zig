@@ -670,7 +670,7 @@ pub const Connection = struct {
             .client12_wait_ticket => kind == .new_session_ticket,
             .server_wait_client_hello, .server_wait_second_client_hello => kind == .client_hello,
             .server12_wait_client_key_exchange => kind == .client_key_exchange,
-            .client12_wait_change_cipher_spec, .server12_wait_change_cipher_spec => false,
+            .client12_wait_change_cipher_spec, .server12_wait_change_cipher_spec => return error.UnexpectedRecord,
         };
         if (!expected) return unexpected(length);
         const most = switch (kind) {
@@ -736,7 +736,7 @@ pub const Connection = struct {
 
     fn countEmpty(c: *Connection) Error!void {
         c.empty_records += 1;
-        if (c.empty_records > limits.empty_records_max) return error.UnexpectedMessage;
+        if (c.empty_records > limits.empty_records_max) return error.TooManyEmptyRecords;
     }
 
     /// Processes one record; false when it has not arrived in full.
@@ -787,7 +787,7 @@ pub const Connection = struct {
             },
             .alert => try c.receiveAlert(opened.content),
             .application_data => {
-                if (!c.connected or c.pendingHandshake().len != 0) return error.UnexpectedMessage;
+                if (!c.connected or c.pendingHandshake().len != 0) return c.unexpectedData();
                 if (opened.content.len == 0) {
                     try c.countEmpty();
                     return true;
@@ -800,7 +800,7 @@ pub const Connection = struct {
                 // Keep the bytes until they are read.
                 c.input_length = bytes.len;
             },
-            else => return error.UnexpectedMessage,
+            else => return error.UnexpectedRecord,
         }
         return true;
     }
@@ -834,9 +834,17 @@ pub const Connection = struct {
         return true;
     }
 
+    /// Application data where a handshake message belongs. Where a ServerHello
+    /// should be it has a reason of its own, as in libssl: something on the way
+    /// dropped the ServerHello and let the rest of the flight through.
+    fn unexpectedData(c: *const Connection) Error {
+        const hs = c.hs orelse return error.UnexpectedRecord;
+        return if (hs.state == .client_wait_server_hello) error.DataInsteadOfHandshake else error.UnexpectedRecord;
+    }
+
     fn changeCipherSpec(c: *Connection, body: []const u8) Error!void {
-        const hs = c.hs orelse return error.UnexpectedMessage;
-        if (c.pendingHandshake().len != 0) return error.UnexpectedMessage;
+        const hs = c.hs orelse return error.UnexpectedRecord;
+        if (c.pendingHandshake().len != 0) return error.UnexpectedRecord;
         const ready = switch (hs.state) {
             .client12_wait_change_cipher_spec, .server12_wait_change_cipher_spec => true,
             else => false,
@@ -848,13 +856,12 @@ pub const Connection = struct {
                 .client_wait_server_hello => c.config.max_version == .tls1_3,
                 else => c.version == .tls1_3,
             };
-            if (!allowed or body.len != 1 or body[0] != 1) return error.UnexpectedMessage;
+            if (!allowed or body.len != 1 or body[0] != 1) return error.UnexpectedRecord;
             if (c.version == null) hs.early_change_cipher_spec = true;
             return c.countEmpty();
         }
         // RFC 5246 section 7.1.
-        if (body.len != 1) return error.DecodeError;
-        if (body[0] != 1) return error.IllegalParameter;
+        if (body.len != 1 or body[0] != 1) return error.BadChangeCipherSpec;
         c.reader.wipe();
         c.reader = hs.next_reader;
         hs.next_reader = .none;
@@ -867,7 +874,7 @@ pub const Connection = struct {
         if (content.len != 2) return error.BadAlert;
         const level: types.AlertLevel = @fromBackingInt(content[0]);
         const alert: types.AlertDescription = @fromBackingInt(content[1]);
-        if (level != .warning and level != .fatal) return error.IllegalParameter;
+        if (level != .warning and level != .fatal) return error.UnknownAlertLevel;
         c.alert_received = alert;
         if (alert == .close_notify) {
             c.close_notify_received = true;
@@ -878,7 +885,7 @@ pub const Connection = struct {
         // error, so nothing else may call itself a warning.
         if (c.version == .tls1_3 and alert != .user_canceled) return error.BadAlert;
         c.warning_alerts += 1;
-        if (c.warning_alerts > limits.warning_alerts_max) return error.UnexpectedMessage;
+        if (c.warning_alerts > limits.warning_alerts_max) return error.TooManyWarningAlerts;
     }
 
     fn afterHandshake(c: *Connection, message: Message) Error!void {
@@ -886,7 +893,7 @@ pub const Connection = struct {
         if (c.version == .tls1_2) return error.NoRenegotiation;
         if (message.kind == .new_session_ticket) return client.receiveTicket13(c, message);
         c.key_updates += 1;
-        if (c.key_updates > limits.key_updates_max) return error.UnexpectedMessage;
+        if (c.key_updates > limits.key_updates_max) return error.TooManyKeyUpdates;
         const request = try messages.keyUpdate(message.body());
         const suite = c.suite.?;
         var next = key_schedule.nextTraffic(suite.hash(), c.read_secret.slice());

@@ -869,7 +869,7 @@ test "QUIC refuses data at the wrong level, KeyUpdate and missing parameters" {
     _ = try c.handshake();
     try q.p.start();
     try q.p.server.provideCrypto(.initial, c.output()[5..]);
-    try expectError(error.IllegalParameter, q.p.server.handshake()); // session id
+    try expectError(error.UnexpectedCompatibilityMode, q.p.server.handshake()); // session id
 
     q.p.server_side.alpn = null;
     try q.p.start();

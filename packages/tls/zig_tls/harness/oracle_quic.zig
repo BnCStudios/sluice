@@ -211,7 +211,8 @@ const Setup = struct {
     name: []const u8,
     retry: bool = false,
     resumed: bool = false,
-    verify: c_int = c.SSL_VERIFY_NONE,
+    /// What the server wants of a client certificate.
+    verify: enum { nothing, request, require } = .nothing,
     caller: enum { nobody, one, two } = .nobody,
     trusted: bool = true,
     protocol: [:0]const u8 = "\x02h3",
@@ -219,8 +220,6 @@ const Setup = struct {
     server_parameters: enum { early, late, never } = .late,
     piece: usize = std.math.maxInt(usize),
 };
-
-const required = c.SSL_VERIFY_PEER | c.SSL_VERIFY_FAIL_IF_NO_PEER_CERT;
 
 const setups = [_]Setup{
     .{ .name = "full" },
@@ -231,12 +230,12 @@ const setups = [_]Setup{
     .{ .name = "resumed", .resumed = true },
     .{ .name = "resumed-byte-by-byte", .resumed = true, .piece = 1 },
     .{ .name = "resumed-retry", .resumed = true, .retry = true },
-    .{ .name = "client-certificate", .verify = required, .caller = .one },
-    .{ .name = "client-certificate-resumed", .verify = required, .caller = .one, .resumed = true },
-    .{ .name = "client-certificate-retry", .verify = required, .caller = .one, .retry = true },
-    .{ .name = "client-certificate-refused", .verify = required, .caller = .two },
-    .{ .name = "client-certificate-missing", .verify = required },
-    .{ .name = "client-certificate-optional", .verify = c.SSL_VERIFY_PEER },
+    .{ .name = "client-certificate", .verify = .require, .caller = .one },
+    .{ .name = "client-certificate-resumed", .verify = .require, .caller = .one, .resumed = true },
+    .{ .name = "client-certificate-retry", .verify = .require, .caller = .one, .retry = true },
+    .{ .name = "client-certificate-refused", .verify = .require, .caller = .two },
+    .{ .name = "client-certificate-missing", .verify = .require },
+    .{ .name = "client-certificate-optional", .verify = .request },
     .{ .name = "server-certificate-refused", .trusted = false },
     .{ .name = "no-common-protocol", .protocol = "\x02h4" },
     .{ .name = "no-client-parameters", .client_parameters = false },
@@ -258,14 +257,21 @@ const Contexts = struct {
         }
         if (!files.server_one.use(contexts.server)) oracle.fatal("no server certificate", .{});
         files.trust(contexts.server, "ca-one.pem");
-        c.SSL_CTX_set_verify(contexts.server, setup.verify, null);
+        switch (setup.verify) {
+            .nothing => {}, // as in every new context
+            .request => c.SSL_CTX_set_verify(contexts.server, c.SSL_VERIFY_PEER, null),
+            .require => c.SSL_CTX_set_verify(contexts.server, c.SSL_VERIFY_PEER | c.SSL_VERIFY_FAIL_IF_NO_PEER_CERT, null),
+        }
         oracle.check(c.SSL_CTX_set_session_id_context(contexts.server, "quic", 4));
         c.SSL_CTX_set_alpn_select_cb(contexts.server, chooseH3, null);
-        switch (setup.caller) {
-            .nobody => {},
-            .one => _ = files.client_one.use(contexts.client),
-            .two => _ = files.client_two.use(contexts.client),
-        }
+        // Without its certificate the client would test something else, on
+        // both backends alike.
+        const held = switch (setup.caller) {
+            .nobody => true,
+            .one => files.client_one.use(contexts.client),
+            .two => files.client_two.use(contexts.client),
+        };
+        if (!held) oracle.fatal("no client certificate", .{});
         if (c.SSL_CTX_set_alpn_protos(contexts.client, setup.protocol.ptr, setup.protocol.len) != 0) oracle.fatal("bad protocol", .{});
         _ = c.SSL_CTX_set_session_cache_mode(contexts.client, c.SSL_SESS_CACHE_CLIENT);
         c.SSL_CTX_sess_set_new_cb(contexts.client, keepSession);
@@ -350,7 +356,7 @@ pub fn run(trace: *Trace, files: *const oracle.Files) void {
             defer pair.deinit();
             pair.client.advance();
             pair.finish(std.math.maxInt(usize));
-            trace.line("again", .{});
+            trace.line("again, with a session: {}", .{session != null});
         }
         const offered = session;
         session = null;

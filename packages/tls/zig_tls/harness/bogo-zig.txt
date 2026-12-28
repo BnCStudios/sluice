@@ -187,8 +187,8 @@ PASS AppDataAfterChangeCipherSpec
 PASS AppDataAfterChangeCipherSpec-Empty
 PASS AppDataBeforeHandshake
 PASS AppDataBeforeHandshake-Empty
-PASS BadCBCPadding
-PASS BadCBCPadding255
+FAIL BadCBCPadding [bad error (wanted DECRYPTION_FAILED_OR_BAD_RECORD_MAC, got SSLV3_ALERT_HANDSHAKE_FAILURE/HANDSHAKE_FAILURE_ON_CLIENT_HELLO), tls: no cipher suite supported by both client and server, exit status 1]  # the runner offers only a CBC suite, which the engine leaves out, so the server refuses the ClientHello before any record of that kind
+FAIL BadCBCPadding255 [bad error (wanted DECRYPTION_FAILED_OR_BAD_RECORD_MAC, got SSLV3_ALERT_HANDSHAKE_FAILURE/HANDSHAKE_FAILURE_ON_CLIENT_HELLO), tls: no cipher suite supported by both client and server, exit status 1]  # the runner offers only a CBC suite, which the engine leaves out, so the server refuses the ClientHello before any record of that kind
 PASS BadChangeCipherSpec-1
 PASS BadChangeCipherSpec-2
 PASS BadECDHECurve
@@ -231,14 +231,14 @@ PASS BadFinished-Server
 PASS BadFinished-Server-TLS13
 SKIP BadHelloRequest-1
 SKIP BadHelloRequest-2
-PASS BadRSAClientKeyExchange-1
-PASS BadRSAClientKeyExchange-2
-PASS BadRSAClientKeyExchange-3
-PASS BadRSAClientKeyExchange-4
-PASS BadRSAClientKeyExchange-5
-PASS BadRSAClientKeyExchange-6
-PASS BadRSAClientKeyExchange-7
-PASS BadRSAClientKeyExchange-8
+FAIL BadRSAClientKeyExchange-1 [bad error (wanted DECRYPTION_FAILED_OR_BAD_RECORD_MAC, got UNSUPPORTED_PROTOCOL), remote error: protocol version not supported, exit status 1]  # TLS 1.2 with static RSA only, which the engine leaves out: refused at the ClientHello, before any key exchange
+FAIL BadRSAClientKeyExchange-2 [bad error (wanted DECRYPTION_FAILED_OR_BAD_RECORD_MAC, got UNSUPPORTED_PROTOCOL), remote error: protocol version not supported, exit status 1]  # TLS 1.2 with static RSA only, which the engine leaves out: refused at the ClientHello, before any key exchange
+FAIL BadRSAClientKeyExchange-3 [bad error (wanted DECRYPTION_FAILED_OR_BAD_RECORD_MAC, got UNSUPPORTED_PROTOCOL), remote error: protocol version not supported, exit status 1]  # TLS 1.2 with static RSA only, which the engine leaves out: refused at the ClientHello, before any key exchange
+FAIL BadRSAClientKeyExchange-4 [bad error (wanted DECRYPTION_FAILED_OR_BAD_RECORD_MAC, got UNSUPPORTED_PROTOCOL), remote error: protocol version not supported, exit status 1]  # TLS 1.2 with static RSA only, which the engine leaves out: refused at the ClientHello, before any key exchange
+FAIL BadRSAClientKeyExchange-5 [bad error (wanted DECRYPTION_FAILED_OR_BAD_RECORD_MAC, got UNSUPPORTED_PROTOCOL), remote error: protocol version not supported, exit status 1]  # TLS 1.2 with static RSA only, which the engine leaves out: refused at the ClientHello, before any key exchange
+FAIL BadRSAClientKeyExchange-6 [bad error (wanted DECRYPTION_FAILED_OR_BAD_RECORD_MAC, got UNSUPPORTED_PROTOCOL), remote error: protocol version not supported, exit status 1]  # TLS 1.2 with static RSA only, which the engine leaves out: refused at the ClientHello, before any key exchange
+FAIL BadRSAClientKeyExchange-7 [bad error (wanted DECRYPTION_FAILED_OR_BAD_RECORD_MAC, got UNSUPPORTED_PROTOCOL), remote error: protocol version not supported, exit status 1]  # TLS 1.2 with static RSA only, which the engine leaves out: refused at the ClientHello, before any key exchange
+FAIL BadRSAClientKeyExchange-8 [bad error (wanted DECRYPTION_FAILED_OR_BAD_RECORD_MAC, got UNSUPPORTED_PROTOCOL), remote error: protocol version not supported, exit status 1]  # TLS 1.2 with static RSA only, which the engine leaves out: refused at the ClientHello, before any key exchange
 PASS Basic-Client-RenewTicket-TLS-Async
 PASS Basic-Client-RenewTicket-TLS-Async-ImplicitHandshake
 PASS Basic-Client-RenewTicket-TLS-Async-PackHandshake
@@ -312,9 +312,9 @@ SKIP CertCompressionShrinks-TLS13
 SKIP CertCompressionShrinksClient-TLS13
 SKIP CertCompressionTooLargeClient-TLS13
 SKIP CertCompressionTooSmallClient-TLS13
-PASS CertificateCipherMismatch-ECDSA
-PASS CertificateCipherMismatch-Ed25519
-PASS CertificateCipherMismatch-RSA
+FAIL CertificateCipherMismatch-ECDSA [bad error (wanted WRONG_CERTIFICATE_TYPE, got WRONG_SIGNATURE_TYPE), remote error: illegal parameter, exit status 1]  # the engine compares the signature scheme with the suite, not the certificate, and names the scheme as wrong
+FAIL CertificateCipherMismatch-Ed25519 [bad error (wanted WRONG_CERTIFICATE_TYPE, got SSLV3_ALERT_HANDSHAKE_FAILURE), tls: no common signature algorithms, exit status 1]  # the default list has no Ed25519, so the server finds no scheme and refuses before it sends its certificate
+FAIL CertificateCipherMismatch-RSA [bad error (wanted WRONG_CERTIFICATE_TYPE, got WRONG_SIGNATURE_TYPE), remote error: illegal parameter, exit status 1]  # the engine compares the signature scheme with the suite, not the certificate, and names the scheme as wrong
 PASS CertificateVerificationDoesNotFailOnResume-Client-TLS12-CustomCallback-TLS-Async
 PASS CertificateVerificationDoesNotFailOnResume-Client-TLS12-CustomCallback-TLS-Async-ImplicitHandshake
 PASS CertificateVerificationDoesNotFailOnResume-Client-TLS12-CustomCallback-TLS-Async-PackHandshake
@@ -1200,7 +1200,7 @@ SKIP ExportTrafficSecrets-AEAD-AES128-GCM-SHA256
 SKIP ExportTrafficSecrets-AEAD-AES256-GCM-SHA384
 FAIL ExtendedMasterSecret-NoToNo-Client [unexpected failure, didResume is false, but we expected the opposite, exit status 1]  # no resumption without extended master secret
 FAIL ExtendedMasterSecret-NoToNo-Server [unexpected failure, didResume is false, but we expected the opposite, exit status 1]  # no resumption without extended master secret
-PASS ExtendedMasterSecret-NoToYes-Client
+FAIL ExtendedMasterSecret-NoToYes-Client [bad error (wanted RESUMED_NON_EMS_SESSION_WITH_EMS_EXTENSION, got none), didResume is false, but we expected the opposite, exit status 1]  # a session without extended master secret is never offered, so there is nothing to resume and no error to report
 PASS ExtendedMasterSecret-NoToYes-Server
 SKIP ExtendedMasterSecret-Renego-Downgrade
 SKIP ExtendedMasterSecret-Renego-NoEMS
@@ -1372,7 +1372,7 @@ PASS MinimumVersion-Server2-TLS13-TLS13-TLS
 PASS MinorVersionTolerance
 PASS MissingKeyShare-Client-TLS13
 PASS MissingKeyShare-Server-TLS13
-PASS MissingSignatureAlgorithmsInCertificateRequest-TLS13
+FAIL MissingSignatureAlgorithmsInCertificateRequest-TLS13 [bad error (wanted DECODE_ERROR, got MISSING_EXTENSION), remote error: missing extension, exit status 1]  # the reason says what is missing, and the alert is the missing_extension of RFC 8446 section 4.3.2
 SKIP NPN-Client-TLS-Async
 SKIP NPN-Client-TLS-Async-ImplicitHandshake
 SKIP NPN-Client-TLS-Async-PackHandshake
@@ -1417,7 +1417,7 @@ PASS NoNullCompression-TLS13
 PASS NoSharedCipher
 PASS NoSharedCipher-TLS13
 PASS NoSupportedCurves
-PASS NoSupportedCurves-TLS13
+FAIL NoSupportedCurves-TLS13 [bad error (wanted NO_SHARED_GROUP, got MISSING_EXTENSION), remote error: missing extension, exit status 1]  # a TLS 1.3 ClientHello without supported_groups is refused with missing_extension, as RFC 8446 section 9.2 wants
 PASS NoSupportedVersions
 PASS Null-Client-CA-List
 SKIP OCSPStapling-Client-TLS12-TLS-Async
@@ -1594,8 +1594,8 @@ PASS QUICTransportParams-Server-ClientStandard-ServerStandard-QUIC-TLS13
 PASS RSA-PSS-Default-Sign
 PASS RSA-PSS-Default-Verify
 PASS RSA-PSS-Large
-PASS RSAEphemeralKey
-PASS RSAKeyUsage-Client-WantEncipherment-GotSignature-TLS12
+FAIL RSAEphemeralKey [bad error (wanted UNEXPECTED_MESSAGE, got SSLV3_ALERT_HANDSHAKE_FAILURE/HANDSHAKE_FAILURE_ON_CLIENT_HELLO), tls: no cipher suite supported by both client and server, exit status 1]  # an export suite with static RSA, which the engine never offers, so the server refuses the ClientHello
+FAIL RSAKeyUsage-Client-WantEncipherment-GotSignature-TLS12 [bad error (wanted KEY_USAGE_BIT_INCORRECT, got SSLV3_ALERT_HANDSHAKE_FAILURE/HANDSHAKE_FAILURE_ON_CLIENT_HELLO), tls: no cipher suite supported by both client and server, exit status 1]  # static RSA, which the engine never offers, so the server refuses the ClientHello
 SKIP RSAKeyUsage-Client-WantEncipherment-GotSignature-Unenforced-TLS12
 PASS RSAKeyUsage-Client-WantSignature-GotEncipherment-Enforced-TLS13
 PASS RSAKeyUsage-Client-WantSignature-GotEncipherment-TLS12
@@ -1660,10 +1660,10 @@ PASS RenegotiationInfo-Forbidden-TLS13
 PASS RequestContextInHandshake-TLS13
 PASS RequireAnyClientCertificate-TLS12
 PASS RequireAnyClientCertificate-TLS13
-PASS Resume-Client-CipherMismatch
+FAIL Resume-Client-CipherMismatch [bad error (wanted OLD_SESSION_CIPHER_NOT_RETURNED, got SSLV3_ALERT_HANDSHAKE_FAILURE/HANDSHAKE_FAILURE_ON_CLIENT_HELLO), tls: no cipher suite supported by both client and server, exit status 1]  # static RSA, which the engine never offers, so the server refuses the ClientHello
 PASS Resume-Client-CipherMismatch-TLS13
-PASS Resume-Client-Mismatch-TLS12-TLS13-TLS
-PASS Resume-Client-Mismatch-TLS13-TLS12-TLS
+FAIL Resume-Client-Mismatch-TLS12-TLS13-TLS [bad error (wanted OLD_SESSION_VERSION_NOT_RETURNED, got UNEXPECTED_EXTENSION), local error: bad record MAC, exit status 1]  # a TLS 1.2 session is not offered as a TLS 1.3 key, so the server's answer to one is an extension nobody asked for
+FAIL Resume-Client-Mismatch-TLS13-TLS12-TLS [bad error (wanted OLD_SESSION_VERSION_NOT_RETURNED, got WRONG_CIPHER_RETURNED), remote error: illegal parameter, exit status 1]  # the TLS 1.3 suite in a TLS 1.2 ServerHello is noticed before the session is looked at
 PASS Resume-Client-NoResume-TLS12-TLS12-TLS
 PASS Resume-Client-NoResume-TLS12-TLS13-TLS
 PASS Resume-Client-NoResume-TLS13-TLS12-TLS
@@ -1865,7 +1865,7 @@ SKIP Server-JDK11-TLS12-8
 SKIP Server-JDK11-TLS12-9
 PASS Server-Multiple-Cert-ED25519-Priority-TLS12
 PASS Server-Multiple-Cert-ED25519-Priority-TLS13
-PASS Server-Multiple-Cert-No-ECDSA-TLS12
+FAIL Server-Multiple-Cert-No-ECDSA-TLS12 [bad error (wanted NO_COMMON_SIGNATURE_ALGORITHMS, got NO_SHARED_CIPHER), remote error: handshake failure, exit status 1]  # the engine looks for a suite before a scheme, and the certificate that is left has none in common with the client
 PASS Server-Multiple-Cert-No-ECDSA-TLS13
 PASS Server-Multiple-Cert-No-ED25519-TLS12
 PASS Server-Multiple-Cert-No-ED25519-TLS13
@@ -1977,12 +1977,12 @@ PASS Server-VerifyDefault-RSA_PSS_SHA512-TLS13
 SKIP ServerAcceptsEarlyDataOnHRR-Client-TLS13
 PASS ServerAuth-Enforced
 PASS ServerAuth-Enforced-TLS13
-PASS ServerAuth-NoFallback-TLS13
+FAIL ServerAuth-NoFallback-TLS13 [bad error (wanted NO_COMMON_SIGNATURE_ALGORITHMS, got MISSING_EXTENSION), remote error: missing extension, exit status 1]  # a TLS 1.3 ClientHello without signature_algorithms is refused with missing_extension, as RFC 8446 section 9.2 wants
 SKIP ServerAuth-PeerVerifyPrefs-TLS12
 SKIP ServerAuth-PeerVerifyPrefs-TLS13
 PASS ServerAuth-SignatureType
 PASS ServerAuth-SignatureType-TLS13
-PASS ServerBogusVersion
+FAIL ServerBogusVersion [bad error (wanted UNSUPPORTED_PROTOCOL, got DECODE_ERROR), local error: bad record MAC, exit status 1]  # the bogus number is in legacy_version next to a valid supported_versions, which is a malformed TLS 1.3 ServerHello and not another version
 PASS ServerCipherFilter-ECDSA
 PASS ServerCipherFilter-Ed25519
 PASS ServerCipherFilter-RSA
@@ -2148,16 +2148,16 @@ PASS SkipChangeCipherSpec-Server-TLS13
 PASS SkipClientCertificate-TLS12
 PASS SkipClientCertificate-TLS13
 PASS SkipEarlyData-EarlyDataInTLS12-TLS13
-PASS SkipEarlyData-HRR-FatalAlert-TLS13
-PASS SkipEarlyData-HRR-Interleaved-TLS13
+FAIL SkipEarlyData-HRR-FatalAlert-TLS13 [bad error (wanted SSLV3_ALERT_HANDSHAKE_FAILURE, got WRONG_VERSION_NUMBER), remote error: protocol version not supported, exit status 1]  # after its retry the engine takes only records with version 3.3, and this alert has 3.1
+FAIL SkipEarlyData-HRR-Interleaved-TLS13 [bad error (wanted UNEXPECTED_RECORD, got DECRYPTION_FAILED_OR_BAD_RECORD_MAC), remote error: bad record MAC, exit status 1]  # early data after the second ClientHello began no longer counts as skippable, so it fails as a record under the wrong key
 SKIP SkipEarlyData-HRR-TLS13
-PASS SkipEarlyData-HRR-TooMuchData-TLS13
+FAIL SkipEarlyData-HRR-TooMuchData-TLS13 [bad error (wanted TOO_MUCH_SKIPPED_EARLY_DATA, got ENCRYPTED_LENGTH_TOO_LONG), remote error: record overflow, exit status 1]  # what goes beyond the early data that may be skipped is judged like any other record, which it fails
 PASS SkipEarlyData-Interleaved-TLS13
 PASS SkipEarlyData-OmitEarlyDataExtension-HelloRetryRequest-TLS13
 PASS SkipEarlyData-OmitEarlyDataExtension-TLS13
 PASS SkipEarlyData-SecondClientHelloEarlyData-TLS13
 PASS SkipEarlyData-TLS13
-PASS SkipEarlyData-TooMuchData-TLS13
+FAIL SkipEarlyData-TooMuchData-TLS13 [bad error (wanted TOO_MUCH_SKIPPED_EARLY_DATA, got DECRYPTION_FAILED_OR_BAD_RECORD_MAC), remote error: bad record MAC, exit status 1]  # what goes beyond the early data that may be skipped is judged like any other record, which it fails
 PASS SkipHelloRetryRequest-TLS13
 PASS SkipNewSessionTicket
 PASS SkipServerKeyExchange
@@ -2340,7 +2340,7 @@ SKIP TLS13-EarlyData-UnfinishedWrite-Client-TLS-Async
 SKIP TLS13-EarlyData-UnfinishedWrite-Client-TLS-Async-PackHandshake
 SKIP TLS13-EarlyData-UnfinishedWrite-Client-TLS-Async-SplitHandshakeRecords
 PASS TLS13-Empty-Client-CA-List
-PASS TLS13-EmptyRecords
+FAIL TLS13-EmptyRecords [bad error (wanted DECRYPTION_FAILED_OR_BAD_RECORD_MAC, got UNEXPECTED_MESSAGE), remote error: unexpected message, exit status 1]  # a record without a content type gets the unexpected_message of RFC 8446 section 5.4, and the reason agrees with the alert
 PASS TLS13-ExpectNoSessionTicketOnBadKEMode-Server
 SKIP TLS13-ExpectTicketEarlyDataSupport
 PASS TLS13-HRR-InvalidCompressionMethod
@@ -2377,7 +2377,7 @@ SKIP TLS13-MaxEarlyData-Server-TLS-Sync-PackHandshake
 SKIP TLS13-MaxEarlyData-Server-TLS-Sync-SplitHandshakeRecords
 PASS TLS13-NoTicket-NoAccept
 PASS TLS13-NoTicket-NoMint
-PASS TLS13-OnlyPadding
+FAIL TLS13-OnlyPadding [bad error (wanted DECRYPTION_FAILED_OR_BAD_RECORD_MAC, got UNEXPECTED_MESSAGE), remote error: unexpected message, exit status 1]  # a record without a content type gets the unexpected_message of RFC 8446 section 5.4, and the reason agrees with the alert
 PASS TLS13-RecordPadding
 PASS TLS13-SendBadKEModeSessionTicket-Server
 PASS TLS13-SendNoKEMModesWithPSK-Server
@@ -2501,7 +2501,7 @@ PASS UnsupportedCipherSuite
 PASS UnsupportedCipherSuite-TLS13
 PASS UnsupportedCurve
 PASS UnsupportedCurve-ServerHello-TLS13
-PASS V2ClientHello-EmptyRecordPrefix
+FAIL V2ClientHello-EmptyRecordPrefix [bad error (wanted WRONG_VERSION_NUMBER, got UNEXPECTED_MESSAGE), remote error: unexpected message, exit status 1]  # SSL 2.0 hellos are left out, and the empty handshake record in front is refused already
 PASS V2ClientHello-WarningAlertPrefix
 PASS Verify-ClientAuth-SignatureType
 PASS Verify-ClientAuth-SignatureType-TLS13

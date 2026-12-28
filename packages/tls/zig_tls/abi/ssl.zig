@@ -7,6 +7,7 @@ const zig_tls = @import("zig_tls");
 const aead = @import("aead.zig");
 const errors = @import("errors.zig");
 const ex_data = @import("ex_data.zig");
+const kx = @import("kx.zig");
 const suites = @import("suites.zig");
 const tickets = @import("tickets.zig");
 const certs_mod = @import("certs.zig");
@@ -299,6 +300,7 @@ pub const Ssl = struct {
             .groups = ssl.groups.slice(),
             .verify_schemes = ssl.ctx.overrides.verify_schemes,
             .aead = &aead.provider,
+            .key_exchange = &kx.provider,
             .signing_schemes = ssl.ctx.overrides.signing_schemes,
             .prefer_server_order = ssl.options & @as(u32, c.SSL_OP_CIPHER_SERVER_PREFERENCE) != 0,
             // The hook decides; see `verifyChainHook`.
@@ -576,10 +578,10 @@ pub const Ssl = struct {
                 errors.put(c.SSL_R_CERTIFICATE_VERIFY_FAILED);
                 return false;
             }
-            if (info.peer_chain.len != 0 and !ssl.keepPeer(info.peer_chain[0])) {
-                errors.put(c.ERR_R_INTERNAL_ERROR);
+            if (info.peer_chain.len != 0) ssl.keepPeer(info.peer_chain[0]) catch |err| {
+                if (c.ERR_peek_error() == 0) errors.put(errors.reasonFor(err, null));
                 return false;
-            }
+            };
             ssl.verify_result = ssl.ticket_verify_result;
         } else if (!ssl.has_session) {
             // Only a server gets here without having judged a certificate.
@@ -594,24 +596,29 @@ pub const Ssl = struct {
         return true;
     }
 
-    fn keepPeer(ssl: *Ssl, der: []const u8) bool {
-        const copy = gpa.dupe(u8, der) catch return false;
+    fn keepPeer(ssl: *Ssl, der: []const u8) Error!void {
+        const copy = try gpa.dupe(u8, der);
         const x509 = certs_mod.parse(der) orelse {
             gpa.free(copy);
-            return false;
+            return unreadable();
         };
         c.X509_free(ssl.peer);
         gpa.free(ssl.peer_der);
         ssl.peer = x509;
         ssl.peer_der = copy;
-        return true;
     }
 
     /// Reports an engine error on the queue and tries to send its alert.
     fn fail(ssl: *Ssl, err: Error) void {
         const info = ssl.connection.info();
         // A callback may already have said more than the engine can.
-        if (c.ERR_peek_error() == 0) errors.put(errors.reasonFor(err, info.alert_received));
+        if (c.ERR_peek_error() == 0) {
+            errors.put(errors.reasonFor(err, info.alert_received));
+            // Like libssl, says in addition that the server turned down our
+            // ClientHello, most likely because nothing in it suits both.
+            if (err == error.PeerAlert and info.alert_received == .handshake_failure and ssl.role == .client and info.version == null)
+                errors.put(c.SSL_R_HANDSHAKE_FAILURE_ON_CLIENT_HELLO);
+        }
         if (info.alert_sent != null) ssl.write_shutdown = .failed;
         if (ssl.connection.output().len != 0) {
             const reported: errors.Saved = .take();
@@ -986,10 +993,7 @@ pub const Ssl = struct {
         const stack = c.sk_X509_new_null() orelse return error.OutOfMemory;
         errdefer c.sk_X509_pop_free(stack, c.X509_free);
         for (chain) |der| {
-            const x509 = certs_mod.parse(der) orelse {
-                errors.put(c.SSL_R_CANNOT_PARSE_LEAF_CERT);
-                return error.DecodeError;
-            };
+            const x509 = certs_mod.parse(der) orelse return unreadable();
             if (c.sk_X509_push(stack, x509) == 0) {
                 c.X509_free(x509);
                 return error.OutOfMemory;
@@ -1025,11 +1029,26 @@ pub const Ssl = struct {
                 }
             }
         }
-        if (!ssl.keepPeer(chain[0])) return error.InternalError;
+        try ssl.keepPeer(chain[0]);
         const verdict = try ssl.verdictOn(stack);
         // TLS 1.2 does so last, also when the chain did not have to be good.
         if (!usable) return unusable();
         return verdict;
+    }
+
+    /// libcrypto's reasons for a certificate it cannot read say where in the
+    /// ASN.1 it gave up. Callers look for the one of libssl. A lack of memory
+    /// says nothing about the certificate.
+    fn unreadable() Error {
+        while (true) {
+            const code = c.ERR_get_error();
+            if (code == 0) break;
+            if (c.ERR_GET_REASON(code) != c.ERR_R_MALLOC_FAILURE) continue;
+            c.ERR_clear_error();
+            return error.OutOfMemory;
+        }
+        errors.put(c.SSL_R_CANNOT_PARSE_LEAF_CERT);
+        return error.DecodeError;
     }
 
     fn unusable() Error {
@@ -1185,11 +1204,11 @@ fn verifySignatureHook(ptr: *anyopaque, version: types.ProtocolVersion, scheme: 
     if (ssl.peer == null or !std.mem.eql(u8, ssl.peer_der, leaf)) {
         if (version == .tls1_3) {
             // A leaf that may not sign is never shown to the caller.
-            const x509 = certs_mod.parse(leaf) orelse return error.DecodeError;
+            const x509 = certs_mod.parse(leaf) orelse return Ssl.unreadable();
             defer c.X509_free(x509);
             if (!certs_mod.allowsSignatures(x509)) return Ssl.unusable();
         }
-        if (!ssl.keepPeer(leaf)) return error.DecodeError;
+        try ssl.keepPeer(leaf);
     }
     const key = c.X509_get0_pubkey(ssl.peer) orelse return error.DecodeError;
     certs_mod.verifySignature(key, scheme, version == .tls1_3, message, sig) catch |err| {
@@ -1406,6 +1425,18 @@ fn keyLogHook(ptr: *anyopaque, label: []const u8, client_random: *const [32]u8, 
     defer std.crypto.secureZero(u8, &line);
     const text = std.fmt.bufPrintSentinel(&line, "{s} {x} {x}", .{ label, client_random, secret }, 0) catch return;
     callback(ssl.handle(), text.ptr);
+}
+
+test "a lack of memory is not an unreadable certificate" {
+    try std.testing.expectEqual(null, certs_mod.parse("no certificate"));
+    try std.testing.expectEqual(error.DecodeError, Ssl.unreadable());
+    try std.testing.expectEqual(c.SSL_R_CANNOT_PARSE_LEAF_CERT, c.ERR_GET_REASON(c.ERR_get_error()));
+    try std.testing.expectEqual(0, c.ERR_peek_error());
+    // libcrypto reports the allocation first, then what it was for.
+    errors.put(c.ERR_R_MALLOC_FAILURE);
+    errors.put(c.ERR_R_ASN1_LIB);
+    try std.testing.expectEqual(error.OutOfMemory, Ssl.unreadable());
+    try std.testing.expectEqual(0, c.ERR_peek_error());
 }
 
 test "a ticket resumes only on the kind of transport that issued it" {

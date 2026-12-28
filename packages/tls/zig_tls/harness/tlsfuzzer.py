@@ -4,8 +4,8 @@
 usage: tlsfuzzer.py <tlsfuzzer checkout> <python with tlslite-ng> <zig-tls-peer> <out dir>
                     [--shard I/N] [--jobs J] [--only TEXT] [--update]
 
-The checkout is commit 51aad6e9ae42f5b045fa9b76129fe0746631784d, the python
-has tlslite-ng 0.9.0b2, ecdsa 0.19.2 and kyber-py 1.2.0. Logs and results go
+The checkout has to be commit 51aad6e9ae42f5b045fa9b76129fe0746631784d without
+changes, and the python has tlslite-ng 0.9.0b2, ecdsa 0.19.2 and kyber-py 1.2.0. Logs and results go
 to the out dir. --only runs the scripts whose name contains TEXT. --shard and
 --only are as strict as a full run about the scripts that they leave.
 
@@ -16,8 +16,12 @@ the groups in a ClientHello that names none, and the ServerKeyExchange.
 
 "scripts" in tlsfuzzer.json gives the reasons for whole scripts that are not
 run. tlsfuzzer-expected.json has, for every run of a script, the number of
-conversations that pass and each one that fails with its exact outcome, which
-is the error that the script reports. A second run of a script with other
+conversations that pass, a digest of their names and how often each passed, and
+each one that fails with its exact outcome, which
+is the error that the script reports. So another conversation cannot take the
+place of one that is gone. The names that passed are in the results in the out
+dir. What a script skips has to be just what the list tells it to leave out
+with -e. A second run of a script with other
 arguments has "#2" after its name. "outside" conversations need a feature that
 the library leaves out on purpose, or are wrong themselves; "known" ones are
 differences that stay. Every difference from that file makes the exit status
@@ -25,7 +29,10 @@ differences that stay. Every difference from that file makes the exit status
 another number of passes. So does a script without any pass and one that lists
 "sanity", its own control, unless it has a "whole" reason to be out of scope.
 A script that repeats its conversations until chance has it right has a
-"repeats" reason, and each of its conversations counts as one pass.
+"repeats" reason, and each of its conversations counts as one pass, there and
+in the digest. Where a script picks its conversations by chance, "sample" has
+the form of their names, "length: {}", and the highest number; the digest takes
+any that are in range and passed once for one another.
 "required" in tlsfuzzer.json has the refusals that must stay, in the same form
 and by the same names: if one of these conversations passes or fails in another
 way, a security check may be gone. They count like the "outside" ones, but
@@ -39,6 +46,7 @@ import argparse
 import ast
 import collections
 import concurrent.futures
+import hashlib
 import json
 import os
 import re
@@ -114,27 +122,28 @@ if sys.argv[1:2] == ["--as-gcm"]:
     runpy.run_path(sys.argv[0], run_name="__main__")
     sys.exit(0)
 
+PINNED = "51aad6e9ae42f5b045fa9b76129fe0746631784d"
 COUNTS = ("SKIP", "PASS", "XFAIL", "FAIL", "XPASS")
 
 
 def read_log(text):
     """Returns the counts at the end of a script's output and a list with the
     name and the outcome of each conversation that failed. "passed" has the
-    name of each one that passed, once."""
+    name of each one that passed and how often it did."""
     counts = {}
     for name in COUNTS:
         found = re.findall(rf"^{name}: (\d+)", text, re.M)
         counts[name] = int(found[-1]) if found else 0
-    failed, passed = [], set()
+    failed, passed = [], collections.Counter()
     name, error, trace = None, None, False
     # The end counts as a last conversation.
     for line in text.splitlines() + ["end ..."]:
-        if (start := re.fullmatch(r'"(.*)" repeat \d+\.\.\.|(\S.*) \.\.\.', line)) or line == "Test end":
+        if (start := re.fullmatch(r'"(.*)" repeat \d+(?:\.\.\.)?|(\S.*) \.\.\.', line)) or line == "Test end":
             if name is not None and error:
                 failed.append([name, error])
             name, error, trace = start and (start[1] or start[2]), None, False
         elif line == "OK" and name is not None:
-            passed.add(name)
+            passed[name] += 1
         elif line == "Traceback (most recent call last):":
             error, trace = None, True
         elif trace and line and not line.startswith(" "):
@@ -145,8 +154,9 @@ def read_log(text):
     # The script's own list; what does not agree with it is not understood.
     listed = text.rsplit("FAILED:\n", 1)[1] if "FAILED:\n" in text else ""
     names = [ast.literal_eval(line.strip()) for line in listed.splitlines() if line.startswith("\t")]
-    understood = sorted(names) == sorted(n for n, _ in failed) and len(names) == counts["FAIL"]
-    return {"counts": counts, "passed": sorted(passed), "failed": sorted(failed), "understood": understood}
+    understood = (sorted(names) == sorted(n for n, _ in failed) and len(names) == counts["FAIL"]
+                  and passed.total() == counts["PASS"])
+    return {"counts": counts, "passed": dict(sorted(passed.items())), "failed": sorted(failed), "understood": understood}
 
 
 def replace(path, text):
@@ -181,6 +191,31 @@ def passes(result, entry):
     return len(result["passed"]) if "repeats" in entry else result["counts"]["PASS"]
 
 
+def digest(result, entry):
+    """Stands for the names that passed, each with how often it did unless
+    that is up to chance."""
+    passed = collections.Counter(result["passed"])
+    if sample := entry.get("sample"):
+        numbered = re.compile(re.escape(sample["of"]).replace(re.escape("{}"), "([1-9][0-9]*)"))
+        for name, times in result["passed"].items():
+            if times == 1 and (match := numbered.fullmatch(name)) and int(match[1]) <= sample["to"]:
+                del passed[name]
+                passed[sample["of"]] += 1
+    names = sorted(passed) if "repeats" in entry else sorted(passed.items())
+    return hashlib.sha256(json.dumps(names).encode()).hexdigest()[:32]
+
+
+def wrong_skips(result):
+    """What is wrong with the conversations that did not run."""
+    arguments = result["arguments"]
+    excluded = {value for flag, value in zip(arguments, arguments[1:]) if flag == "-e"}
+    ran = excluded.intersection(result["passed"]) | excluded.intersection(name for name, _ in result["failed"])
+    wrong = [f"ran, but the list leaves it out: {name}" for name in sorted(ran)]
+    if result["counts"]["SKIP"] != len(excluded):
+        wrong.append(f"{result['counts']['SKIP']} conversations skipped, but the list leaves out {len(excluded)}")
+    return wrong
+
+
 def lost_refusals(result, required):
     """What is wrong with the conversations that must be refused."""
     names = {name for refusal in required for name in refusal["conversations"]}
@@ -201,8 +236,8 @@ def expectation(result, old, required):
     grouped = {}
     for (name, outcome), times in collections.Counter((n, o) for n, o in result["failed"] if n not in fixed).items():
         grouped.setdefault((*reasons.get((name, outcome), ("known", "?")), outcome, times), []).append(name)
-    new = {"pass": passes(result, old)}
-    new.update({key: old[key] for key in ("whole", "repeats") if key in old})
+    new = {"pass": passes(result, old), "names": digest(result, old)}
+    new.update({key: old[key] for key in ("whole", "repeats", "sample") if key in old})
     if grouped:
         new["failures"] = [{"kind": k, "reason": r, "outcome": o, **({"times": t} if t > 1 else {}), "conversations": c}
                            for (k, r, o, t), c in sorted(grouped.items())]
@@ -223,6 +258,9 @@ def judge(result, expected, required):
         wrong.append("no conversation passed")
     if passes(result, expected) != expected["pass"]:
         wrong.append(f"{passes(result, expected)} conversations passed, expected {expected['pass']}")
+    if digest(result, expected) != expected.get("names"):
+        wrong.append(f"other conversations passed than expected: digest {digest(result, expected)}, expected {expected.get('names')}")
+    wrong += wrong_skips(result)
     listed = collections.Counter()
     why = {}
     wrong += lost_refusals(result, required)
@@ -254,6 +292,7 @@ parser.add_argument("--only", default="")
 parser.add_argument("--update", action="store_true")
 parser.add_argument("--list")
 parser.add_argument("--expected")
+parser.add_argument("--commit", default=PINNED, help="what the checkout has to be; for selftest.py")
 options = parser.parse_args()
 if options.update and options.list and not options.expected:
     parser.error("--update with a --list of your own needs an --expected of your own, or it would drop the other scripts")
@@ -263,7 +302,27 @@ options.expected = options.expected or os.path.join(here, "tlsfuzzer-expected.js
 
 source = os.path.abspath(options.source)
 python = os.path.abspath(options.python)
+
+
+def git(*arguments):
+    done = subprocess.run(["git", "-C", source, *arguments], capture_output=True, text=True)
+    if done.returncode:
+        sys.exit(f"{source} is not a checkout that can be verified: {done.stderr.strip()}")
+    return done.stdout.strip()
+
+
+# A directory inside another checkout would answer with that one's commit.
+if os.path.realpath(git("rev-parse", "--show-toplevel")) != os.path.realpath(source):
+    sys.exit(f"{source} is not the top of a checkout")
+if (commit := git("rev-parse", "HEAD")) != options.commit:
+    sys.exit(f"the tlsfuzzer checkout is {commit}, not {options.commit}")
+# Its scripts import from there, so files that git does not know count too.
+changed = [line for line in git("status", "--porcelain", "--untracked-files=all", "--ignored").splitlines() if not re.fullmatch(r"(?:!!|\?\?) (.*/)?__pycache__/(.*)", line)]
+if changed:
+    sys.exit("the tlsfuzzer checkout has changes:\n" + "\n".join(changed))
 out = os.path.abspath(options.out)
+if os.path.commonpath([os.path.realpath(out), os.path.realpath(source)]) == os.path.realpath(source):
+    sys.exit("the out dir is inside the tlsfuzzer checkout, which has to stay as it is")
 os.makedirs(out, exist_ok=True)
 with open(options.list) as f:
     lists = json.load(f)
@@ -311,7 +370,7 @@ def run(index, port, test, group):
             code = "timeout"
     with open(path, errors="replace") as log:
         text = log.read()
-    return dict(read_log(text), key=keys[index], test=" ".join(test), code=code, seconds=round(time.monotonic() - started), log=os.path.basename(path))
+    return dict(read_log(text), key=keys[index], test=" ".join(test), arguments=arguments, code=code, seconds=round(time.monotonic() - started), log=os.path.basename(path))
 
 
 # Stopping this script must stop its server too.
@@ -353,7 +412,7 @@ for group in groups:
 if options.update:
     for r in results:
         refusals = required.get(r["key"], [])
-        if not broke_down(r) and not lost_refusals(r, refusals):
+        if not broke_down(r) and not lost_refusals(r, refusals) and not wrong_skips(r):
             expected[r["key"]] = expectation(r, expected.get(r["key"], {}), refusals)
     # In the order of the scripts, so that changes stay where they are.
     for key in sorted(expected.keys() - set(keys)):

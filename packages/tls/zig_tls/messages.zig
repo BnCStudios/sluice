@@ -83,15 +83,16 @@ pub fn emptyBody(body: []const u8) Error!void {
 /// Shape shared by ALPN in both directions; returns the list itself.
 pub fn protocolNameList(body: []const u8) Error![]const u8 {
     var r = Reader.init(body);
-    const list = try r.vectorMin(u16, 2);
+    const list = try r.vector(u16);
     try r.finish();
+    if (list.len < 2) return error.BadProtocolNames;
     try checkProtocolNames(list);
     return list;
 }
 
 pub fn checkProtocolNames(list: []const u8) Error!void {
     var names = Reader.init(list);
-    while (!names.empty()) _ = try names.vectorMin(u8, 1);
+    while (!names.empty()) _ = names.vectorMin(u8, 1) catch return error.BadProtocolNames;
 }
 
 /// The single name in a server's ALPN answer.
@@ -134,7 +135,7 @@ pub const KeyShares = struct {
         while (!list.empty()) {
             if (!seen.insert(@backingInt((try keyShare(&list)).group))) duplicate = true;
         }
-        if (duplicate) return error.IllegalParameter;
+        if (duplicate) return error.DuplicateKeyShare;
         return .{ .bytes = bytes };
     }
 
@@ -187,13 +188,13 @@ pub const PskOffer = struct {
             _ = try ids.vectorMin(u16, 1);
             _ = try ids.int(u32);
             // RFC 8446 section 4.2.11: one binder for each identity.
-            if (macs.empty()) return error.IllegalParameter;
+            if (macs.empty()) return error.BinderCountMismatch;
             // One of a wrong length fails its check, like any wrong binder.
             _ = try macs.vector(u8);
         }
         if (!macs.empty()) {
             while (!macs.empty()) _ = try macs.vector(u8);
-            return error.IllegalParameter;
+            return error.BinderCountMismatch;
         }
         return offer;
     }
@@ -312,7 +313,7 @@ pub const ClientHello = struct {
 
         var it = hello.extensions.iterator();
         while (it.next()) |entry| {
-            if (hello.psk != null) return error.IllegalParameter; // must be last
+            if (hello.psk != null) return error.PskNotLast;
             switch (entry.kind) {
                 .server_name => hello.server_name = try whole([]const u8, entry.body, serverName),
                 .supported_groups => hello.supported_groups = try whole(List16, entry.body, list16In16),
@@ -370,7 +371,7 @@ pub const ServerHello = struct {
         if (!r.empty()) {
             const list = try r.vector(u16);
             const modern = (Extensions{ .bytes = list }).find(.supported_versions) != null;
-            hello.extensions = try .parse(list, if (modern) error.IllegalParameter else error.DecodeError);
+            hello.extensions = try .parse(list, if (modern) error.DuplicateExtension else error.DecodeError);
         }
         try r.finish();
         return hello;
@@ -401,7 +402,7 @@ pub fn certificate13(body: []const u8, buffer: *ChainBuffer) Error![]const []con
     var extended = false;
     while (!list.empty()) : (count += 1) {
         const cert = try list.vectorMin(u24, 1);
-        const extensions: Extensions = try .parse(try list.vector(u16), error.IllegalParameter);
+        const extensions: Extensions = try .parse(try list.vector(u16), error.DuplicateExtension);
         if (extensions.bytes.len != 0) extended = true;
         if (count == buffer.len) return error.BadCertificate;
         buffer[count] = cert;
@@ -440,7 +441,7 @@ pub fn certificateVerify(body: []const u8) Error!Signature {
 pub fn certificateRequest13(body: []const u8) Error!List16 {
     var r = Reader.init(body);
     const context = try r.vector(u8);
-    const extensions: Extensions = try .parse(try r.vector(u16), error.IllegalParameter);
+    const extensions: Extensions = try .parse(try r.vector(u16), error.DuplicateExtension);
     try r.finish();
     if (context.len != 0) return error.IllegalParameter;
     if (extensions.find(.certificate_authorities)) |names| _ = try whole([]const u8, names, distinguishedNames);
@@ -472,7 +473,7 @@ pub const ServerKeyExchange = struct {
     pub fn parse(body: []const u8) Error!ServerKeyExchange {
         var r = Reader.init(body);
         // Explicit curves are long gone; only named_curve (3) is allowed.
-        if (try r.int(u8) != 3) return error.IllegalParameter;
+        if (try r.int(u8) != 3) return error.WrongCurve;
         const group = try r.int(u16);
         const public = try r.vectorMin(u8, 1);
         const params = body[0 .. body.len - r.rest.len];
@@ -500,7 +501,7 @@ pub const NewSessionTicket13 = struct {
             .nonce = try r.vector(u8),
             .ticket = try r.vectorMin(u16, 1),
         };
-        const extensions: Extensions = try .parse(try r.vector(u16), error.IllegalParameter);
+        const extensions: Extensions = try .parse(try r.vector(u16), error.DuplicateExtension);
         try r.finish();
         if (extensions.find(.early_data)) |max| _ = try wholeInt(u32, max);
         return out;
@@ -540,20 +541,20 @@ test "extension lists refuse duplicates and bad lengths" {
 test "ALPN answers hold exactly one non-empty name" {
     try std.testing.expectEqualStrings("h2", try selectedProtocol(&.{ 0, 3, 2, 'h', '2' }));
     try std.testing.expectError(error.DecodeError, selectedProtocol(&.{ 0, 4, 1, 'a', 1, 'b' }));
-    try std.testing.expectError(error.DecodeError, selectedProtocol(&.{ 0, 1, 0 }));
-    try std.testing.expectError(error.DecodeError, selectedProtocol(&.{ 0, 2, 0, 0 }));
+    try std.testing.expectError(error.BadProtocolNames, selectedProtocol(&.{ 0, 1, 0 }));
+    try std.testing.expectError(error.BadProtocolNames, selectedProtocol(&.{ 0, 2, 0, 0 }));
 }
 
 test "duplicate key shares and unmatched binders are refused" {
     var r = Reader.init(&.{ 0, 10, 0, 29, 0, 1, 1, 0, 29, 0, 1, 2 });
-    try std.testing.expectError(error.IllegalParameter, KeyShares.read(&r));
+    try std.testing.expectError(error.DuplicateKeyShare, KeyShares.read(&r));
     const identity = [_]u8{ 0, 7, 0, 1, 9, 0, 0, 0, 0 };
     const binder = [_]u8{32} ++ @as([32]u8, @splat(1));
     var good = Reader.init(&(identity ++ [_]u8{ 0, 33 } ++ binder));
     const offer = try PskOffer.read(&good);
     try std.testing.expectEqual(@as(usize, 35), offer.binders_length);
     var extra = Reader.init(&(identity ++ [_]u8{ 0, 66 } ++ binder ++ binder));
-    try std.testing.expectError(error.IllegalParameter, PskOffer.read(&extra));
+    try std.testing.expectError(error.BinderCountMismatch, PskOffer.read(&extra));
 }
 
 test "certificate lists refuse empty entries, extensions and overlong chains" {

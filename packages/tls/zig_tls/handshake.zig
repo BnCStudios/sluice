@@ -236,8 +236,8 @@ pub const Draft = struct {
     }
 };
 
-pub fn random(c: *Connection) kx.Random {
-    return .{ .ptr = c.config.hooks.ptr, .fill = c.config.hooks.randomFn };
+pub fn random(c: *Connection) kx.Source {
+    return .{ .ptr = c.config.hooks.ptr, .fill = c.config.hooks.randomFn, .provider = c.config.key_exchange };
 }
 
 pub fn fillRandom(c: *Connection, out: []u8) void {
@@ -334,8 +334,8 @@ pub fn sign(credential: *const config.Credential, scheme: SignatureScheme, messa
 /// caller's policy judge the chain. Both must pass before anything else counts.
 pub fn authenticatePeer(c: *Connection, hs: *Handshake, sig: messages.Signature, message: []const u8) Error!void {
     if (hs.chain.len == 0) return error.InternalError;
-    if (std.mem.findScalar(SignatureScheme, c.config.verify_schemes, sig.scheme) == null) return error.IllegalParameter;
-    if (c.version == .tls1_3 and !sig.scheme.isAllowedInTls13()) return error.IllegalParameter;
+    if (std.mem.findScalar(SignatureScheme, c.config.verify_schemes, sig.scheme) == null) return error.WrongSignatureScheme;
+    if (c.version == .tls1_3 and !sig.scheme.isAllowedInTls13()) return error.WrongSignatureScheme;
     const hooks = &c.config.hooks;
     if (hooks.verifySignatureFn) |verify| {
         try verify(hooks.ptr, c.version.?, sig.scheme, hs.chain[0], message, sig.bytes);

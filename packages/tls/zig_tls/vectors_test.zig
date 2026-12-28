@@ -65,7 +65,7 @@ const rfc8448_text = @embedFile("testdata/rfc8448.txt");
 const Script = struct {
     bytes: []const u8,
 
-    fn random(s: *Script) kx.Random {
+    fn random(s: *Script) kx.Source {
         return .{ .ptr = s, .fill = fill };
     }
 
@@ -81,7 +81,7 @@ const Script = struct {
 const Seeded = struct {
     prng: std.Random.DefaultPrng,
 
-    fn random(s: *Seeded) kx.Random {
+    fn random(s: *Seeded) kx.Source {
         return .{ .ptr = s, .fill = fill };
     }
 
@@ -397,8 +397,8 @@ test "a change to any byte of a record is refused" {
                 switch (i) {
                     // Another valid type still fails authentication.
                     0 => switch (@as(ContentType, @fromBackingInt(copy[0]))) {
-                        _ => try expectError(error.UnexpectedMessage, result),
-                        else => try expectError(if (suite.version().? == .tls1_3) error.UnexpectedMessage else error.BadRecordMac, result),
+                        _ => try expectError(error.UnexpectedRecord, result),
+                        else => try expectError(if (suite.version().? == .tls1_3) error.WrongOuterRecord else error.BadRecordMac, result),
                     },
                     1, 2 => try expectError(error.WrongVersionNumber, result),
                     3 => try expectError(if (copy[3] >= 0x80) error.RecordOverflow else error.DecodeError, result),
@@ -511,7 +511,7 @@ test "TLS 1.3 padding" {
         try expectError(error.UnexpectedMessage, openInner(suite, &.{21}, &out));
         for (0..256) |kind| switch (kind) {
             0, 21, 22, 23 => {},
-            else => try expectError(error.UnexpectedMessage, openInner(suite, &.{ 1, @intCast(kind) }, &out)),
+            else => try expectError(error.UnexpectedRecord, openInner(suite, &.{ 1, @intCast(kind) }, &out)),
         };
     }
 }
@@ -524,10 +524,10 @@ test "TLS 1.3 plaintext limit includes the padding" {
     const opened = try openInner(.aes_128_gcm_sha256, inner[0 .. limits.plaintext + 1], &out);
     try expectEqual(limits.plaintext, opened.content.len);
     // One byte of padding or of content too many.
-    try expectError(error.RecordOverflow, openInner(.aes_128_gcm_sha256, inner[0 .. limits.plaintext + 2], &out));
-    try expectError(error.RecordOverflow, openInner(.aes_128_gcm_sha256, inner[0 .. limits.plaintext + 240], &out));
+    try expectError(error.PlaintextTooLong, openInner(.aes_128_gcm_sha256, inner[0 .. limits.plaintext + 2], &out));
+    try expectError(error.PlaintextTooLong, openInner(.aes_128_gcm_sha256, inner[0 .. limits.plaintext + 240], &out));
     inner[limits.plaintext + 1] = 23;
-    try expectError(error.RecordOverflow, openInner(.aes_128_gcm_sha256, inner[0 .. limits.plaintext + 2], &out));
+    try expectError(error.PlaintextTooLong, openInner(.aes_128_gcm_sha256, inner[0 .. limits.plaintext + 2], &out));
     // Past the ciphertext limit the header alone is enough.
     try expectError(error.RecordOverflow, openInner(.aes_128_gcm_sha256, inner[0 .. limits.plaintext + 241], &out));
 }
@@ -548,7 +548,7 @@ test "TLS 1.2 plaintext limit" {
         const result = p.open(out[0..total]);
         if (length == limits.plaintext) {
             try expectEqual(length, (try result).content.len);
-        } else try expectError(error.RecordOverflow, result);
+        } else try expectError(error.PlaintextTooLong, result);
     }
 }
 
@@ -642,7 +642,7 @@ test "missing judges the header alone" {
             const header = [_]u8{ @intCast(kind), 3, 3, 0, 1 };
             if (kind >= 20 and kind <= 23) {
                 try expectEqual(1, try record.missing(&header, limit));
-            } else try expectError(error.UnexpectedMessage, record.missing(&header, limit));
+            } else try expectError(error.UnexpectedRecord, record.missing(&header, limit));
         }
         for (0..65536) |version| {
             const header = [_]u8{ 22, @intCast(version >> 8), @truncate(version), 0, 1 };
@@ -750,9 +750,9 @@ test "both sides of every group agree" {
 fn expectBadShare(group: NamedGroup, peer: []const u8) !void {
     var seeded: Seeded = .{ .prng = .init(2) };
     var share: [kx.public_length_max]u8 = undefined;
-    try expectError(error.IllegalParameter, kx.respond(group, peer, seeded.random(), &share));
+    try expectError(error.BadKeyShare, kx.respond(group, peer, seeded.random(), &share));
     const pair: kx.KeyPair = try .generate(group, seeded.random());
-    try expectError(error.IllegalParameter, pair.clientFinish(peer));
+    try expectError(error.BadKeyShare, pair.clientFinish(peer));
 }
 
 test "shares of any wrong length are refused" {
@@ -766,10 +766,10 @@ test "shares of any wrong length are refused" {
             var out: [kx.public_length_max]u8 = undefined;
             @memcpy(long[0..pair.publicKey().len], pair.publicKey());
             if (length != pair.publicKey().len)
-                try expectError(error.IllegalParameter, kx.respond(group, long[0..length], seeded.random(), &out));
+                try expectError(error.BadKeyShare, kx.respond(group, long[0..length], seeded.random(), &out));
             @memcpy(long[0..from_server], share[0..from_server]);
             if (length != from_server)
-                try expectError(error.IllegalParameter, pair.clientFinish(long[0..length]));
+                try expectError(error.BadKeyShare, pair.clientFinish(long[0..length]));
         }
     }
 }
@@ -839,10 +839,10 @@ test "X25519 values that give an all-zero secret are refused, in the hybrid too"
             var client_share = pair.publicKey()[0..1216].*;
             client_share[1184..].* = peer;
             var out: [kx.public_length_max]u8 = undefined;
-            try expectError(error.IllegalParameter, kx.respond(.x25519_mlkem768, &client_share, seeded.random(), &out));
+            try expectError(error.BadKeyShare, kx.respond(.x25519_mlkem768, &client_share, seeded.random(), &out));
             var tampered = server_share;
             tampered[1088..1120].* = peer;
-            try expectError(error.IllegalParameter, pair.clientFinish(tampered[0..response.public_length]));
+            try expectError(error.BadKeyShare, pair.clientFinish(tampered[0..response.public_length]));
         }
     }
 }
@@ -865,7 +865,7 @@ test "ML-KEM keys with a coefficient of 3329 or more are refused" {
                 bytes[2] = @intCast(value >> 4);
             }
             const result = kx.respond(.x25519_mlkem768, &share, seeded.random(), &out);
-            if (allowed) _ = try result else try expectError(error.IllegalParameter, result);
+            if (allowed) _ = try result else try expectError(error.BadKeyShare, result);
         }
     }
 }

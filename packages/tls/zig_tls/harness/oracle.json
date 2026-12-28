@@ -73,18 +73,6 @@
       ]
     },
     {
-      "reason": "Only the reason code differs; both refuse the input.",
-      "difference": [
-        "--1 SSL APPLICATION_DATA_INSTEAD_OF_HANDSHAKE",
-        "--1 SSL APPLICATION_DATA_INSTEAD_OF_HANDSHAKE",
-        "+-1 SSL UNEXPECTED_MESSAGE",
-        "+-1 SSL UNEXPECTED_MESSAGE"
-      ],
-      "cases": [
-        "io/noise/client/application-data"
-      ]
-    },
-    {
       "reason": "Handshake records must not be empty (RFC 8446 section 5.1). libssl skips one and then finds the end of the input.",
       "difference": [
         "-0 SYSCALL",
@@ -107,18 +95,6 @@
       ],
       "cases": [
         "io/noise/server/sslv2"
-      ]
-    },
-    {
-      "reason": "Only the reason code differs; both refuse the input.",
-      "difference": [
-        "--1 SSL UNEXPECTED_RECORD",
-        "--1 SSL UNEXPECTED_RECORD",
-        "+-1 SSL UNEXPECTED_MESSAGE",
-        "+-1 SSL UNEXPECTED_MESSAGE"
-      ],
-      "cases": [
-        "io/noise/server/application-data"
       ]
     },
     {

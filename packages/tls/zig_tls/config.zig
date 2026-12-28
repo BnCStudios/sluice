@@ -152,6 +152,7 @@ pub const QuicHooks = struct {
 };
 
 pub const AeadProvider = aead.Provider;
+pub const KeyExchangeProvider = @import("kx.zig").Provider;
 
 pub const default_tls13_suites = [_]CipherSuite{ .aes_128_gcm_sha256, .aes_256_gcm_sha384, .chacha20_poly1305_sha256 };
 pub const default_tls12_suites = [_]CipherSuite{
@@ -222,6 +223,8 @@ pub const Config = struct {
     /// Record encryption. Null uses std, whose AES is only fast, and only
     /// constant-time, when the build targets a CPU with AES instructions.
     aead: ?*const AeadProvider = null,
+    /// X25519 and ML-KEM. Null uses std.
+    key_exchange: ?*const KeyExchangeProvider = null,
 
     /// Whom a verified server was verified to be.
     pub fn identity(cfg: *const Config) []const u8 {

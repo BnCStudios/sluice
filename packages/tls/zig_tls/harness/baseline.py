@@ -184,6 +184,15 @@ def read_json(path, status):
         raise Broken(f"no usable results after exit status {status}: {error}")
 
 
+def reasons(wanted, part):
+    """The reason that the runner looked for, and all that the shim printed
+    instead: the difference that this entry excuses, and no other."""
+    if wanted is None:
+        return ""
+    printed = re.findall(r"^\d+:error:[0-9a-f]+:[^:\n]*:[^:\n]*:([^:\n]+):", part, re.M)
+    return f" (wanted {wanted.strip(':') or 'none'}, got {'/'.join(printed) or 'none'})"
+
+
 def bogo_results(path, status, log):
     report = read_json(path, status)
     if report.get("interrupted", True):
@@ -205,17 +214,17 @@ def bogo_results(path, status, log):
     # a refusal is due. Each test has its own part of the log.
     parts = re.split(r"^FAILED \((\S+)\)\n", text, flags=re.M)
     how = dict(zip(parts[1::2], parts[2::2]))
-    pattern = r"(.*?)(?: \(wanted .*?\))?: local error '(.*?)', child error '(.*?)', stdout:\n"
+    pattern = r"(.*?)(?: \(wanted '(.*?)' / '.*?'\))?: local error '(.*?)', child error '(.*?)', stdout:\n"
     for name in failed:
         found = re.match(pattern, how.get(name, ""), re.S)
         if not found:
             raise Broken(f"the log does not tell how {name} failed")
-        kind, local, child = found.groups()
+        kind, wanted, local, child = found.groups()
         # The shim's word for a crash or a broken check, or what ended it.
         if child not in ("none", "exit status 1"):
             raise Broken(f"the shim of {name} broke down: {child}")
         # Bytes and ports change from run to run.
-        text = re.sub(r"\d+\.\d+\.\d+\.\d+:\d+|\b[0-9a-f]{12,}\b", "...", f"{kind}, {local}")
+        text = re.sub(r"\d+\.\d+\.\d+\.\d+:\d+|\b[0-9a-f]{12,}\b", "...", f"{kind}{reasons(wanted, how[name])}, {local}")
         actual[name] = f"FAIL [{' '.join(text.split())[:200]}, {child}]"
     return actual
 
