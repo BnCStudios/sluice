@@ -1,6 +1,6 @@
-# The Zig QUIC engine in the QUIC Interop Runner, against itself, ngtcp2 and
-# quic-go in both roles. It needs images from outside, so it is not a check that
-# a merge waits for.
+# The Zig QUIC engine in the QUIC Interop Runner, on either TLS backend, against
+# itself, ngtcp2 and quic-go in both roles. It needs images from outside, so it
+# is not a check that a merge waits for.
 name: QUIC interop
 
 on:
@@ -10,6 +10,11 @@ on:
   pull_request:
     paths:
       - packages/quic_zig/**
+      - packages/tls/**
+      - packages/http-wire/**
+      - vendor/aws-lc/**
+      - build.zig
+      - build.zig.zon
       - .github/workflows/quic-interop.yml
 
 permissions:
@@ -23,6 +28,11 @@ jobs:
   image:
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        tls: [aws-lc, zig]
+    name: image (${{ matrix.tls }})
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -34,7 +44,7 @@ jobs:
 
       - name: Build the endpoint image
         run: |
-          zig build quic-interop -Dprofile=full -Dquic-backend=zig -Doptimize=ReleaseSafe -Dtarget=x86_64-linux-musl
+          zig build quic-interop -Dprofile=full -Dquic-backend=zig -Dtls-backend=${{ matrix.tls }} -Doptimize=ReleaseSafe -Dtarget=x86_64-linux-musl
           mkdir image
           cp zig-out/bin/quic-interop packages/quic_zig/interop/run_endpoint.sh image/
           docker build -t sluice-quic-interop -f packages/quic_zig/interop/Dockerfile image
@@ -42,7 +52,7 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: image
+          name: image-${{ matrix.tls }}
           path: image.tar.gz
 
   run:
@@ -52,13 +62,14 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
+        tls: [aws-lc, zig]
+        pair:
           - { server: sluice, client: sluice }
           - { server: sluice, client: ngtcp2 }
           - { server: ngtcp2, client: sluice }
           - { server: sluice, client: quic-go }
           - { server: quic-go, client: sluice }
-    name: ${{ matrix.client }} to ${{ matrix.server }}
+    name: ${{ matrix.pair.client }} to ${{ matrix.pair.server }} (${{ matrix.tls }})
     steps:
       - name: Checkout the runner
         uses: actions/checkout@v4
@@ -72,7 +83,7 @@ jobs:
 
       - uses: actions/download-artifact@v4
         with:
-          name: image
+          name: image-${{ matrix.tls }}
 
       - name: Install the runner
         run: |
@@ -90,7 +101,7 @@ jobs:
         run: |
           set -o pipefail
           tests=handshake,transfer,longrtt,chacha20,multiplexing,retry,http3,blackhole,keyupdate,amplificationlimit,handshakeloss,transferloss,handshakecorruption,transfercorruption,ipv6
-          python run.py --server ${{ matrix.server }} --client ${{ matrix.client }} --log-dir logs --json result.json --markdown -t "$tests" | tee output.txt
+          python run.py --server ${{ matrix.pair.server }} --client ${{ matrix.pair.client }} --log-dir logs --json result.json --markdown -t "$tests" | tee output.txt
           # The runner also succeeds if it skips tests as unsupported.
           jq -e --arg tests "$tests" '
             ([.results[][] | select(.result == "succeeded") | .name] | sort) == ($tests | split(",") | sort)' result.json
@@ -98,7 +109,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: ${{ matrix.client }}-to-${{ matrix.server }}
+          name: ${{ matrix.pair.client }}-to-${{ matrix.pair.server }}-${{ matrix.tls }}
           path: |
             result.json
             output.txt
