@@ -302,7 +302,8 @@ pub const limits = struct {
     pub const record_max: usize = record_header + plaintext + tls12_expansion;
     /// Largest record the engine sends, header included.
     pub const sealed_record_max: usize = record_header + plaintext + 1 + 8 + aead_tag;
-    /// Largest handshake message accepted from a peer, without its header.
+    /// Largest handshake message accepted from a peer, without its header, and
+    /// what may wait at QUIC's Initial level, headers included.
     /// `Config.certificate_message_max` counts instead where certificates,
     /// lists of authorities and tickets arrive.
     pub const handshake_message_max: usize = 16 * 1024;
@@ -347,6 +348,9 @@ pub const Error = error{
     IllegalParameter,
     /// A handshake message longer than its kind may be.
     MessageTooLong,
+    /// Our own ClientHello would be longer than servers have to accept: too
+    /// much is configured, or a retry asks for more than there is room for.
+    ClientHelloTooLong,
     UnknownCa,
     AccessDenied,
     DecodeError,
@@ -455,7 +459,7 @@ pub fn alertFor(err: Error) ?AlertDescription {
         error.DecryptError, error.WrongDigest => .decrypt_error,
         error.ProtocolVersion, error.WrongVersionNumber => .protocol_version,
         error.InsufficientSecurity => .insufficient_security,
-        error.InternalError, error.OutOfMemory => .internal_error,
+        error.InternalError, error.OutOfMemory, error.ClientHelloTooLong => .internal_error,
         error.InappropriateFallback => .inappropriate_fallback,
         error.NoRenegotiation => .no_renegotiation,
         error.MissingExtension => .missing_extension,

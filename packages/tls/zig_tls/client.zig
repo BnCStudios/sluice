@@ -21,9 +21,6 @@ const NamedGroup = types.NamedGroup;
 const Session = session_file.Session;
 const SignatureScheme = types.SignatureScheme;
 
-/// Servers may refuse a longer ClientHello, as this engine and libssl do. A
-/// session that does not fit is left out, which costs a full handshake.
-const hello_max = types.limits.handshake_message_max;
 /// Kept free in the first ClientHello for the cookie of a HelloRetryRequest.
 const cookie_reserve = 512;
 const session_id_max = 32;
@@ -62,7 +59,7 @@ fn usableSession(c: *Connection) ?*const Session {
     const cfg = c.config;
     const s = cfg.session orelse return null;
     if (!cfg.enable_tickets) return null;
-    if (s.ticket.len == 0 or s.ticket.len > @as(usize, if (s.by_id) session_id_max else hello_max)) return null;
+    if (s.ticket.len == 0 or s.ticket.len > @as(usize, if (s.by_id) session_id_max else types.limits.handshake_message_max)) return null;
     if (s.version != .tls1_2 and (s.version != .tls1_3 or s.by_id)) return null;
     if (s.suite.version() != s.version) return null;
     if (!s.isFresh(handshake.nowMs(c))) return null;
@@ -131,24 +128,38 @@ fn refuseExtension(hs: *const Handshake, kind: ExtensionType) Error {
     return if (sentExtension(hs, kind)) error.MisplacedExtension else error.UnsupportedExtension;
 }
 
+/// The longest ClientHello, header included, that a server is sure to take:
+/// this engine and libssl refuse more. Over TCP they limit the body. Over QUIC
+/// they limit what may wait at the Initial level, which has the header too.
+fn helloMax(c: *const Connection) usize {
+    const most = types.limits.handshake_message_max;
+    return if (c.config.quic != null) most else 4 + most;
+}
+
+/// Leaves out a session that does not fit the first ClientHello, which costs a
+/// full handshake. The second one must repeat what the first one offered
+/// (RFC 8446 section 4.1.2): the TLS 1.2 ticket as it was, and every key that
+/// suits the server's cipher suite. `retry` has dropped the others. So one that
+/// is still too long after `retryReserve` ends the connection here.
 fn sendClientHello(c: *Connection, hs: *Handshake, cookie: ?[]const u8) Error!void {
     const w = &c.handshake_out;
     var d = try encodeClientHello(c, hs, cookie);
     const holds_ticket = hs.ticket12.len != 0 or (hs.offer != null and hs.offer.?.version == .tls1_3);
-    if (holds_ticket and w.written().len - d.start - 4 > hello_max -| retryReserve(c, hs)) {
+    if (!hs.retried and holds_ticket and w.written().len - d.start > helloMax(c) - retryReserve(c, hs)) {
         w.list.shrinkRetainingCapacity(d.start);
         dropOffer(c, hs);
         d = try encodeClientHello(c, hs, cookie);
     }
+    if (w.written().len - d.start > helloMax(c)) return error.ClientHelloTooLong;
     if (hs.offer) |s| if (s.version == .tls1_3) signBinder(hs, s, w.written()[d.start..]);
     try d.end(c, hs);
 }
 
 /// How much longer the second ClientHello may get than the first: by a cookie
-/// and by one share of the largest group. Without this a retry could push out
-/// a session that the server already means to resume.
+/// and by one share of the largest group. Without this a retry could fail over
+/// a session that the first hello should not have offered.
 fn retryReserve(c: *const Connection, hs: *const Handshake) usize {
-    if (hs.retried or !offers13(c)) return 0;
+    if (!offers13(c)) return 0;
     var sent: usize = 0;
     for (&hs.shares) |*share| if (share.*) |*pair| {
         sent += 4 + pair.publicKey().len;
@@ -159,9 +170,7 @@ fn retryReserve(c: *const Connection, hs: *const Handshake) usize {
     return 6 + cookie_reserve + (largest -| sent);
 }
 
-/// Goes on with a full handshake. After a retry with an unusually long cookie
-/// this also changes the TLS 1.2 ticket, against RFC 8446 section 4.1.2, since
-/// a hello over the limit would have no chance at all.
+/// Goes on with a full handshake. Only for the first ClientHello.
 fn dropOffer(c: *const Connection, hs: *Handshake) void {
     hs.offer = null;
     hs.ticket12 = &.{};
@@ -170,7 +179,7 @@ fn dropOffer(c: *const Connection, hs: *Handshake) void {
 }
 
 /// Fills in the binder at the end of `raw` (RFC 8446 section 4.2.11.2).
-fn signBinder(hs: *const Handshake, s: *const Session, raw: []u8) void {
+pub fn signBinder(hs: *const Handshake, s: *const Session, raw: []u8) void {
     const hash = s.suite.hash();
     const size = hash.digestLength();
     var schedule: key_schedule.Schedule = .init(hash, s.secretSlice());
