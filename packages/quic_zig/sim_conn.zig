@@ -284,5 +284,5 @@ test "two connections complete in every scenario for a range of seeds" {
 
 test "the same seeds give the same connections in every build mode" {
     var seed: u64 = 0;
-    try std.testing.expectEqual(17454689736355388376, try sweep(std.testing.allocator, .chaos, 1000, 16, &seed));
+    try std.testing.expectEqual(293696109780718917, try sweep(std.testing.allocator, .chaos, 1000, 16, &seed));
 }

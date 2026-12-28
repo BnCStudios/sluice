@@ -57,6 +57,8 @@ const ms = std.time.ns_per_ms;
 const records_per_packet = 32;
 /// CRYPTO data that may wait to be sent or acknowledged at each level.
 pub const crypto_send_max = 256 * 1024;
+/// RFC 9002 Section 6.2.3 wants a limit.
+const early_resends_max = 3;
 /// ACK ranges of one frame that count. The rest is as if it were not there.
 const ack_ranges_max = 256;
 /// PATH_CHALLENGE frames that wait for their answer. More are not answered.
@@ -334,6 +336,9 @@ pub const Connection = struct {
     recovery: Recovery,
     amplification: Amplification,
     amplification_limited: bool = false,
+    /// How often a server may still answer a repeated ClientHello before its
+    /// probe timeout.
+    early_resends: u8 = early_resends_max,
     records: Records = .{},
     /// A call is running that callbacks must not make.
     busy: bool = false,
@@ -1265,11 +1270,24 @@ pub const Connection = struct {
             error.OutOfMemory => error.OutOfMemory,
             error.WindowExceeded, error.TooManyRanges => error.CryptoBufferExceeded,
         };
+        if (s == .initial and offset + data.len <= in.offset and fresh.len == 0) c.resendEarly();
         if (fresh.len > 0) try c.feedTls(level, fresh);
         while (in.next()) |more| {
             try c.feedTls(level, more);
             in.consume(c.gpa, more.len);
         }
+    }
+
+    /// The client repeats what the server has: it probably misses the answer.
+    /// Without a round trip estimate the probe timeout is a second and doubles,
+    /// so the answer goes out again now (RFC 9002 Section 6.2.3).
+    fn resendEarly(c: *Connection) void {
+        if (c.role != .server or c.early_resends == 0) return;
+        const out = &c.space(.initial).crypto_out;
+        // Nothing is missing, or it is about to be sent anyway.
+        if (!out.isInFlight() or out.next() != null) return;
+        c.early_resends -= 1;
+        for ([_]Space{ .initial, .handshake }) |s| c.space(s).crypto_out.probe(crypto_send_max);
     }
 
     fn feedTls(c: *Connection, level: Level, bytes: []const u8) FatalError!void {
