@@ -191,6 +191,8 @@ class Hostile:
     def _record(self, stream):
         header = stream.read(5)
         if len(header) < 5:
+            if header:
+                self.records.append("cut off")
             return None
         body = stream.read(struct.unpack(">H", header[3:])[0])
         self.records.append(header[0])

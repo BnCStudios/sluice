@@ -10,7 +10,7 @@
 //! another task reads. Both stop at the line `end`. `requests` runs `--count`
 //! requests at once on one `HttpConnection` with a configuration of its own, and
 //! prints a line for each; `--upload` streams LEN bytes with each, and `--unread`
-//! reads no body until the connection has failed. Without `--ca` the system
+//! reads no body until the connection has failed, which it must. Without `--ca` the system
 //! trust store applies. Loopback is allowed. Prints `ok ...` and the response
 //! body, or `error NAME` with exit status 1.
 
@@ -239,7 +239,11 @@ const Job = struct {
         const head = try request.receiveHead();
         if (job.unread) {
             var left = job.timeout_ms / 10;
-            while (left != 0 and job.connection.failureCause() == null) : (left -= 1) try job.io.sleep(.fromMilliseconds(10), .awake);
+            while (job.connection.failureCause() == null) : (left -= 1) {
+                // Reading now would grant more window.
+                if (left == 0) return error.ConnectionDidNotFail;
+                try job.io.sleep(.fromMilliseconds(10), .awake);
+            }
         }
         var result: Result = .{ .status = head.status, .decoded = request.decodedCodings() != null };
         var hash: std.crypto.hash.sha2.Sha256 = .init(.{});

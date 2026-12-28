@@ -146,6 +146,21 @@ const Wire = struct {
         try self.writer.interface.flush();
     }
 
+    /// Fails unless the client closes the connection between two frames, without
+    /// another request. Half a request is one, and so is an unknown end.
+    fn expectCloseWithoutRequest(self: *Wire) !void {
+        while (true) {
+            _ = self.reader.interface.peekByte() catch |err| return if (err == error.EndOfStream) {} else err;
+            const got = try self.next();
+            try testing.expect(got.header.type != .headers);
+        }
+    }
+
+    /// Fails if the client sends anything before it closes the connection.
+    fn expectClose(self: *Wire) !void {
+        try testing.expectError(error.EndOfStream, self.reader.interface.peekByte());
+    }
+
     /// Reads until the client closes the connection.
     fn drain(self: *Wire) !void {
         _ = self.reader.interface.discardRemaining() catch {};
@@ -842,10 +857,7 @@ test "waiting requests were not processed when the connection ends" {
                     try wire.flush();
                 },
             }
-            while (true) {
-                const got = wire.next() catch return;
-                try testing.expect(got.header.type != .headers);
-            }
+            try wire.expectCloseWithoutRequest();
         }
     };
     for (std.enums.values(End)) |end| {
@@ -2154,10 +2166,7 @@ test "a request whose total limit has passed is not sent when a place opens" {
         fn run(_: *@This(), wire: *Wire) !void {
             try wire.open(&.{.{ .id = .max_concurrent_streams, .value = 1 }});
             _ = try wire.request();
-            while (true) {
-                const got = wire.next() catch return;
-                try testing.expect(got.header.type != .headers);
-            }
+            try wire.expectCloseWithoutRequest();
         }
     };
     const peer = try Peer(Script).start(.{});
@@ -2198,12 +2207,9 @@ test "a request whose total limit passes before the first try is not sent" {
             protocol: Protocol,
 
             fn run(self: *@This(), wire: *Wire) !void {
-                if (self.protocol == .http1) return testing.expectError(error.EndOfStream, readHttp1Head(wire));
+                if (self.protocol == .http1) return wire.expectClose();
                 try wire.open(&.{});
-                while (true) {
-                    const got = wire.next() catch return;
-                    try testing.expect(got.header.type != .headers);
-                }
+                try wire.expectCloseWithoutRequest();
             }
         };
         const peer = try Peer(Script).start(.{ .protocol = protocol });
@@ -2214,10 +2220,13 @@ test "a request whose total limit passes before the first try is not sent" {
         connection.mutex.unlock(io);
         const result = task.await(io);
         if (result) |exchange| exchange.deinit() else |_| {}
+        // Closing with unread settings would reset the connection.
+        const settled = if (protocol == .http2) waitFor(connection, knowsSettings) else {};
         try pause(20);
         connection.close();
         try peer.finish();
         try slept;
+        try settled;
         try testing.expectError(error.TotalTimeout, result);
     }
 }
@@ -2258,7 +2267,8 @@ test "an exchange can go while its body is being sent" {
             try wire.writer.interface.writeAll(&raw);
             try wire.flush();
             while (true) {
-                const got = wire.next() catch return;
+                // The close may cut the last frame.
+                const got = wire.next() catch |err| return if (err == error.EndOfStream) {} else err;
                 if (got.header.type != .data) continue;
                 for (got.payload) |byte| try testing.expectEqual('u', byte);
             }
@@ -2560,8 +2570,7 @@ test "HTTP/1.1 carries one request after the other" {
             _ = try readHttp1Head(wire);
             try out.writeAll("HTTP/1.1 200 OK\r\nContent-Length: 9\r\nConnection: close\r\n\r\n");
             try wire.flush();
-            _ = try readHttp1Head(wire);
-            return error.UsedAfterClose;
+            try wire.expectClose();
         }
     };
     const peer = try Peer(Script).start(.{});
@@ -2587,7 +2596,7 @@ test "HTTP/1.1 carries one request after the other" {
         try testing.expectEqual(error.RequestNotProcessed, err);
     }
     connection.close();
-    try testing.expectError(error.EndOfStream, peer.finish());
+    try peer.finish();
 }
 
 test "HTTP/1.1 fails closed on early, extra and cut-off responses" {
