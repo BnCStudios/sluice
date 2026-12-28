@@ -1415,10 +1415,10 @@ test "a session goes along as long as the whole hello fits, and is left out afte
     const most = types.limits.handshake_message_max;
     const Shape = struct { version: types.ProtocolVersion, newest: types.ProtocolVersion, retry: bool = false, reserve: usize };
     for ([_]Shape{
-        .{ .version = .tls1_3, .newest = .tls1_3, .reserve = 512 },
-        .{ .version = .tls1_3, .newest = .tls1_3, .retry = true, .reserve = 512 + 1184 },
+        .{ .version = .tls1_3, .newest = .tls1_3, .reserve = 518 },
+        .{ .version = .tls1_3, .newest = .tls1_3, .retry = true, .reserve = 518 + 1184 },
         .{ .version = .tls1_2, .newest = .tls1_2, .reserve = 0 },
-        .{ .version = .tls1_2, .newest = .tls1_3, .reserve = 512 },
+        .{ .version = .tls1_2, .newest = .tls1_3, .reserve = 518 },
     }) |shape| {
         const p = try Pair.create(id);
         defer p.destroy();
@@ -1475,7 +1475,7 @@ test "a cookie that leaves no room pushes out the session" {
     const id = try Identity.create(.ed25519, "server");
     defer id.destroy();
     const most = types.limits.handshake_message_max;
-    for (both_versions) |version| for ([_]usize{ 500, 600, 4000 }) |cookie_length| {
+    for (both_versions) |version| for ([_]usize{ 512, 513, 4000 }) |cookie_length| {
         const p = try Pair.create(id);
         defer p.destroy();
         p.setVersion(version);
@@ -1495,7 +1495,7 @@ test "a cookie that leaves no room pushes out the session" {
             try p.start();
             p.client.tamper = &tamper;
             _ = try p.client.handshake();
-            size += most - 512 - hellos.sizes[0];
+            size += most - 518 - hellos.sizes[0];
         }
         try expect(hellos.offered[0]);
         p.client.outputConsume(p.client.output().len);
@@ -1515,7 +1515,7 @@ test "a cookie that leaves no room pushes out the session" {
         while (p.move(&p.server, &p.client)) _ = try p.client.handshake();
         try expectEqual(@as(usize, 2), hellos.count);
         try expect(hellos.sizes[1] <= most);
-        try expectEqual(cookie_length == 500, hellos.offered[1]);
+        try expectEqual(cookie_length == 512, hellos.offered[1]);
     };
 }
 

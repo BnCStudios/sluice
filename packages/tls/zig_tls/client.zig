@@ -155,7 +155,8 @@ fn retryReserve(c: *const Connection, hs: *const Handshake) usize {
     };
     var largest: usize = 0;
     for (c.config.groups) |group| largest = @max(largest, 4 + kx.clientPublicLength(group));
-    return cookie_reserve + (largest -| sent);
+    // The extension around the cookie takes six bytes.
+    return 6 + cookie_reserve + (largest -| sent);
 }
 
 /// Goes on with a full handshake. After a retry with an unusually long cookie
