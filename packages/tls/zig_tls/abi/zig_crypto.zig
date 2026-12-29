@@ -84,6 +84,13 @@ fn decapsulate(seed: *const [64]u8, ciphertext: *const [mlkem_ciphertext_length]
     crypto.kx.mlkemDecapsulate(seed, ciphertext, shared);
 }
 
+/// libcrypto lets a caller wrap an EC key without a curve, or none at all, and
+/// then reads through the null pointer.
+fn groupOf(key: *const c.EVP_PKEY) error{BadPrivateKey}!*const c.EC_GROUP {
+    const ec = c.EVP_PKEY_get0_EC_KEY(key) orelse return error.BadPrivateKey;
+    return c.EC_KEY_get0_group(ec) orelse error.BadPrivateKey;
+}
+
 /// `error.Unsupported` for RSA, P-521 and anything else without Zig code, and
 /// `error.BadPrivateKey` for a key object without a usable private half.
 fn load(key: *const c.EVP_PKEY) error{ Unsupported, BadPrivateKey }!crypto.sign.PrivateKey {
@@ -91,7 +98,7 @@ fn load(key: *const c.EVP_PKEY) error{ Unsupported, BadPrivateKey }!crypto.sign.
     defer std.crypto.secureZero(u8, &bytes);
     const kind: crypto.sign.Kind, const length: usize = switch (c.EVP_PKEY_id(key)) {
         c.EVP_PKEY_ED25519 => .{ .ed25519, 32 },
-        c.EVP_PKEY_EC => switch (c.EC_GROUP_get_curve_name(c.EC_KEY_get0_group(c.EVP_PKEY_get0_EC_KEY(key)))) {
+        c.EVP_PKEY_EC => switch (c.EC_GROUP_get_curve_name(try groupOf(key))) {
             c.NID_X9_62_prime256v1 => .{ .p256, 32 },
             c.NID_secp384r1 => .{ .p384, 48 },
             else => return error.Unsupported,

@@ -889,3 +889,21 @@ test "the Zig cryptography refuses RSA and P-521 keys of our own, with a reason"
         try expectEqual(null, c.SSL_CTX_get0_privatekey(ctx.handle()));
     }
 }
+
+test "the Zig cryptography refuses an EC key without a curve" {
+    if (!backend.zig) return error.SkipZigTest;
+    const ctx = Context.create() orelse return error.Failed;
+    defer ctx.release();
+    for ([_]bool{ false, true }) |wrapped| {
+        const key = c.EVP_PKEY_new() orelse return error.Failed;
+        defer c.EVP_PKEY_free(key);
+        if (wrapped) {
+            const ec = c.EC_KEY_new() orelse return error.Failed;
+            defer c.EC_KEY_free(ec);
+            try expectEqual(1, c.EVP_PKEY_set1_EC_KEY(key, ec));
+        } else try expectEqual(1, c.EVP_PKEY_set_type(key, c.EVP_PKEY_EC));
+        try expectEqual(0, c.SSL_CTX_use_PrivateKey(ctx.handle(), key));
+        try expectEqual(c.SSL_R_UNKNOWN_CERTIFICATE_TYPE, c.ERR_GET_REASON(c.ERR_get_error()));
+        try expectEqual(0, c.ERR_peek_error());
+    }
+}
