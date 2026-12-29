@@ -26,6 +26,24 @@ QUIC requires TLS and works independently of HTTP/2. Add `-Dquic=true` to the `t
 - It sends no datagram above 1200 bytes, since it does not look for a larger path MTU. Large transfers need about a sixth more packets.
 - It has no connection migration, no 0-RTT, no `NEW_TOKEN` and no QUIC v2, and does not mark the packets it sends for ECN. Sluice uses none of these with `ngtcp2` either: on both backends a client whose address or port changes has to connect again.
 
+Goodput of a 10 MB download with `-Dquic-backend` set to `zig` or `ngtcp2`, over the simulated networks of `packages/quic_zig/interop/goodput.zig`, as the median of 21 seeds in Mbit/s. Measured on a Xeon X5570, which has no AES instructions, with `-Doptimize=ReleaseSafe`. Time in the simulation is virtual, so these figures do not depend on the processor, and ReleaseFast gives the same ones.
+
+| Network | `zig` | `ngtcp2` | `ngtcp2`, 1200-byte datagrams |
+| --- | --- | --- | --- |
+| 10 Mbit/s, 30 ms | 9.58 | 9.62 | 9.57 |
+| 50 Mbit/s, 100 ms | 29.98 | 33.50 | 33.49 |
+| 50 Mbit/s, 100 ms, short queue | 29.14 | 33.54 | 33.44 |
+| 50 Mbit/s, 30 ms, 0.1 % loss | 21.19 | 25.17 | 24.57 |
+| 50 Mbit/s, 30 ms, 1 % loss | 3.91 | 5.18 | 4.26 |
+| 10 Mbit/s, 1500 ms | 3.37 | 3.60 | 3.57 |
+
+```sh
+zig build quic-interop -Dprofile=full -Dquic-backend=zig -Dtls-backend=aws-lc -Doptimize=ReleaseSafe
+zig-out/bin/quic-goodput 21   # `21 small` keeps every datagram to 1200 bytes
+```
+
+Where a queue overflows, `zig` is behind because it tracks at most 64 separate runs of received stream data and 32 of acknowledged or lost data, and sends again what does not fit. With both limits raised to 2048 it reached 33.60 Mbit/s on the 100 ms path. At 1 % loss most of the gap is the datagram size. One run of the whole program, median of 5, took 27.8 s of processor time on `zig` and 26.7 s on `ngtcp2` in ReleaseSafe, and 27.9 s and 25.7 s in ReleaseFast; the `zig` engine itself is built as ReleaseSafe in both.
+
 `zig build quic-sim -Dprofile=core -- --scenario chaos --seed 7` replays loss recovery over a simulated network with loss, reordering, duplicates, damage and outages; `--connections` does it with two complete connections. The same seed gives the same digest in every build mode. `zig build quic-interop -Dprofile=full -Dquic-backend=zig` builds a Linux server and client for HTTP/3 and `hq-interop`, which `packages/quic_zig/interop/interop.py` runs against `ngtcp2` and `aioquic`, and the `QUIC interop` workflow runs in the [QUIC Interop Runner](https://github.com/quic-interop/quic-interop-runner) against `ngtcp2` and `quic-go`.
 
 ```zig
