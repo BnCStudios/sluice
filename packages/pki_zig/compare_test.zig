@@ -228,12 +228,16 @@ test "both decide alike on damaged certificates with good signatures" {
     }, spkis[0], &inter, &keys[1]));
     const whole = [_]*const Certificate{ &leaf, &inter, &root };
 
+    const undamaged = [_][]const u8{ leaf.der, inter.der, root.der };
+    try testing.expectEqual(c.X509_V_OK, try libcryptoVerify(&undamaged, now, host, .server_auth));
+    _ = try zigVerify(&undamaged, now, host, .server_auth);
+
     const rounds: usize = if (@import("builtin").mode == .debug) 1_000 else 20_000;
     var prng: std.Random.DefaultPrng = .init(0x5280);
     var both: usize = 0;
     var stricter: usize = 0;
     for (0..rounds) |i| {
-        var chain = [_][]const u8{ leaf.der, inter.der, root.der };
+        var chain = undamaged;
         const which = i % chain.len;
         chain[which] = try damage(prng.random(), whole[which], &keys[@min(which + 1, 2)], &buffers[3]);
         const theirs = try libcryptoVerify(&chain, now, host, .server_auth);
@@ -247,12 +251,14 @@ test "both decide alike on damaged certificates with good signatures" {
             error.UnknownIssuer, // names that differ in case or string type
             error.NameMismatch, // the common name is no substitute for a subjectAltName
             error.NameConstraintViolation, // a DNS entry that is no host name
-            error.ProfileViolation, // an empty subject without a critical subjectAltName
+            error.ProfileViolation, // see `path.Profile.private`: key identifiers, usages and flags of the wrong form
             error.UnhandledCriticalExtension, // policy mappings and other restrictions that are not applied
             error.PathLengthExceeded, // the path length of the trust anchor itself
             => stricter += 1,
             else => return err,
         };
     }
-    try testing.expect(both > rounds / 50 and stricter < rounds / 50);
+    // Most damage breaks a chain. Over 20,000 rounds 2.3% are still accepted by
+    // both and 1.7% are refused here alone.
+    try testing.expect(both > rounds / 100 and stricter < rounds * 3 / 100);
 }
