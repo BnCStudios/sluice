@@ -54,6 +54,8 @@ def app(name):
                     self.wfile.write(self.rfile.read(4))
                     return
                 body = f"{name} {method} {target}".encode()
+                if "authorization" in fields:
+                    body += f" [{fields['authorization']}]".encode()
                 self.wfile.write(b"HTTP/1.1 200 OK\r\nX-App: %s\r\nContent-Length: %d\r\n\r\n" % (name.encode(), len(body)))
                 if method != "HEAD":
                     self.wfile.write(body)
@@ -201,6 +203,13 @@ def check_public_h1(server, name="app"):
         expect(f"absolute-form {scheme}", server.public("POST", f"{scheme}://{HOST}/admin/drain")[2],
                f"{name} POST /admin/drain".encode())
     expect("WebSocket", server.websocket("/admin/live"), (101, b"ping"))
+    # The application's own credentials reach it unchanged; every spelling of the operator's is refused.
+    for value in ("Bearer app-token", "Basic dXNlcjpwYXNz", f"Bearer {TOKEN}x"):
+        expect(f"application credential {value}", server.public("GET", "/admin/login", [f"Authorization: {value}"])[2],
+               f"{name} GET /admin/login [{value}]".encode())
+    for value in (f"Bearer\t{TOKEN}", f"Bearer \t{TOKEN}", f"bearer  {TOKEN}"):
+        status, _, body = server.public("GET", "/admin/login", [f"Authorization: {value}"])
+        expect(f"operator credential {value!r}", (status, body), (403, b""))
 
 
 def check_tricks(request, protocol, name="app"):
