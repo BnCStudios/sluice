@@ -21,6 +21,18 @@ pub const GeneralName = union(enum) {
     const Place = enum { alternative_name, constraint };
 
     fn read(r: *der.Reader, place: Place) der.Error!GeneralName {
+        const name = try readShallow(r, place);
+        if (name == .directory) {
+            var fields: der.Reader = .init(name.directory);
+            _ = try @import("certificate.zig").Name.read(&fields);
+            try fields.finish();
+        }
+        return name;
+    }
+
+    /// Leaves the attributes of a directory name alone. There can be thousands,
+    /// and a constraint is read again for every name it is compared with.
+    fn readShallow(r: *der.Reader, place: Place) der.Error!GeneralName {
         const element = try r.next();
         return switch (element.tag) {
             Tag.constructed(0) => {
@@ -34,12 +46,7 @@ pub const GeneralName = union(enum) {
             },
             Tag.primitive(1) => .{ .email = element.value },
             Tag.primitive(2) => .{ .dns = element.value },
-            Tag.constructed(4) => {
-                var fields: der.Reader = .init(element.value);
-                _ = try @import("certificate.zig").Name.read(&fields);
-                try fields.finish();
-                return .{ .directory = element.value };
-            },
+            Tag.constructed(4) => .{ .directory = element.value },
             Tag.primitive(6) => .{ .uri = element.value },
             Tag.primitive(7) => {
                 const v4: usize, const v6: usize = if (place == .constraint) .{ 8, 32 } else .{ 4, 16 };
@@ -70,7 +77,7 @@ pub const AlternativeNames = struct {
 
         pub fn next(it: *Iterator) ?GeneralName {
             if (it.r.isEmpty()) return null;
-            return GeneralName.read(&it.r, .alternative_name) catch unreachable; // checked by `parse`
+            return GeneralName.readShallow(&it.r, .alternative_name) catch unreachable; // checked by `parse`
         }
     };
 
@@ -207,7 +214,7 @@ pub const Constraints = struct {
             const subtrees = present orelse continue;
             if (subtrees.len == 0) return error.Malformed;
             var it: Subtrees = .init(subtrees);
-            while (try it.read()) |base| switch (base) {
+            while (try it.read(GeneralName.read)) |base| switch (base) {
                 .dns => |name| {
                     if (name.len == 0) continue; // Every name.
                     // A leading dot is for URI constraints only.
@@ -227,17 +234,17 @@ pub const Constraints = struct {
             return .{ .r = .init(contents) };
         }
 
-        fn read(it: *Subtrees) der.Error!?GeneralName {
+        fn read(it: *Subtrees, comptime readName: fn (*der.Reader, GeneralName.Place) der.Error!GeneralName) der.Error!?GeneralName {
             if (it.r.isEmpty()) return null;
             var subtree = try it.r.enter(Tag.sequence);
-            const base = try GeneralName.read(&subtree, .constraint);
+            const base = try readName(&subtree, .constraint);
             // `minimum` has only its default and `maximum` is not used.
             try subtree.finish();
             return base;
         }
 
         fn next(it: *Subtrees) ?GeneralName {
-            return it.read() catch unreachable; // checked by `parse`
+            return it.read(GeneralName.readShallow) catch unreachable; // checked by `parse`
         }
     };
 
@@ -425,6 +432,25 @@ test "constraints of an unsupported kind refuse only paths with such a name" {
     try testing.expectError(error.UnsupportedNameConstraint, others.check(.{ .empty = false, .has_email = false }, null, &budget));
     try testing.expectError(error.UnsupportedNameConstraint, email.check(.{ .empty = false, .has_email = true }, null, &budget));
     try email.check(.{ .empty = false, .has_email = false }, null, &budget);
+}
+
+test "a comparison costs the same however long the constraint is" {
+    var buffer: [16_000]u8 = undefined;
+    var w: der.Writer = .init(&buffer);
+    var open: [5]usize = undefined;
+    for (&open, [_]u8{ Tag.sequence, Tag.constructed(1), Tag.sequence, Tag.constructed(4), Tag.sequence }) |*start, tag| start.* = try w.open(tag);
+    for (0..1_000) |_| try w.bytes("\x31\x0a\x30\x08\x06\x03\x55\x04\x03\x0c\x01x");
+    std.mem.reverse(usize, &open);
+    for (open) |start| try w.close(start);
+    der.work = 0;
+    const limits: Constraints = try .parse(w.written());
+    try testing.expect(der.work > 4_000); // each attribute is read here
+    const list: AlternativeNames = try .parse(sequence(comptime tlv(Tag.primitive(2), "a.test") ++ tlv(Tag.primitive(2), "b.test")));
+    var budget: Budget = .{ .left = 1_000 };
+    der.work = 0;
+    for (0..300) |_| try limits.check(.{ .empty = true, .has_email = false }, list, &budget);
+    try testing.expectEqual(100, budget.left);
+    try testing.expect(der.work <= 900 * 4);
 }
 
 test "malformed constraints are refused and comparisons are limited" {

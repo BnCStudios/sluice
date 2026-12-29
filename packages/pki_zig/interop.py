@@ -4,7 +4,8 @@ PKI and the openssl command line.
 
     python3 interop.py zig-out/bin/pki-check
 
-`zig build pki-check` puts the program there.
+`zig build pki-check -- make DIRECTORY` puts the program there and writes the
+first set of files into an existing directory.
 """
 import subprocess
 import sys

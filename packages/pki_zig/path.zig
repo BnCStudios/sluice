@@ -38,6 +38,7 @@ pub const Limits = struct {
     depth: u8 = 8,
     /// Issuers tried, over the whole search.
     steps: u32 = 2_000,
+    /// A large RSA key counts as eight.
     signature_checks: u32 = 100,
     name_checks: u32 = 250_000,
 };
@@ -108,6 +109,17 @@ pub const Budget = struct {
         if (counter.* == 0) return error.LimitExceeded;
         counter.* -= 1;
     }
+
+    /// An RSA key above 4096 bits or with an exponent above 24 bits takes up to
+    /// eight times as long as the slowest other key, and counts so.
+    fn spendSignature(budget: *Budget, issuer: *const Certificate) error{LimitExceeded}!void {
+        const cost: u32 = switch (issuer.key) {
+            .rsa => |rsa| if (rsa.modulus.len > 512 or rsa.exponent.len > 3) 8 else 1,
+            else => 1,
+        };
+        if (budget.signature_checks < cost) return error.LimitExceeded;
+        budget.signature_checks -= cost;
+    }
 };
 
 /// A path under construction, from the leaf up. Each step checks one more
@@ -170,7 +182,7 @@ pub const Path = struct {
             }
         }
         if (!verified) {
-            try Budget.spend(&path.budget.signature_checks);
+            try path.budget.spendSignature(issuer);
             try subject.signed.verifyWith(issuer.spki);
         }
         path.buffer[path.len] = issuer;
@@ -184,13 +196,6 @@ pub const Path = struct {
         return count;
     }
 
-    /// The same key under the same name again adds nothing to a path.
-    fn contains(path: *const Path, cert: *const Certificate) bool {
-        for (path.certificates()) |used|
-            if (used.subject.eql(cert.subject) and std.mem.eql(u8, used.spki, cert.spki)) return true;
-        return false;
-    }
-
     /// Checks what needs the complete path, which ends with a trust anchor.
     fn finish(path: *const Path) Error!void {
         const certs = path.certificates();
@@ -198,7 +203,7 @@ pub const Path = struct {
             var covered = false;
             for (path.options.crls) |*crl| {
                 if (!crl.issuer.eql(cert.issuer)) continue;
-                try Budget.spend(&path.budget.signature_checks);
+                try path.budget.spendSignature(issuer);
                 try crl.verify(issuer, path.options.now);
                 if (crl.isRevoked(cert.serial)) return error.Revoked;
                 covered = true;
@@ -300,36 +305,76 @@ pub fn verify(
         pool[count] = Certificate.parse(bytes) catch continue;
         count += 1;
     }
-    // For the leaf and each intermediate, what is known of the signature by
-    // each intermediate.
-    const signatures = try gpa.alloc(Signature, (count + 1) * count);
-    defer gpa.free(signatures);
-    @memset(signatures, .unknown);
+    const pairs = try gpa.alloc(Pair, (count + 1) * count);
+    defer gpa.free(pairs);
+    @memset(pairs, .{});
 
     var budget: Budget = .init(options.limits);
     var search: Search = .{
         .path = try .start(options, &budget, leaf),
         .pool = pool[0..count],
-        .signatures = signatures,
+        .pairs = pairs,
         .anchors = anchors,
     };
     if (try search.run(0)) |anchor| return .{ .length = search.path.len, .anchor = anchor };
     return search.reason orelse error.UnknownIssuer;
 }
 
-const Signature = enum(u8) { unknown, good, bad };
+/// What is known of the leaf or an intermediate next to an intermediate. Each
+/// answer can cost as much as the certificates are long, and a search asks for
+/// it again on every path, so it is found once.
+const Pair = packed struct(u8) {
+    /// Names and key identifiers let the second issue the first.
+    may_issue: Answer = .unknown,
+    /// Both have the same name and key.
+    is_same: Answer = .unknown,
+    is_signed: Answer = .unknown,
+    unused: u2 = 0,
+
+    const Answer = enum(u2) {
+        unknown,
+        no,
+        yes,
+
+        fn of(value: bool) Answer {
+            return if (value) .yes else .no;
+        }
+    };
+};
 
 const Search = struct {
     path: Path,
     pool: []const Certificate,
-    signatures: []Signature,
+    /// A row for the leaf and for each intermediate, with `pool.len` columns.
+    pairs: []Pair,
+    /// The rows of the certificates on the path.
+    rows: [depth_max + 2]usize = undefined,
     anchors: []const Certificate,
     /// Why the first path that got somewhere failed, or that one was revoked.
     reason: ?Error = null,
 
-    /// Tries every issuer of the last certificate, which is number `last` with
-    /// the leaf as 0. Depth first, and never deeper than `Limits.depth`.
+    fn mayBeIssuedBy(self: *Search, row: usize, i: usize) bool {
+        const answer = &self.pairs[row * self.pool.len + i].may_issue;
+        if (answer.* == .unknown) answer.* = .of(mayIssue(&self.pool[i], self.path.last()));
+        return answer.* == .yes;
+    }
+
+    /// The same key under the same name again adds nothing to a path (RFC 4158
+    /// section 2.4.1).
+    fn isOnPath(self: *Search, i: usize) bool {
+        const cert = &self.pool[i];
+        for (self.path.certificates(), self.rows[0..self.path.len]) |used, row| {
+            const answer = &self.pairs[row * self.pool.len + i].is_same;
+            if (answer.* == .unknown) answer.* = .of(std.mem.eql(u8, used.spki, cert.spki) and used.subject.eql(cert.subject));
+            if (answer.* == .yes) return true;
+        }
+        return false;
+    }
+
+    /// Tries every issuer of the last certificate, whose row is `last`: 0 for
+    /// the leaf. Depth first, and never deeper than `Limits.depth`.
     fn run(self: *Search, last: usize) error{LimitExceeded}!?usize {
+        self.rows[self.path.len - 1] = last;
         for (self.anchors, 0..) |*anchor, i| {
             if (!mayIssue(anchor, self.path.last())) continue;
             try Budget.spend(&self.path.budget.steps);
@@ -342,16 +387,16 @@ const Search = struct {
         }
         if (self.path.len > @min(self.path.options.limits.depth, depth_max)) return null;
         for (self.pool, 0..) |*issuer, i| {
-            if (!mayIssue(issuer, self.path.last()) or self.path.contains(issuer)) continue;
+            if (!self.mayBeIssuedBy(last, i) or self.isOnPath(i)) continue;
             try Budget.spend(&self.path.budget.steps);
-            const signature = &self.signatures[last * self.pool.len + i];
-            if (signature.* == .bad) continue;
-            self.path.extend(issuer, .intermediate, signature.* == .good) catch |err| {
-                if (err == error.BadSignature or err == error.UnsupportedSignature) signature.* = .bad;
+            const is_signed = &self.pairs[last * self.pool.len + i].is_signed;
+            if (is_signed.* == .no) continue;
+            self.path.extend(issuer, .intermediate, is_signed.* == .yes) catch |err| {
+                if (err == error.BadSignature or err == error.UnsupportedSignature) is_signed.* = .no;
                 try self.failed(err);
                 continue;
             };
-            signature.* = .good;
+            is_signed.* = .yes;
             if (try self.run(i + 1)) |anchor| return anchor;
             self.path.len -= 1;
         }

@@ -50,7 +50,10 @@ pub fn parse(target: Target, input: []const u8) !bool {
             while (blocks.next() catch return false) |block| : (count += 1) {
                 try within(input, block.body);
                 var out: [4096]u8 = undefined;
-                const contents = block.decode(&out) catch continue;
+                const contents = block.decode(&out) catch |err| switch (err) {
+                    error.NoSpaceLeft => continue, // of this buffer alone
+                    error.Malformed, error.Encrypted => return false,
+                };
                 try expect(contents.len <= block.decodedLenMax());
             }
             return count != 0;

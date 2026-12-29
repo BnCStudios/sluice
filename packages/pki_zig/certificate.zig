@@ -19,14 +19,15 @@ pub const serial_len_max = 20;
 /// A distinguished name. Two names are equal if their encodings are.
 pub const Name = struct {
     encoded: []const u8,
+    has_email: bool,
 
     /// Checks every attribute: an identifier and one directory string.
     pub fn read(r: *der.Reader) der.Error!Name {
         const element = try r.takeElement(Tag.sequence);
-        const name: Name = .{ .encoded = element.encoded };
         var it: Attributes = .{ .rdns = .init(element.value) };
-        while (try it.read()) |_| {}
-        return name;
+        var has_email = false;
+        while (try it.read()) |attribute| has_email = has_email or std.mem.eql(u8, attribute.id, email_address);
+        return .{ .encoded = element.encoded, .has_email = has_email };
     }
 
     pub fn isEmpty(name: Name) bool {
@@ -34,6 +35,7 @@ pub const Name = struct {
     }
 
     pub fn eql(a: Name, b: Name) bool {
+        if (a.encoded.len == b.encoded.len) der.count(a.encoded.len / 16);
         return std.mem.eql(u8, a.encoded, b.encoded);
     }
 
@@ -80,9 +82,7 @@ pub const Name = struct {
     }
 
     pub fn constraintSubject(name: Name) names.Subject {
-        var it = name.attributes();
-        while (it.next()) |attribute| if (std.mem.eql(u8, attribute.id, email_address)) return .{ .empty = false, .has_email = true };
-        return .{ .empty = name.isEmpty(), .has_email = false };
+        return .{ .empty = name.isEmpty(), .has_email = name.has_email };
     }
 };
 
@@ -130,6 +130,7 @@ pub const Certificate = struct {
     not_before: i64,
     not_after: i64,
     subject: Name,
+    is_self_issued: bool,
     /// The whole SubjectPublicKeyInfo.
     spki: []const u8,
     key: key.PublicKey,
@@ -166,6 +167,7 @@ pub const Certificate = struct {
             .not_before = not_before,
             .not_after = not_after,
             .subject = subject,
+            .is_self_issued = issuer.eql(subject),
             .spki = spki,
             .key = try .parse(spki),
             .ext = ext,
@@ -173,7 +175,7 @@ pub const Certificate = struct {
     }
 
     pub fn isSelfIssued(cert: *const Certificate) bool {
-        return cert.issuer.eql(cert.subject);
+        return cert.is_self_issued;
     }
 
     pub fn isCa(cert: *const Certificate) bool {

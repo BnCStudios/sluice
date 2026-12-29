@@ -8,6 +8,7 @@ const csr = @import("csr.zig");
 const Crl = @import("crl.zig").Crl;
 const der = @import("der.zig");
 const extensions = @import("extensions.zig");
+const key = @import("key.zig");
 const names = @import("names.zig");
 const path = @import("path.zig");
 const signer = @import("signer.zig");
@@ -285,6 +286,105 @@ test "a revocation list revokes, and one that is not valid refuses what it cover
     forged = try .parse(forged.der);
     options.crls = &.{forged};
     try testing.expectError(error.InvalidCrl, validate(&end, &.{&inter}, &root, options));
+}
+
+test "a large RSA key counts as eight signatures" {
+    const root = try ca("root", null, null);
+    for ([_]struct { usize, []const u8, u32 }{ .{ 512, "\x01\x00\x01", 1 }, .{ 513, "\x01\x00\x01", 8 }, .{ 256, "\x01\x00\x00\x01", 8 } }) |case| {
+        const length, const exponent, const cost = case;
+        const modulus: [513]u8 = @splat(0xff);
+        var numbers_buffer: [600]u8 = undefined;
+        var numbers: der.Writer = .init(&numbers_buffer);
+        const pair = try numbers.open(der.Tag.sequence);
+        try numbers.unsigned(modulus[0..length]);
+        try numbers.unsigned(exponent);
+        try numbers.close(pair);
+        var spki_buffer: [700]u8 = undefined;
+        var spki: der.Writer = .init(&spki_buffer);
+        const info = try spki.open(der.Tag.sequence);
+        try spki.bytes("\x30\x0d\x06\x09\x2a\x86\x48\x86\xf7\x0d\x01\x01\x01\x05\x00");
+        try spki.wholeBytes(numbers.written());
+        try spki.close(info);
+        var buffer: [2048]u8 = undefined;
+        const issuer: Certificate = try .parse(try builder.issue(&buffer, &caTemplate("root", null), spki.written(), null, &root.key));
+        var end_buffer: [2048]u8 = undefined;
+        const end: Certificate = try .parse(try builder.issue(&end_buffer, &leafTemplate(), root.certificate().spki, &issuer, &root.key));
+        var options = web(null);
+        options.limits.signature_checks = cost - 1;
+        try testing.expectError(error.LimitExceeded, path.verify(testing.allocator, &end, &.{}, &.{issuer}, &options));
+        // Enough for one. The signature is ECDSA, which is not one of this key.
+        options.limits.signature_checks = cost;
+        try testing.expectError(error.UnsupportedSignature, path.verify(testing.allocator, &end, &.{}, &.{issuer}, &options));
+    }
+}
+
+/// `original` with other names, signed again.
+fn renamed(original: *const Identity, issuer: []const u8, subject: []const u8, signing_key: *const signer.KeyPair) !Identity {
+    var out: Identity = .{ .key = original.key, .buffer = undefined, .len = 0 };
+    var w: der.Writer = .init(&out.buffer);
+    const outer = try w.open(der.Tag.sequence);
+    const body = try w.open(der.Tag.sequence);
+    var fields: der.Reader = .init(original.certificate().signed.contents);
+    // Version, serial number, algorithm, issuer, validity, subject.
+    for (0..6) |i| {
+        const field = try fields.next();
+        try w.bytes(if (i == 3) issuer else if (i == 5) subject else field.encoded);
+    }
+    try w.bytes(fields.rest);
+    try w.close(body);
+    var signature: [signer.signature_len_max]u8 = undefined;
+    const sig = try signing_key.sign(w.buffer[outer..w.len], &signature);
+    try w.bytes(signing_key.algorithm().toDer());
+    try w.wholeBytes(sig);
+    try w.close(outer);
+    out.len = w.len;
+    return out;
+}
+
+test "a step costs little however long the names on the path are" {
+    // Each CA of a layer can stand for the others, so that 3^6 paths come from
+    // few signatures. The names differ only at their end.
+    const attributes = 80;
+    var buffers: [8][1200]u8 = undefined;
+    var long: [8][]const u8 = undefined;
+    for (&long, &buffers, 'a'..) |*name, *buffer, letter| {
+        var w: der.Writer = .init(buffer);
+        const all = try w.open(der.Tag.sequence);
+        for (0..attributes) |i| try w.bytes("\x31\x0a\x30\x08\x06\x03\x55\x04\x03\x0c\x01" ++ [_]u8{if (i + 1 == attributes) @intCast(letter) else 'x'});
+        try w.close(all);
+        name.* = w.written();
+    }
+    const root = try ca("root", null, null);
+    var layers: [18]Identity = undefined;
+    var sent: [18]*const Identity = undefined;
+    var signing = try ca("unknown", null, null);
+    var layer: usize = 7;
+    while (layer > 1) {
+        layer -= 1;
+        const own: signer.KeyPair = try .generate(testing.io, .p256);
+        var spki_buffer: [128]u8 = undefined;
+        var spki: der.Writer = .init(&spki_buffer);
+        try key.writePublic(&spki, &own);
+        for (0..3) |i| {
+            var template = caTemplate("layer", null);
+            template.serial = &.{@intCast(i + 1)};
+            template.excluded = &.{.{ .dns = "example.org" }};
+            var cert: Identity = .{ .key = own, .buffer = undefined, .len = 0 };
+            cert.len = (try builder.issue(&cert.buffer, &template, spki.written(), &signing.certificate(), &signing.key)).len;
+            const at = 3 * (layer - 1) + i;
+            layers[at] = try renamed(&cert, long[layer + 1], long[layer], &signing.key);
+            sent[at] = &layers[at];
+        }
+        signing = layers[3 * (layer - 1)];
+    }
+    var options = web(null);
+    options.profile = .private;
+    const end = try renamed(&try leaf(&signing), long[1], long[0], &signing.key);
+    der.work = 0;
+    try testing.expectError(error.UnknownIssuer, validate(&end, &sent, &root, options));
+    const steps = 3 + 9 + 27 + 81 + 243 + 729;
+    // Mostly the comparison of two names of 962 bytes in each step.
+    try testing.expect(der.work < 150 * steps);
 }
 
 test "a hostile set of intermediates runs into a limit" {

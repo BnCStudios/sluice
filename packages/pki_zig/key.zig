@@ -125,7 +125,7 @@ pub fn parsePkcs8(encoded: []const u8) ParseError!KeyPair {
     if (version > 1) return error.Malformed;
     var algorithm = try info.enter(Tag.sequence);
     const contents = try info.take(Tag.octet_string);
-    _ = try info.optional(Tag.constructed(0)); // attributes
+    if (try info.optional(Tag.constructed(0))) |attributes| try checkAttributes(attributes);
     const public: ?[]const u8 = if (version == 1) try info.optional(Tag.primitive(1)) else null;
     try info.finish();
 
@@ -146,6 +146,19 @@ pub fn parsePkcs8(encoded: []const u8) ParseError!KeyPair {
     errdefer key.deinit();
     if (public) |bits| try checkPublic(&key, bits);
     return key;
+}
+
+/// Attributes of a private key are not used, but have to be well-formed.
+fn checkAttributes(contents: []const u8) der.Error!void {
+    var list: der.Reader = .init(contents);
+    while (!list.isEmpty()) {
+        var attribute = try list.enter(Tag.sequence);
+        _ = try attribute.oid();
+        var values = try attribute.enter(Tag.set);
+        try attribute.finish();
+        if (values.isEmpty()) return error.Malformed;
+        while (!values.isEmpty()) _ = try values.next();
+    }
 }
 
 /// ECPrivateKey, which has to name its curve.
@@ -314,6 +327,28 @@ test "scalars out of range and public keys of another pair are refused" {
         buffer[w.len - 1] ^= 1;
         _ = try parsePkcs8(w.written());
         for (0..w.len) |cut| try testing.expectError(error.Malformed, parsePkcs8(buffer[0..cut]));
+    }
+}
+
+test "attributes of a private key are optional and well-formed" {
+    const head = "\x02\x01\x00\x30\x05\x06\x03" ++ oid.ed25519 ++ "\x04\x22\x04\x20" ++ @as([32]u8, @splat(7));
+    const good = "\x30\x09\x06\x03\x2a\x03\x04\x31\x02\x05\x00";
+    for ([_]struct { []const u8, bool }{
+        .{ "", true },                                          .{ good, true },
+        .{ "\xff", false },                                     .{ "\x05\x00", false },
+        .{ "\x30\x05\x06\x03\x2a\x03\x04", false },             .{ "\x30\x07\x06\x03\x2a\x03\x04\x31\x00", false },
+        .{ "\x30\x08\x06\x03\x2a\x03\x04\x31\x01\x05", false },
+    }) |case| {
+        var buffer: [128]u8 = undefined;
+        var w: der.Writer = .init(&buffer);
+        const outer = try w.open(Tag.sequence);
+        try w.bytes(head);
+        try w.element(Tag.constructed(0), case[0]);
+        try w.close(outer);
+        if (case[1]) {
+            var key = try parsePkcs8(w.written());
+            key.deinit();
+        } else try testing.expectError(error.Malformed, parsePkcs8(w.written()));
     }
 }
 

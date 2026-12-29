@@ -6,6 +6,14 @@ const std = @import("std");
 
 pub const Error = error{Malformed};
 
+/// Elements read and, in units of 16 bytes, names compared. Tests hold it
+/// against the limits of a path search. Not counted outside of tests.
+pub threadlocal var work: u64 = 0;
+
+pub fn count(units: usize) void {
+    if (@import("builtin").is_test) work += units;
+}
+
 pub const Tag = struct {
     pub const boolean = 0x01;
     pub const integer = 0x02;
@@ -50,17 +58,18 @@ pub const Reader = struct {
 
     /// Lengths are definite and minimal and at most 16 MiB; tags are one byte.
     pub fn next(r: *Reader) Error!Element {
+        count(1);
         const bytes = r.rest;
         if (bytes.len < 2 or bytes[0] == 0 or bytes[0] & 0x1f == 0x1f) return error.Malformed;
         var header: usize = 2;
         var length: usize = bytes[1];
         if (length >= 0x80) {
-            const count = length & 0x7f;
-            if (count == 0 or count > 3 or count > bytes.len - header or bytes[header] == 0) return error.Malformed;
+            const size = length & 0x7f;
+            if (size == 0 or size > 3 or size > bytes.len - header or bytes[header] == 0) return error.Malformed;
             length = 0;
-            for (bytes[header..][0..count]) |byte| length = length << 8 | byte;
+            for (bytes[header..][0..size]) |byte| length = length << 8 | byte;
             if (length < 0x80) return error.Malformed;
-            header += count;
+            header += size;
         }
         if (length > bytes.len - header) return error.Malformed;
         const end = header + length;
@@ -191,12 +200,12 @@ pub const Writer = struct {
             return;
         }
         if (length > 0xff_ffff) return error.NoSpaceLeft;
-        const count: usize = if (length > 0xffff) 3 else if (length > 0xff) 2 else 1;
-        if (count > w.buffer.len - w.len) return error.NoSpaceLeft;
-        @memmove(w.buffer[start + count ..][0..length], w.buffer[start..][0..length]);
-        w.buffer[start - 1] = 0x80 | @as(u8, @intCast(count));
-        for (0..count) |i| w.buffer[start + i] = @truncate(length >> @intCast(8 * (count - 1 - i)));
-        w.len += count;
+        const size: usize = if (length > 0xffff) 3 else if (length > 0xff) 2 else 1;
+        if (size > w.buffer.len - w.len) return error.NoSpaceLeft;
+        @memmove(w.buffer[start + size ..][0..length], w.buffer[start..][0..length]);
+        w.buffer[start - 1] = 0x80 | @as(u8, @intCast(size));
+        for (0..size) |i| w.buffer[start + i] = @truncate(length >> @intCast(8 * (size - 1 - i)));
+        w.len += size;
     }
 
     pub fn element(w: *Writer, tag: u8, value: []const u8) Writer.Error!void {
