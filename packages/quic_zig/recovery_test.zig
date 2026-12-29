@@ -78,6 +78,7 @@ const Harness = struct {
 
     fn send(self: *Harness, space: Space, pn: u64, at: u64) !void {
         try self.r.onPacketSent(space, packet(pn, at));
+        self.r.onElicitingDatagramSent();
         self.r.checkInvariants();
     }
 
@@ -270,6 +271,28 @@ test "application data is probed only when confirmed, with max_ack_delay" {
     try t.expectEqual(999 * ms, h.r.probeTimeoutDuration(.handshake));
 }
 
+test "a full window of data that the peer cannot read yet ends in a handshake probe" {
+    var h = Harness.init(.{ .is_server = false, .confirmed = false });
+    defer h.deinit();
+    h.r.setHandshakeKeys();
+    try h.send(.handshake, 0, 0);
+    try h.send(.handshake, 1, 0);
+    for (0..9) |pn| try h.send(.application, pn, 0);
+    // The packet with the last handshake message is lost. The message cannot
+    // go out again, because the application data fills what is left of the window.
+    try h.ack(.handshake, 1, 1, 100 * ms);
+    try t.expectEqual(.none, h.timeout(h.r.deadline().?));
+    try t.expectEqualSlices(u64, &.{0}, h.log.lost.items);
+    h.r.exempt_datagrams = 0;
+    try t.expectEqual(0, h.r.sendAllowance(200 * ms).bytes);
+    const at = h.r.deadline().?;
+    try t.expectEqual(300 * ms, at);
+    try t.expectEqual(Space.handshake, h.timeout(at).probe);
+    try t.expect(h.r.sendAllowance(at).bytes > 0);
+    h.r.setHandshakeConfirmed();
+    try t.expectEqual(Space.application, h.timeout(h.r.deadline().?).probe);
+}
+
 test "a client keeps probing until the server must know its address" {
     var h = Harness.init(.{ .is_server = false, .confirmed = false });
     defer h.deinit();
@@ -291,6 +314,9 @@ test "a client keeps probing until the server must know its address" {
     try h.send(.handshake, 0, 2000 * ms);
     try h.ack(.handshake, 0, 0, 2100 * ms);
     try t.expectEqual(0, h.r.pto_count);
+    // The 0-RTT data still waits for the handshake to be confirmed.
+    try t.expectEqual(Space.handshake, h.timeout(h.r.deadline().?).probe);
+    h.discard(.application);
     try t.expectEqual(null, h.r.deadline());
 }
 
@@ -427,6 +453,27 @@ test "a probe passes a full window and an exhausted pacer" {
     try t.expectEqual(1200, h.r.sendAllowance(at).bytes);
     try h.send(.application, 11, at);
     try t.expectEqual(0, h.r.sendAllowance(at).bytes);
+    try t.expectEqual(14_400, h.r.bytes_in_flight);
+}
+
+test "a probe of several packets in one datagram uses up one of two" {
+    var h = Harness.init(.{ .confirmed = false });
+    defer h.deinit();
+    for (0..5) |pn| {
+        try h.send(.initial, pn, 0);
+        try h.send(.handshake, pn, 0);
+    }
+    const at = h.r.deadline().?;
+    try t.expectEqual(Space.initial, h.timeout(at).probe);
+    for ([_]u64{ 1200, 0 }, 5..) |left, pn| {
+        for ([_]Space{ .initial, .handshake }) |space| {
+            var half = Harness.packet(pn, at);
+            half.size = 600;
+            try h.r.onPacketSent(space, half);
+        }
+        h.r.onElicitingDatagramSent();
+        try t.expectEqual(left, h.r.sendAllowance(at).bytes);
+    }
     try t.expectEqual(14_400, h.r.bytes_in_flight);
 }
 

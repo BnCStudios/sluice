@@ -1,13 +1,9 @@
 //! Typed embedded lifecycle interface for paused candidate startup without an
 //! admin listener.
 //!
-//! Invoked synchronously on the server's dispatch owner thread while the
-//! adopted HTTPS listener is paused and before the event loop starts. Callers
-//! receive a borrowed, bounded `Candidate` view for route validation,
-//! publication, and readback, validated SNI installation, ordered revocation
-//! replay, snapshot inspection, and generation-fenced activation through
-//! `handover.Snapshot.activate`. No raw mutable server state is exposed, and
-//! the callback is never invoked on the request hot path.
+//! A `StartupHook` receives a borrowed, bounded `Candidate` view. No raw mutable
+//! server state is exposed, and the callback is never invoked on the request hot
+//! path.
 //!
 //! Because this hook runs only at startup without an admin listener, activated
 //! generations have no live revocation path; applications requiring immediate
@@ -136,6 +132,7 @@ pub const Status = struct {
 
 /// Synchronous startup hook executed on the dispatch owner thread while the
 /// server is paused and before it enters the event loop.
+/// The adopted HTTPS listener is paused at that time.
 pub const StartupHook = struct {
     ctx: ?*anyopaque = null,
     runFn: *const fn (ctx: ?*anyopaque, candidate: *Candidate) anyerror!void,
@@ -169,6 +166,10 @@ pub const StartupHook = struct {
 
 /// Borrowed, bounded startup view valid only for the synchronous duration of
 /// `StartupHook.run`. Never stash or pass `*Candidate` to another thread.
+///
+/// Offers route validation, publication, and readback, validated SNI
+/// installation, ordered revocation replay, snapshot inspection, and
+/// generation-fenced activation through `handover.Snapshot.activate`.
 pub const Candidate = struct {
     io: std.Io,
     control: *state.Control,

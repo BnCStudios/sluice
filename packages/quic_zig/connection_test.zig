@@ -607,6 +607,48 @@ test "connection IDs are issued, retired and replaced" {
     try testing.expectEqual(5, q.server.conn.local.next_sequence);
 }
 
+/// Frames that retire more IDs than an endpoint remembers. `last` is the
+/// largest sequence number so far. In the end one frame retires four IDs, the
+/// one in use first, when there is room for three more. That one is `in_use`,
+/// so that the attacker can read what is sent to it.
+fn retireTooMany(last: u64, in_use: packet.ConnectionId) [14]Frame {
+    var frames: [14]Frame = undefined;
+    var sequence = last + 1;
+    for (&frames, 0..) |*f, i| {
+        // After two frames that each replace everything: three that add an ID
+        // and one that replaces all four.
+        const replaces = i < 2 or i % 4 == 1;
+        f.* = randomId(sequence, if (replaces) sequence else sequence - ((i - 2) % 4 + 1));
+        if (i == 9) f.new_connection_id.cid = in_use;
+        sequence += 1;
+    }
+    return frames;
+}
+
+test "a peer that retires too many connection IDs at once gets a close" {
+    for ([_]bool{ true, false }) |attacks_server| {
+        var p: Pair = try .init(testing.allocator, 29, .{}, .{});
+        defer p.deinit();
+        try p.connect();
+        const to = if (attacks_server) p.server else p.client;
+        const from = if (attacks_server) p.client else p.server;
+        try testing.expectEqual(4, to.conn.remote.len);
+        try testing.expectEqual(0, to.conn.remote.retired_len);
+        const frames = retireTooMany(3, from.conn.local.entries[0].cid);
+        try testing.expect((try p.inject(to, &frames)).? == error.ConnectionIdLimitError);
+        to.conn.remote.checkInvariants();
+        try testing.expectEqual(13, to.conn.remote.retired_len);
+        try testing.expectEqual(@backingInt(errors.Code.connection_id_limit_error), to.conn.failure().?.transport.code);
+
+        var out: [1500]u8 = undefined;
+        const n = try to.conn.writeClose(&out, null, p.now);
+        try testing.expect(n > 0);
+        try testing.expectError(error.Draining, from.conn.readPacket(out[0..n], .{}, p.now));
+        try testing.expectEqual(@backingInt(errors.Code.connection_id_limit_error), from.conn.peerClose().?.transport.code);
+        try finish(&p);
+    }
+}
+
 test "PATH_CHALLENGE is answered in a full datagram and other paths are ignored" {
     var p: Pair = try .init(testing.allocator, 19, .{}, .{});
     defer p.deinit();
@@ -683,6 +725,50 @@ test "an amplification limit is lifted by the client's probes" {
     defer p.deinit();
     try p.connect();
     try testing.expectEqual(null, p.server.conn.failure());
+}
+
+test "a server answers the probes of a client without its handshake at once, five times" {
+    // The client repeats its ClientHello, or knows that it arrived and sends PING.
+    for ([_]bool{ false, true }) |acknowledged| {
+        // Six flights with a small certificate fit into the congestion window.
+        var p: Pair = try .init(testing.allocator, 27, .{}, .{ .certificate = 100 });
+        defer p.deinit();
+        var out: [1500]u8 = undefined;
+        var first: usize = 0;
+        for (0..8) |round| {
+            while (true) {
+                const n = try p.client.next(&out, p.now);
+                if (n == 0) break;
+                if (!p.accepted) try p.accept(out[0..n]);
+                p.server_received += n;
+                try p.server.conn.readPacket(out[0..n], .{}, p.now);
+            }
+            // All of it is lost, and the server's probe timeout never runs.
+            var sent: usize = 0;
+            while (true) {
+                const n = try p.server.next(&out, p.now);
+                if (n == 0) break;
+                sent += n;
+            }
+            p.server_sent += sent;
+            errdefer std.debug.print("round {} sent {} of {}\n", .{ round, sent, first });
+            switch (round) {
+                0 => {
+                    first = sent;
+                    try testing.expect(first >= 1200);
+                },
+                // This probe comes too early to be about the last answer.
+                2, 7 => try testing.expect(sent > 0 and sent < 100),
+                else => try testing.expect(sent >= first),
+            }
+            const crypto_out = &p.client.conn.spaces[0].crypto_out;
+            if (acknowledged) _ = crypto_out.onAcked(testing.allocator, crypto_out.base, @intCast(crypto_out.sent - crypto_out.base));
+            crypto_out.probe(connection.crypto_send_max);
+            p.client.conn.spaces[0].probes = 1;
+            p.now += if (round == 1) 99 * ms else 100 * ms;
+        }
+        try p.connect();
+    }
 }
 
 test "a failing callback ends the connection with a defined error" {
@@ -771,6 +857,74 @@ test "a steady transfer does not allocate" {
     p.server.conn.gpa = gpa;
 }
 
+test "a probe of two packets in one datagram leaves the second probe its turn" {
+    var p: Pair = try .init(testing.allocator, 28, .{}, .{ .certificate = 20_000 });
+    defer p.deinit();
+    var out: [1500]u8 = undefined;
+    const hello = try p.client.next(&out, p.now);
+    try p.accept(out[0..hello]);
+    const c = &p.server.conn;
+    // As after a Retry: only the congestion window holds the server back.
+    c.amplification.validate();
+    try c.readPacket(out[0..hello], .{}, p.now);
+    // All that fits into the window is lost.
+    while (true) {
+        if (try p.server.next(&out, p.now) > 0) continue;
+        const at = c.recovery.sendAllowance(p.now).at;
+        if (at == connection.never) break;
+        try testing.expect(at > p.now);
+        p.now = at;
+    }
+    try testing.expect(c.recovery.congestion.window - c.recovery.bytes_in_flight < 1200);
+
+    p.now = c.recovery.deadline().?;
+    try c.onTimeout(p.now);
+    var n: usize = 0;
+    for (0..2) |_| {
+        const before = .{ c.spaces[0].next_pn, c.spaces[1].next_pn };
+        n = try p.server.next(&out, p.now);
+        try testing.expect(n > 0 and n <= 1200);
+        try testing.expectEqual(before[0] + 1, c.spaces[0].next_pn);
+        try testing.expectEqual(before[1] + 1, c.spaces[1].next_pn);
+    }
+    var none: [1500]u8 = undefined;
+    try testing.expectEqual(0, try p.server.next(&none, p.now));
+    // The first probe is lost as well, and the second is enough to go on.
+    try testing.expect(p.client.conn.keys[1].read == null);
+    try p.client.conn.readPacket(out[0..n], .{}, p.now);
+    try testing.expect(p.client.conn.keys[1].read != null);
+    const timeouts = c.recovery.pto_count;
+    p.network.latency = 1 * ms;
+    try p.connect();
+    try testing.expect(c.recovery.pto_count <= timeouts);
+}
+
+/// The end of a round with hostile input: whatever happened, each connection
+/// can write its close, and its timers lead to the end.
+fn finish(p: *Pair) !void {
+    for ([_]*Endpoint{ p.client, p.server }) |e| {
+        if (!e.live) continue;
+        const c = &e.conn;
+        checkConnection(c);
+        var out: [1500]u8 = undefined;
+        _ = try c.writeClose(&out, null, p.now);
+        checkConnection(c);
+        for (0..4) |_| {
+            const at = c.deadline();
+            if (at == connection.never) break;
+            c.onTimeout(at) catch {};
+            _ = try c.writePacket(&out, @max(at, p.now));
+            checkConnection(c);
+        }
+        try testing.expectEqual(.closed, c.state());
+    }
+}
+
+fn checkConnection(c: *const connection.Connection) void {
+    c.recovery.checkInvariants();
+    c.remote.checkInvariants();
+}
+
 /// Raised by hand for long runs.
 const fuzz_rounds = 300;
 
@@ -803,14 +957,18 @@ test "damaged datagrams never do more than end the connection" {
             p.now += random.uintLessThan(u64, 50 * ms);
             for ([_]*Endpoint{ p.client, p.server }) |e| {
                 if (e.live and e.conn.deadline() <= p.now) e.conn.onTimeout(p.now) catch {};
+                if (e.live) checkConnection(&e.conn);
             }
         }
+        try finish(&p);
     }
 }
 
 test "authentic packets with random frames never do more than end the connection" {
     var prng: std.Random.DefaultPrng = .init(0x9001);
     const random = prng.random();
+    // Rounds that used up the room for retired connection IDs.
+    var exhausted: usize = 0;
     for (0..fuzz_rounds) |round| {
         errdefer std.debug.print("round {}\n", .{round});
         var p: Pair = try .init(testing.allocator, 5000 + round, .{}, .{ .response = "answer" });
@@ -822,18 +980,38 @@ test "authentic packets with random frames never do more than end the connection
         }
         for (0..60) |_| {
             const to = if (random.boolean()) p.client else p.server;
-            var plain: [300]u8 = undefined;
+            var sequence: u64 = 0;
+            var plain: [600]u8 = undefined;
             var w: varint.Writer = .init(&plain);
-            for (0..random.intRangeAtMost(usize, 1, 6)) |_| randomFrame(random).write(&w) catch break;
+            if (random.uintLessThan(u8, 8) == 0) {
+                for (0..random.intRangeAtMost(usize, 1, 20)) |_| {
+                    const base = @max(to.conn.remote.retire_prior_to, 4);
+                    sequence = @max(sequence, base) + random.uintLessThan(u64, 3);
+                    randomId(sequence, sequence - random.uintAtMost(u64, 3)).write(&w) catch break;
+                }
+            } else for (0..random.intRangeAtMost(usize, 1, 6)) |_| randomFrame(random).write(&w) catch break;
             if (random.uintLessThan(u8, 10) == 0 and w.pos > 0) w.out[random.uintLessThan(usize, w.pos)] = random.int(u8);
             const from = if (to == p.client) p.server else p.client;
             // An endpoint whose peer retired its number cannot go on.
             if (from.conn.state() != .active) break;
-            _ = try p.injectRaw(to, w.written());
+            if (try p.injectRaw(to, w.written())) |err| {
+                const remote = &to.conn.remote;
+                if (err == error.ConnectionIdLimitError and remote.retired_len + remote.len > cid.retired_max) exhausted += 1;
+            }
+            checkConnection(&to.conn);
             if (random.boolean()) _ = try p.step();
             if (random.uintLessThan(u8, 10) == 0) to.conn.shutdownStream(random.uintLessThan(u64, 24), random.int(u8));
         }
+        try finish(&p);
     }
+    try testing.expect(exhausted > fuzz_rounds / 20);
+}
+
+/// The same number always means the same ID.
+fn randomId(sequence: u64, retire_prior_to: u64) Frame {
+    var new: frame.NewConnectionId = .{ .sequence = sequence, .retire_prior_to = retire_prior_to, .cid = .{ .len = 8 }, .reset_token = @splat(@truncate(sequence)) };
+    std.mem.writeInt(u64, new.cid.bytes[0..8], sequence, .big);
+    return .{ .new_connection_id = new };
 }
 
 /// Mostly sensible values, so that frames get past the first check.
@@ -853,11 +1031,7 @@ fn randomFrame(random: std.Random) Frame {
         11 => .{ .max_stream_data = .{ .id = id, .max = offset } },
         12 => .{ .max_streams = .{ .kind = .bidi, .max = small } },
         13 => .{ .stream_data_blocked = .{ .id = id, .max = offset } },
-        14 => new: {
-            var new: frame.NewConnectionId = .{ .sequence = small, .retire_prior_to = random.uintAtMost(u64, small), .cid = .{ .len = 8 }, .reset_token = @splat(@intCast(small)) };
-            new.cid.bytes[7] = @intCast(small);
-            break :new .{ .new_connection_id = new };
-        },
+        14 => randomId(small, random.uintAtMost(u64, small)),
         15 => .{ .retire_connection_id = random.uintLessThan(u64, 6) },
         16 => .{ .path_challenge = @splat(@intCast(small)) },
         else => .{ .streams_blocked = .{ .kind = .uni, .max = small } },

@@ -21,6 +21,13 @@ All C dependencies (AWS-LC, `ngtcp2`) are marked `.lazy = true` in `build.zig.zo
 
 QUIC requires TLS and works independently of HTTP/2. Add `-Dquic=true` to the `tls` or `h2` profile. The server opens UDP for HTTP/3 only when `--h3-max` is positive or `--h3-once` is set. An unavailable UDP port fails startup before readiness. The one-shot HTTP/3 client returns `error.H3ResponseTooLarge` above 256 bytes. Use `http_wire.quic_h3.h3GetInto` with caller-owned storage for larger responses. `h3GetStatus` consumes the entire response without storing its body. The client's `timeout_ms` covers the handshake and the complete response.
 
+`-Dquic-backend=zig` replaces `ngtcp2` with the QUIC v1 engine in `packages/quic_zig`, which is written in Zig and calls AWS-LC for packet protection. It is **experimental**, and `ngtcp2` stays the default. HTTP/3 code does not change: the engine exports the part of the `ngtcp2` API that `packages/http-wire` uses, and `ngtcp2` is neither fetched nor linked. It works with either `-Dtls-backend`. Differences from `ngtcp2`:
+
+- It sends no datagram above 1200 bytes, since it does not look for a larger path MTU. Large transfers need about a sixth more packets.
+- It has no connection migration, no 0-RTT, no `NEW_TOKEN` and no QUIC v2, and does not mark the packets it sends for ECN. Sluice uses none of these with `ngtcp2` either: on both backends a client whose address or port changes has to connect again.
+
+`zig build quic-sim -Dprofile=core -- --scenario chaos --seed 7` replays loss recovery over a simulated network with loss, reordering, duplicates, damage and outages; `--connections` does it with two complete connections. The same seed gives the same digest in every build mode. `zig build quic-interop -Dprofile=full -Dquic-backend=zig` builds a Linux server and client for HTTP/3 and `hq-interop`, which `packages/quic_zig/interop/interop.py` runs against `ngtcp2` and `aioquic`, and the `QUIC interop` workflow runs in the [QUIC Interop Runner](https://github.com/quic-interop/quic-interop-runner) against `ngtcp2` and `quic-go`.
+
 ```zig
 // Example: consume sluice with TLS, HTTP/2 and HTTP/3 in build.zig
 const sluice_dep = b.dependency("sluice", .{

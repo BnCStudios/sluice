@@ -2,6 +2,7 @@
 //! through which the engine reaches certificates, callbacks and tickets.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const c = @import("openssl_c");
 const zig_tls = @import("zig_tls");
 const aead = @import("aead.zig");
@@ -1185,10 +1186,17 @@ fn randomHook(_: *anyopaque, out: []u8) void {
 }
 
 pub fn nowMs() i64 {
-    var now: c.struct_timespec = undefined;
     // An unknown time is far past every expiry.
-    if (c.timespec_get(&now, c.TIME_UTC) != c.TIME_UTC) return std.math.maxInt(i64);
-    return @as(i64, now.tv_sec) *| 1000 +| @divTrunc(@as(i64, now.tv_nsec), 1_000_000);
+    const unknown = std.math.maxInt(i64);
+    if (builtin.os.tag == .windows) {
+        var now: c.struct_timespec = undefined;
+        if (c.timespec_get(&now, c.TIME_UTC) != c.TIME_UTC) return unknown;
+        return @as(i64, now.tv_sec) *| 1000 +| @divTrunc(@as(i64, now.tv_nsec), 1_000_000);
+    }
+    // musl's struct timespec has bit fields, which translate-c leaves opaque.
+    var now: std.c.timespec = undefined;
+    if (std.c.clock_gettime(.REALTIME, &now) != 0) return unknown;
+    return @as(i64, now.sec) *| 1000 +| @divTrunc(@as(i64, now.nsec), 1_000_000);
 }
 
 fn nowHook(ptr: *anyopaque) i64 {

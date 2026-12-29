@@ -1,3 +1,6 @@
+# Nothing here tests whichever TLS backend happens to be the default: every
+# command that uses one names it, so a new default cannot change what a job
+# covers. The programs in examples/ have no such option and get the default.
 name: CI
 
 on:
@@ -91,7 +94,7 @@ jobs:
         run: python3 tests/sim_mutations.py
 
       - name: Run tests (-Dprofile=${{ matrix.profile }})
-        run: zig build test -Dprofile=${{ matrix.profile }} --summary all
+        run: zig build test -Dprofile=${{ matrix.profile }} -Dtls-backend=aws-lc --summary all
 
       - name: Verify the pure-Zig TLS client against OpenSSL and hostile servers
         if: matrix.profile == 'core'
@@ -104,19 +107,19 @@ jobs:
       - name: Verify both HTTP/1 clients without the full protocol stack
         if: matrix.profile == 'tls' || matrix.profile == 'h2'
         run: |
-          zig build -Dprofile=${{ matrix.profile }}
+          zig build -Dprofile=${{ matrix.profile }} -Dtls-backend=aws-lc
           python3 tests/cli_framing.py zig-out/bin/sluice-client zig-out/bin/sluice-load
       - name: Verify static CORS and TLS negotiation in the HTTP/1-only TLS profile
         if: matrix.profile == 'tls'
         run: |
           python3 tests/static_cors.py zig-out/bin/sluice-server --http1-only
           python3 tests/tls_min_version.py zig-out/bin/sluice-server --tls-only
-          zig build tls-stream-test -Dprofile=tls
+          zig build tls-stream-test -Dprofile=tls -Dtls-backend=aws-lc
 
       - name: Exercise QUIC with an explicit protocol override
         if: matrix.profile == 'tls' || matrix.profile == 'h2'
         run: |
-          zig build -Dprofile=${{ matrix.profile }} -Dquic=true
+          zig build -Dprofile=${{ matrix.profile }} -Dquic=true -Dtls-backend=aws-lc
           python3 tests/udp_idle_shutdown.py zig-out/bin/sluice-server --rounds 1
 
   test-audit-and-cross-compile:
@@ -134,15 +137,15 @@ jobs:
         run: zig build fmt-check
 
       - name: Run all package tests (Debug)
-        run: zig build test -Dprofile=full --summary all
+        run: zig build test -Dprofile=full -Dtls-backend=aws-lc --summary all
 
       - name: Run all package tests (ReleaseSafe)
-        run: zig build test -Dprofile=full -Doptimize=ReleaseSafe --summary all
+        run: zig build test -Dprofile=full -Dtls-backend=aws-lc -Doptimize=ReleaseSafe --summary all
 
       - name: Build binaries and run SimNet demo
         run: |
-          zig build -Dprofile=full
-          zig build run -Dprofile=full
+          zig build -Dprofile=full -Dtls-backend=aws-lc
+          zig build run -Dprofile=full -Dtls-backend=aws-lc
 
       - name: Verify response framing in both TLS clients
         run: python3 tests/cli_framing.py zig-out/bin/sluice-client zig-out/bin/sluice-load --h2
@@ -185,10 +188,10 @@ jobs:
           "$RUNNER_TEMP/route-tests/bin/python" tests/udp_idle_shutdown.py zig-out/bin/sluice-server
 
       - name: Verify OTLP export to a loopback HTTPS collector with a private test CA
-        run: zig build otlp-tls-test -Dprofile=full
+        run: zig build otlp-tls-test -Dprofile=full -Dtls-backend=aws-lc
 
       - name: Verify TLS stream greetings, backpressure and shared listener handover
-        run: zig build tls-stream-test -Dprofile=full
+        run: zig build tls-stream-test -Dprofile=full -Dtls-backend=aws-lc
 
       - name: Build standalone server examples
         run: |
@@ -230,11 +233,11 @@ jobs:
         run: python3 tests/cert_directory.py zig-out/bin/sluice-server
 
       - name: Verify operator-provisioned mTLS starts and rotations over TCP and QUIC
-        run: zig build provisioned-mtls -Dprofile=full
+        run: zig build provisioned-mtls -Dprofile=full -Dtls-backend=aws-lc
 
       - name: Live ReleaseFast 8-probe sluice-audit gate + SIGTERM drain
         run: |
-          zig build -Dprofile=full -Doptimize=ReleaseFast
+          zig build -Dprofile=full -Dtls-backend=aws-lc -Doptimize=ReleaseFast
           AUDIT_CERT_DIR="$RUNNER_TEMP/audit-certs"
           rm -rf "$AUDIT_CERT_DIR"
           mkdir -p "$AUDIT_CERT_DIR"
@@ -261,11 +264,11 @@ jobs:
 
       - name: Cross-compile ARM64 Linux and macOS
         run: |
-          zig build -Dprofile=full -Dtarget=aarch64-linux-gnu
-          zig build -Dprofile=full -Dtarget=aarch64-macos
+          zig build -Dprofile=full -Dtls-backend=aws-lc -Dtarget=aarch64-linux-gnu
+          zig build -Dprofile=full -Dtls-backend=aws-lc -Dtarget=aarch64-macos
 
       - name: Run ReleaseFast hot-path benchmarks
-        run: zig build bench -Dprofile=full -Doptimize=ReleaseFast
+        run: zig build bench -Dprofile=full -Dtls-backend=aws-lc -Doptimize=ReleaseFast
 
   zig-tls-backend:
     runs-on: ubuntu-latest
@@ -292,7 +295,7 @@ jobs:
         run: zig build audit-boundaries
 
       - name: Run the TLS engine and OpenSSL API unit tests (ReleaseSafe)
-        run: zig build test-zig-tls test-zig-tls-abi -Dprofile=tls -Doptimize=ReleaseSafe --summary all
+        run: zig build test-zig-tls test-zig-tls-abi -Dprofile=tls -Dtls-backend=zig -Doptimize=ReleaseSafe --summary all
 
       - name: Verify provisioned mTLS and TLS streams on the Zig TLS backend
         run: zig build provisioned-mtls tls-stream-test -Dprofile=full -Dtls-backend=zig
@@ -418,8 +421,9 @@ jobs:
           kill -TERM $SRV_PID
           wait $SRV_PID
 
-      - name: Cross-compile ARM64 Linux and macOS
+      - name: Cross-compile static Linux, ARM64 Linux and macOS
         run: |
+          zig build -Dprofile=full -Dtls-backend=zig -Dtarget=x86_64-linux-musl
           zig build -Dprofile=full -Dtls-backend=zig -Dtarget=aarch64-linux-gnu
           zig build -Dprofile=full -Dtls-backend=zig -Dtarget=aarch64-macos
 
@@ -487,3 +491,65 @@ jobs:
           name: ${{ matrix.suite }}
           path: ${{ runner.temp }}/results
           retention-days: 14
+
+  # The bounded exhaustive models and QUIC simulations, in Debug, ReleaseSafe and
+  # ReleaseFast. On its own because it takes minutes and shares no build output.
+  sinebar-smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Zig 0.17.1
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+
+      - name: Run the smoke profile of the Sinebar audit
+        run: zig build audit-sinebar -Dprofile=core -Denable-sinebar=true -Daudit-profile=smoke --summary all
+
+  zig-quic-backend:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Zig 0.17.1
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+
+      - name: Run all package tests on the Zig QUIC backend
+        run: zig build test -Dprofile=full -Dquic-backend=zig -Dtls-backend=aws-lc --summary all
+
+      - name: Run the HTTP/3 and simulation tests on both Zig backends (ReleaseSafe)
+        run: zig build test-http-wire test-quic-abi -Dprofile=full -Dquic-backend=zig -Dtls-backend=zig -Doptimize=ReleaseSafe --summary all
+
+      - name: Run seeded simulations of two connections
+        run: zig build quic-sim -Dprofile=core -Doptimize=ReleaseSafe -- --connections --count 300
+
+      - name: Verify HTTP/3, shutdown and provisioned mTLS with either TLS backend
+        run: |
+          python3 -m venv "$RUNNER_TEMP/quic-tests"
+          "$RUNNER_TEMP/quic-tests/bin/pip" install aioquic==1.9.2
+          for backend in aws-lc zig; do
+            zig build -Dprofile=full -Dquic-backend=zig -Dtls-backend="$backend"
+            "$RUNNER_TEMP/quic-tests/bin/python" tests/h3_abuse.py zig-out/bin/sluice-server
+            "$RUNNER_TEMP/quic-tests/bin/python" tests/route_metrics_h3.py zig-out/bin/sluice-server
+            "$RUNNER_TEMP/quic-tests/bin/python" tests/udp_idle_shutdown.py zig-out/bin/sluice-server
+            python3 tests/managed_routes.py zig-out/bin/sluice-server --http3
+            zig build provisioned-mtls -Dprofile=full -Dquic-backend=zig -Dtls-backend="$backend"
+          done
+
+      - name: Exchange files between both QUIC backends on either TLS backend, and with aioquic
+        run: |
+          programs=()
+          for quic in zig ngtcp2; do
+            for tls in aws-lc zig; do
+              zig build quic-interop -Dprofile=full -Dquic-backend="$quic" -Dtls-backend="$tls" -Doptimize=ReleaseSafe --prefix "$RUNNER_TEMP/$quic-$tls"
+              programs+=("$quic-$tls=$RUNNER_TEMP/$quic-$tls/bin/quic-interop")
+            done
+          done
+          "$RUNNER_TEMP/quic-tests/bin/python" packages/quic_zig/interop/interop.py "${programs[@]}"

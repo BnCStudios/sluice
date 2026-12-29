@@ -11,7 +11,7 @@ Sluice is MIT licensed (see [LICENSE](LICENSE)). This file lists the third-party
 | `-Dprofile=h2` | Zig, AWS-LC |
 | `-Dprofile=full` | Zig, AWS-LC, ngtcp2 |
 
-`-Dtls=true` adds AWS-LC, `-Dh2=true` adds nothing (HTTP/2 is Zig), `-Dquic=true` adds ngtcp2, and `-Dc_cores=true` is everything in `full`.
+`-Dtls=true` adds AWS-LC, `-Dh2=true` adds nothing (HTTP/2 is Zig), `-Dquic=true` adds ngtcp2 (nothing with `-Dquic-backend=zig`), and `-Dc_cores=true` is everything in `full`.
 
 The `brotli` module is Zig source in every profile. A binary that uses it also carries google/brotli's static dictionary. The HTTP client refers to it, so a binary with the client can carry the dictionary even when it never turns on content decoding; the optimizer removes it from some builds.
 

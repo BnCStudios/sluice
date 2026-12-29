@@ -6,13 +6,7 @@
 //! `acknowledged` and `blocked` report what the transport did with them. Nothing
 //! calls back into the application.
 //!
-//! Slices handed out by `nextWrite` stay valid until the transport reports them
-//! acknowledged or closes the stream, because QUIC may have to send them again.
-//! Bodies are borrowed from the caller under the same rule. The connection must
-//! therefore not move, which is why `create` puts it on the heap.
-//!
-//! Memory is allocated in `create`, apart from one encoded field section per
-//! message sent. A peer that breaks the protocol costs either its stream
+//! A peer that breaks the protocol costs either its stream
 //! (`Event.stream_error`) or the connection (`error.ConnectionError`, after
 //! which `failure` holds the code). `Options` names every limit against abuse.
 
@@ -113,6 +107,9 @@ pub const OpenError = SendError || error{
 
 pub const Write = struct { stream: StreamId, count: usize, fin: bool };
 
+/// Must not move, because the transport borrows octets from it (see `nextWrite`),
+/// which is why `create` puts it on the heap. Memory is allocated in `create`,
+/// apart from one encoded field section per message sent.
 pub const Connection = struct {
     gpa: std.mem.Allocator,
     role: Role,
@@ -405,6 +402,10 @@ pub const Connection = struct {
     /// Fills `vectors` with the next octets to send, or returns null. Our own
     /// critical streams go first and requests take turns. The transport may
     /// take any part and must then call `wrote`.
+    ///
+    /// The slices stay valid until the transport reports them acknowledged or
+    /// closes the stream, because QUIC may have to send them again. Bodies are
+    /// borrowed from the caller under the same rule.
     pub fn nextWrite(conn: *Connection, vectors: [][]const u8) ?Write {
         assert(vectors.len > 0);
         if (conn.failure != null) return null;

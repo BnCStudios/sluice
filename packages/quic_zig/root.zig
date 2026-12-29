@@ -20,6 +20,11 @@ pub const recovery = @import("recovery.zig");
 pub const amplification = @import("amplification.zig");
 pub const connection = @import("connection.zig");
 
+/// For tests of what is built on the engine.
+pub const sim_net = @import("sim_net.zig");
+pub const sim_conn = @import("sim_conn.zig");
+pub const sim = @import("sim.zig");
+
 test {
     _ = types;
     _ = errors;
@@ -39,6 +44,7 @@ test {
     _ = recovery;
     _ = amplification;
     _ = connection;
+    _ = sim_conn;
     _ = @import("connection_test.zig");
     _ = @import("vectors_test.zig");
     _ = @import("fuzz_test.zig");

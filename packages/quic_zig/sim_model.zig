@@ -104,8 +104,10 @@ fn content(space: Space, from: sim.Side, offset: u64) u8 {
     return @truncate((offset *% 0x9e37_79b9_7f4a_7c15) >> 56 ^ @as(u64, @backingInt(space)) * 85 ^ @as(u64, @backingInt(from)) * 170);
 }
 
-/// For the observer of the network: whether the datagram has a Handshake packet.
-pub fn provesAddress(datagram: []const u8) bool {
+/// For the observer of the network: whether the datagram has a Handshake
+/// packet. Its checksum covers all of it, so any damage makes it worthless.
+pub fn provesAddress(datagram: []const u8, damaged_at: ?usize) bool {
+    if (damaged_at != null) return false;
     var rest = datagram;
     while (rest.len >= header_size) {
         if (rest[0] == @backingInt(Space.handshake)) return true;
@@ -334,6 +336,7 @@ pub const Endpoint = struct {
             .meta = meta,
         });
         if (eliciting) {
+            self.recovery.onElicitingDatagramSent();
             self.in_flight_sent += 1;
             if (!exempt and self.recovery.bytes_in_flight > self.recovery.congestion.window) return error.WindowExceeded;
         }

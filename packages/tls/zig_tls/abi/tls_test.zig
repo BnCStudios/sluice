@@ -381,6 +381,25 @@ test "each refusal names the reason that libssl gives" {
     }
 }
 
+test "a ClientHello that would be too long is this side's error" {
+    const certificate = try Certificate.create(.{});
+    defer certificate.deinit();
+    defer dropSession();
+    for (versions) |version| {
+        var pair: Pair = try .init(certificate);
+        defer pair.deinit();
+        try pair.setVersion(version);
+        try pair.start(wide);
+        const protocols: [170 * 100]u8 = @splat(99);
+        try expectEqual(0, c.SSL_set_alpn_protos(pair.client, &protocols, protocols.len));
+        try expectEqual(-1, c.SSL_do_handshake(pair.client));
+        try expectEqual(c.SSL_ERROR_SSL, c.SSL_get_error(pair.client, -1));
+        try expectEqual(c.ERR_R_OVERFLOW, c.ERR_GET_REASON(c.ERR_peek_error()));
+        c.ERR_clear_error();
+        try expectEqual(c.SSL_R_TLSV1_ALERT_INTERNAL_ERROR, Pair.step(pair.server));
+    }
+}
+
 test "a client whose certificate does not suit the server stops" {
     const certificate = try Certificate.create(.{});
     defer certificate.deinit();

@@ -2,7 +2,8 @@
 //! Perl or Go.
 //!
 //! Adapted from `vendor/aws-lc/build.zig` of ztls (MIT, see LICENSE beside this
-//! file). sources.zig and gen_sources.py are unchanged copies.
+//! file). sources.zig and gen_sources.py are copies, changed only to drop the
+//! blank line at the end of sources.zig.
 //!
 //! The file lists come from upstream's CMake build through gen_sources.py;
 //! see that script for how to regenerate them after an upgrade. Targets
