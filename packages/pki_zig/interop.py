@@ -113,6 +113,7 @@ for options in (
     ("-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-384"),
     ("-algorithm", "ED25519"),
     ("-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048"),
+    ("-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2049"),
 ):
     with tempfile.TemporaryDirectory() as directory:
         openssl_to_zig(directory, options)

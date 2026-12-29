@@ -1,7 +1,7 @@
 # Where the Zig PKI decides differently from x509-limbo, and why:
 #   <profile> <accepts|refuses> <id> | <reason>
 # A difference that is not here fails the run, and so does a line without one.
-# No line may accept a case about signatures, keys, dates, basic constraints,
+# No line may accept a case about signatures, weak keys, dates, basic constraints,
 # usages, name constraints or critical extensions.
 web_pki accepts webpki::cn::not-in-san | the common name is never used, and the certificate is refused for a name that is only there
 web_pki accepts webpki::cn::case-mismatch | the common name is never used, and the certificate is refused for a name that is only there
@@ -48,3 +48,5 @@ private accepts rfc5280::aki::leaf-missing-aki | sluice's own certificates have 
 private accepts rfc5280::aki::intermediate-missing-aki | sluice's own certificates have none; it only helps to find an issuer, and the signature decides
 private accepts rfc5280::aki::cross-signed-root-missing-aki | sluice's own certificates have none; it only helps to find an issuer, and the signature decides
 private accepts rfc5280::san::underscore-dns | names of machines in private networks have underscores; compared like any other character
+private accepts webpki::forbidden-rsa-not-divisible-by-8-in-root | the key has 2052 bits; that RSA keys have whole bytes is a rule of the CA/Browser Forum alone
+private accepts webpki::forbidden-rsa-key-not-divisible-by-8-in-leaf | the key has 2052 bits; that RSA keys have whole bytes is a rule of the CA/Browser Forum alone

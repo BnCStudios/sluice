@@ -240,6 +240,8 @@ fn checkCommon(options: *const Options, cert: *const Certificate) Error!void {
 fn checkProfile(profile: Profile, cert: *const Certificate, role: Role) error{ProfileViolation}!void {
     const ext = &cert.ext;
     const violation = error.ProfileViolation;
+    // Baseline Requirements section 6.1.5: RSA keys have whole bytes.
+    if (profile == .web_pki and cert.key == .rsa and cert.key.rsa.modulus[0] & 0x80 == 0) return violation;
     if (ext.subject_key_id) |id| if (id.critical) return violation;
     if (ext.authority_key_id) |id| if (id.critical or id.bytes == null) return violation;
     if (role != .leaf and (ext.subject_key_id == null or !ext.basic_constraints.?.critical)) return violation;

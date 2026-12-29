@@ -27,7 +27,7 @@ pub const PublicKey = union(enum) {
     p256: *const [65]u8,
     p384: *const [97]u8,
     ed25519: *const [32]u8,
-    /// 2048 to 8192 bits in whole bytes, with an odd exponent of 3 to 2^32.
+    /// 2048 to 8192 bits, with an odd exponent of 3 to 2^32.
     rsa: struct { modulus: []const u8, exponent: []const u8 },
     /// Any other algorithm or curve, explicit curve parameters, and RSA keys
     /// of another size. Every use of such a key fails.
@@ -49,7 +49,8 @@ pub const PublicKey = union(enum) {
             const modulus = try fields.unsigned(key.len);
             const exponent = try fields.unsigned(key.len);
             try fields.finish();
-            if (modulus.len < 256 or modulus.len > 1024 or modulus[0] & 0x80 == 0 or exponent.len > 4) return .unsupported;
+            const size = modulus.len * 8 - @clz(modulus[0]);
+            if (size < 2048 or size > 8192 or exponent.len > 4) return .unsupported;
             if (modulus[modulus.len - 1] & 1 == 0 or exponent[exponent.len - 1] & 1 == 0) return error.Malformed;
             if (exponent.len == 1 and exponent[0] == 1) return error.Malformed;
             return .{ .rsa = .{ .modulus = modulus, .exponent = exponent } };
@@ -313,6 +314,33 @@ test "scalars out of range and public keys of another pair are refused" {
         buffer[w.len - 1] ^= 1;
         _ = try parsePkcs8(w.written());
         for (0..w.len) |cut| try testing.expectError(error.Malformed, parsePkcs8(buffer[0..cut]));
+    }
+}
+
+test "RSA keys have 2048 to 8192 bits, not only whole bytes" {
+    var modulus: [1025]u8 = @splat(0xff);
+    for ([_]usize{ 2047, 2048, 2049, 2052, 3071, 8191, 8192, 8193 }) |size| {
+        const length = (size + 7) / 8;
+        modulus[0] = @as(u8, 0xff) >> @intCast(length * 8 - size);
+        var contents: [1100]u8 = undefined;
+        var w: der.Writer = .init(&contents);
+        const numbers = try w.open(Tag.sequence);
+        try w.unsigned(modulus[0..length]);
+        try w.unsigned("\x01\x00\x01");
+        try w.close(numbers);
+        var buffer: [1200]u8 = undefined;
+        var info: der.Writer = .init(&buffer);
+        const outer = try info.open(Tag.sequence);
+        try info.bytes("\x30\x0d\x06\x09" ++ oid.rsa_encryption ++ "\x05\x00");
+        try info.wholeBytes(w.written());
+        try info.close(outer);
+        const key: PublicKey = try .parse(info.written());
+        if (size < 2048 or size > 8192) {
+            try testing.expectError(error.UnsupportedKey, key.check());
+        } else {
+            try testing.expectEqual(length, key.rsa.modulus.len);
+            try key.check();
+        }
     }
 }
 

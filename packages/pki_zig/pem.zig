@@ -93,7 +93,8 @@ pub fn only(text: []const u8, labels: []const []const u8) Error!Block {
     return block;
 }
 
-/// Writes one block with lines of 64 characters and returns the text.
+/// Writes one block with lines of 64 characters and returns the text. `contents`
+/// may not be empty, because `Block.decode` refuses that.
 pub fn encode(out: []u8, label: []const u8, contents: []const u8) error{NoSpaceLeft}![]const u8 {
     const encoder = std.base64.standard.Encoder;
     var w: std.Io.Writer = .fixed(out);

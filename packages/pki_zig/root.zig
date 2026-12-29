@@ -34,6 +34,7 @@ test {
     _ = crl;
     _ = path;
     _ = builder;
+    _ = @import("builder_test.zig");
     _ = @import("path_test.zig");
     _ = @import("fuzz_test.zig");
 }

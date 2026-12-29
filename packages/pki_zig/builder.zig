@@ -11,6 +11,7 @@ const signer = @import("signer.zig");
 const extensions = @import("extensions.zig");
 const certificate = @import("certificate.zig");
 const csr = @import("csr.zig");
+const crl = @import("crl.zig");
 
 const Tag = der.Tag;
 const Id = extensions.Id;
@@ -18,7 +19,16 @@ const Certificate = certificate.Certificate;
 const KeyUsage = extensions.KeyUsage;
 const KeyPair = signer.KeyPair;
 
-pub const Error = der.Writer.Error || error{ InvalidTime, InvalidName, InvalidSerial, InvalidConstraint, SigningFailed };
+pub const Error = der.Writer.Error || error{
+    InvalidTime,
+    InvalidName,
+    InvalidSerial,
+    InvalidConstraint,
+    SigningFailed,
+    /// This package could not read the result again, because of the `extra`
+    /// extension or the public key.
+    Malformed,
+};
 
 /// Common names have at most 64 characters (RFC 5280 appendix A.1).
 pub const common_name_max = 64;
@@ -46,7 +56,8 @@ pub const AlternativeName = union(enum) {
 pub const Template = struct {
     /// Magnitude of 1 to 20 bytes, not zero.
     serial: []const u8,
-    /// Empty for a subject without a name, which needs `alternative_names`.
+    /// Empty for a subject without a name, which needs `alternative_names` and
+    /// an issuer.
     common_name: []const u8,
     not_before: i64,
     not_after: i64,
@@ -64,13 +75,16 @@ pub const Template = struct {
 };
 
 /// Issues a certificate for the encoded SubjectPublicKeyInfo `spki`, signed by
-/// `issuer_key`. Without `issuer` it is self-issued. Returns the DER in `out`.
+/// `issuer_key`. Without `issuer` it is self-issued. Returns the DER in `out`,
+/// which `Certificate.parse` accepts.
 pub fn issue(out: []u8, template: *const Template, spki: []const u8, issuer: ?*const Certificate, issuer_key: *const KeyPair) Error![]const u8 {
     const serial = std.mem.trimStart(u8, template.serial, "\x00");
     if (serial.len == 0 or serial.len > certificate.serial_len_max) return error.InvalidSerial;
-    if (template.common_name.len == 0 and template.alternative_names.len == 0) return error.InvalidName;
+    if (template.common_name.len == 0 and (issuer == null or template.alternative_names.len == 0)) return error.InvalidName;
+    if (issuer) |ca| if (ca.subject.isEmpty()) return error.InvalidName;
+    if (template.not_before > template.not_after) return error.InvalidTime;
 
-    var w: der.Writer = .init(out);
+    var w: der.Writer = .init(out[0..@min(out.len, certificate.len_max)]);
     const outer = try w.open(Tag.sequence);
     const body = try w.open(Tag.sequence);
     try w.bytes("\xa0\x03\x02\x01\x02"); // version 3
@@ -138,7 +152,9 @@ pub fn issue(out: []u8, template: *const Template, spki: []const u8, issuer: ?*c
     try w.close(list);
     try w.close(wrapped);
     try w.close(body);
-    return sign(&w, outer, issuer_key);
+    const bytes = try sign(&w, outer, issuer_key);
+    _ = try Certificate.parse(bytes);
+    return bytes;
 }
 
 /// Signs everything after `start`, one closed element, and closes the outer one.
@@ -228,7 +244,7 @@ fn writeName(w: *der.Writer, common_name: []const u8) Error!void {
 /// longer than a common name; then the subject is empty. Returns the DER.
 pub fn request(out: []u8, common_name: []const u8, subject_key: *const KeyPair) Error![]const u8 {
     if (!names.isDnsName(common_name, .{})) return error.InvalidName;
-    var w: der.Writer = .init(out);
+    var w: der.Writer = .init(out[0..@min(out.len, csr.len_max)]);
     const outer = try w.open(Tag.sequence);
     const body = try w.open(Tag.sequence);
     try w.unsigned("\x00");
@@ -245,7 +261,9 @@ pub fn request(out: []u8, common_name: []const u8, subject_key: *const KeyPair) 
     try w.close(attribute);
     try w.close(attributes);
     try w.close(body);
-    return sign(&w, outer, subject_key);
+    const bytes = try sign(&w, outer, subject_key);
+    _ = try csr.Request.parse(bytes);
+    return bytes;
 }
 
 pub const Revoked = struct { serial: []const u8, at: i64 };
@@ -258,9 +276,11 @@ pub const CrlTemplate = struct {
     extra: ?extensions.Extension = null,
 };
 
-/// Issues a revocation list. Returns the DER in `out`.
+/// Issues a revocation list. Returns the DER in `out`, which `Crl.parse` accepts.
 pub fn issueCrl(out: []u8, template: *const CrlTemplate, issuer: *const Certificate, issuer_key: *const KeyPair) Error![]const u8 {
-    var w: der.Writer = .init(out);
+    if (issuer.subject.isEmpty()) return error.InvalidName;
+    if (template.this_update > template.next_update) return error.InvalidTime;
+    var w: der.Writer = .init(out[0..@min(out.len, crl.len_max)]);
     const outer = try w.open(Tag.sequence);
     const body = try w.open(Tag.sequence);
     try w.unsigned("\x01"); // version 2
@@ -272,7 +292,9 @@ pub fn issueCrl(out: []u8, template: *const CrlTemplate, issuer: *const Certific
         const entries = try w.open(Tag.sequence);
         for (template.revoked) |revoked| {
             const entry = try w.open(Tag.sequence);
-            try w.unsigned(revoked.serial);
+            const serial = std.mem.trimStart(u8, revoked.serial, "\x00");
+            if (serial.len > certificate.serial_len_max) return error.InvalidSerial;
+            try w.unsigned(serial);
             try time.write(&w, revoked.at);
             try w.close(entry);
         }
@@ -294,7 +316,9 @@ pub fn issueCrl(out: []u8, template: *const CrlTemplate, issuer: *const Certific
     try w.close(list);
     try w.close(wrapped);
     try w.close(body);
-    return sign(&w, outer, issuer_key);
+    const bytes = try sign(&w, outer, issuer_key);
+    _ = try crl.Crl.parse(bytes);
+    return bytes;
 }
 
 /// A key pair and its certificate, which are kept in this value.
@@ -315,7 +339,7 @@ pub const Identity = struct {
 
     /// Borrows this value.
     pub fn certificate(self: *const Identity) Certificate {
-        return Certificate.parse(self.encoded()) catch unreachable; // made here
+        return Certificate.parse(self.encoded()) catch unreachable; // checked by `issue`
     }
 };
 
@@ -327,8 +351,8 @@ pub fn generateCa(io: std.Io, common_name: []const u8, parent: ?*const Identity,
     return make(io, &.{
         .serial = &std.mem.toBytes(std.mem.nativeToBig(u64, serial)),
         .common_name = common_name,
-        .not_before = now - 60,
-        .not_after = now + ttl_seconds,
+        .not_before = now -| 60,
+        .not_after = now +| ttl_seconds,
         .ca = .{ .path_len = if (parent == null) null else 0 },
         .key_usage = KeyUsage.key_cert_sign | KeyUsage.crl_sign,
     }, parent);
@@ -348,8 +372,8 @@ pub fn issueLeaf(
     return make(io, &.{
         .serial = &std.mem.toBytes(std.mem.nativeToBig(u64, serial)),
         .common_name = common_name,
-        .not_before = now - 60,
-        .not_after = now + ttl_seconds,
+        .not_before = now -| 60,
+        .not_after = now +| ttl_seconds,
         .key_usage = KeyUsage.digital_signature,
         .server_auth = usage != .client_auth,
         .client_auth = usage != .server_auth,
