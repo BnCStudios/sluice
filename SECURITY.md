@@ -13,7 +13,7 @@ Security fixes are applied to the latest `0.5.x` release line on `main`.
 
 Please **do not** report security vulnerabilities through public GitHub issues or pull requests.
 
-Instead, use [GitHub Private Vulnerability Reporting](https://github.com/William-BnCRocks/sluice/security/advisories/new) on this repository to submit a confidential report.
+Instead, use [GitHub Private Vulnerability Reporting](https://github.com/BnCStudios/sluice/security/advisories/new) on this repository to submit a confidential report.
 
 When reporting an issue, please include:
 1. The affected package(s) (`http-wire`, `tls`, `pki`, `http-server`, `client`, `acme`, etc.) and build profile (`-Dprofile=core|tls|h2|full`).
