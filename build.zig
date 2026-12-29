@@ -856,6 +856,26 @@ pub fn build(b: *std.Build) !void {
         .optimize = optimize,
     });
     const crypto_zig_mod = cryptoZigModule(b, target, optimize);
+    const pki_zig_mod = b.addModule("pki_zig", .{
+        .root_source_file = b.path("packages/pki_zig/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "zig_tls", .module = zig_tls_mod }},
+    });
+    const pki_check_exe = b.addExecutable(.{
+        .name = "pki-check",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("packages/pki_zig/harness.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "zig_tls", .module = zig_tls_mod }},
+        }),
+    });
+    const pki_check = b.addRunArtifact(pki_check_exe);
+    pki_check.addPassthruArgs();
+    pki_check.has_side_effects = true;
+    const pki_check_step = b.step("pki-check", "Run x509-limbo or a long fuzz run on the Zig PKI (-- limbo FILE EXPECTATIONS, -- fuzz FILE RUNS SEED)");
+    pki_check_step.dependOn(&pki_check.step);
     const named_tests = [_]NamedTest{
         .{ .step_name = "test-sim", .desc = "Check stream replay and its failure detection", .mod = replay_mod },
         .{ .step_name = "test-quic-recovery", .desc = "Run QUIC loss recovery, congestion control and network simulation tests", .mod = quic_sim_mod },
@@ -889,6 +909,7 @@ pub fn build(b: *std.Build) !void {
             }),
         },
         .{ .step_name = "test-pki", .desc = "Run pki package unit tests", .mod = pki_mod },
+        .{ .step_name = "test-pki-zig", .desc = "Run unit tests and a short fuzz run of the Zig PKI", .mod = pki_zig_mod },
         .{ .step_name = "test-http-framing", .desc = "Run offline zero-C http-framing codec tests", .mod = http_framing_mod },
         .{ .step_name = "test-brotli", .desc = "Run brotli decoder tests", .mod = brotli_mod },
         .{ .step_name = "test-content-coding", .desc = "Run HTTP content decoding tests", .mod = content_coding_mod },
@@ -973,6 +994,16 @@ pub fn build(b: *std.Build) !void {
         .step_name = "test-crypto-compare",
         .desc = "Compare the Zig cryptography with AWS-LC on random input",
         .mod = cryptoTestingModule(b, "compare", crypto, target, optimize),
+    }) catch @panic("OOM");
+    if (libcrypto != null) all_tests.append(b.allocator, .{
+        .step_name = "test-pki-compare",
+        .desc = "Compare the Zig PKI with the one on AWS-LC",
+        .mod = b.createModule(.{
+            .root_source_file = b.path("packages/pki_zig/compare_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{ .{ .name = "zig_tls", .module = zig_tls_mod }, .{ .name = "pki", .module = pki_mod } },
+        }),
     }) catch @panic("OOM");
     if (enable_quic and quic_backend == .zig and libcrypto != null and libssl != null) {
         const quic_abi_mod = zigQuicAbiModule(b, target, optimize, libcrypto.?, libssl.?, crypto_backend == .zig);

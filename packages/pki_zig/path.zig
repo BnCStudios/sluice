@@ -1,0 +1,381 @@
+//! Certification path validation (RFC 5280 section 6) and a bounded search for
+//! a path. Everything a peer can multiply is counted: certificates, depth,
+//! steps, signature checks and name comparisons. A limit that is reached
+//! refuses the chain. Revocation is checked on a complete path; see
+//! `Options.revocation` for a certificate that no list covers.
+
+const std = @import("std");
+const der = @import("der.zig");
+const names = @import("names.zig");
+const extensions = @import("extensions.zig");
+const certificate = @import("certificate.zig");
+const Certificate = certificate.Certificate;
+const Crl = @import("crl.zig").Crl;
+const KeyUsage = extensions.KeyUsage;
+
+/// The most intermediates that any path has.
+pub const depth_max = 16;
+
+/// How closely certificates have to follow their profile. Both apply the same
+/// path rules.
+pub const Profile = enum {
+    /// RFC 5280 and the parts of the CA/Browser Forum Baseline Requirements
+    /// that can be seen in a certificate: key identifiers, an extended key
+    /// usage, and no CA as a server. The common name is never looked at.
+    web_pki,
+    /// For a CA of one's own. Certificates without key identifiers or extended
+    /// key usage, self-signed CA certificates as a server, names with an
+    /// underscore and DNS constraints with a leading dot are common there, and
+    /// libcrypto accepts them.
+    private,
+};
+
+pub const Usage = enum { server_auth, client_auth };
+
+pub const Limits = struct {
+    /// Certificates sent along with the leaf.
+    intermediates: u16 = 64,
+    /// Intermediates on one path, at most `depth_max`.
+    depth: u8 = 8,
+    /// Issuers tried, over the whole search.
+    steps: u32 = 2_000,
+    signature_checks: u32 = 100,
+    name_checks: u32 = 250_000,
+};
+
+pub const Options = struct {
+    profile: Profile,
+    usage: Usage,
+    /// Seconds since 1970, rounded down.
+    now: i64,
+    /// Who a server has to be. Null leaves the name unchecked, for clients and
+    /// for callers that check it with `Certificate.covers`.
+    identity: ?names.Identity,
+    /// Intermediates that are not self-issued, as a trust anchor's path length
+    /// counts them.
+    max_chain_depth: ?u8 = null,
+    crls: []const Crl = &.{},
+    revocation: Revocation = .if_covered,
+    limits: Limits = .{},
+
+    /// A list covers a certificate if both have the same issuer. A list that
+    /// covers one and is not valid always refuses it.
+    pub const Revocation = enum {
+        /// Without a list for it, a certificate counts as not revoked. This is
+        /// what `-Dcrypto-backend=aws-lc` does.
+        if_covered,
+        /// Every certificate below the trust anchor needs a list.
+        required,
+    };
+};
+
+pub const Error = error{
+    /// The leaf is not strict DER or not an X.509 v3 certificate.
+    Malformed,
+    LimitExceeded,
+    UnknownIssuer,
+    NotYetValid,
+    Expired,
+    UnhandledCriticalExtension,
+    UnsupportedKey,
+    UnsupportedSignature,
+    BadSignature,
+    NotCertificateAuthority,
+    /// Key usage or extended key usage does not allow this use.
+    WrongUsage,
+    PathLengthExceeded,
+    NameConstraintViolation,
+    UnsupportedNameConstraint,
+    NameMismatch,
+    /// Against `Options.profile`.
+    ProfileViolation,
+    Revoked,
+    InvalidCrl,
+    RevocationUnknown,
+};
+
+const Role = enum { leaf, intermediate, anchor };
+
+pub const Budget = struct {
+    steps: u32,
+    signature_checks: u32,
+    names: names.Budget,
+
+    pub fn init(limits: Limits) Budget {
+        return .{ .steps = limits.steps, .signature_checks = limits.signature_checks, .names = .{ .left = limits.name_checks } };
+    }
+
+    fn spend(counter: *u32) error{LimitExceeded}!void {
+        if (counter.* == 0) return error.LimitExceeded;
+        counter.* -= 1;
+    }
+};
+
+/// A path under construction, from the leaf up. Each step checks one more
+/// certificate against all below it.
+pub const Path = struct {
+    options: *const Options,
+    budget: *Budget,
+    buffer: [depth_max + 2]*const Certificate = undefined,
+    len: usize = 0,
+
+    pub fn certificates(path: *const Path) []const *const Certificate {
+        return path.buffer[0..path.len];
+    }
+
+    fn last(path: *const Path) *const Certificate {
+        return path.buffer[path.len - 1];
+    }
+
+    /// Starts with the certificate of the peer.
+    pub fn start(options: *const Options, budget: *Budget, leaf: *const Certificate) Error!Path {
+        try checkCommon(options, leaf);
+        try leaf.key.check();
+        if (leaf.ext.name_constraints != null and !leaf.isCa()) return error.ProfileViolation;
+        // RFC 5280 section 4.1.2.6.
+        if (leaf.subject.isEmpty()) {
+            const alternative = leaf.ext.alternative_names orelse return error.ProfileViolation;
+            if (!alternative.critical) return error.ProfileViolation;
+        }
+        if (leaf.ext.key_usage) |usage| {
+            if (!usage.has(KeyUsage.digital_signature)) return error.WrongUsage;
+            if (usage.has(KeyUsage.key_cert_sign) and !leaf.isCa()) return error.WrongUsage;
+        }
+        if (options.profile == .web_pki) try checkWebPki(leaf, .leaf);
+        if (options.identity) |identity| if (!leaf.covers(identity)) return error.NameMismatch;
+        var path: Path = .{ .options = options, .budget = budget };
+        path.buffer[0] = leaf;
+        path.len = 1;
+        return path;
+    }
+
+    /// Adds the certificate that issued the last one. The signature comes last
+    /// because it costs the most; `verified` tells that it was checked before.
+    pub fn extend(path: *Path, issuer: *const Certificate, role: enum { intermediate, anchor }, verified: bool) Error!void {
+        // One place is kept for the trust anchor.
+        if (path.len >= path.buffer.len - @intFromBool(role == .intermediate)) return error.LimitExceeded;
+        const subject = path.last();
+        try checkCommon(path.options, issuer);
+        if (!issuer.isCa()) return error.NotCertificateAuthority;
+        if (issuer.ext.key_usage) |usage| if (!usage.has(KeyUsage.key_cert_sign)) return error.NotCertificateAuthority;
+        if (!mayIssue(issuer, subject)) return error.UnknownIssuer;
+        try issuer.key.check();
+        if (issuer.ext.basic_constraints.?.path_len) |limit| if (path.intermediatesBelow() > limit) return error.PathLengthExceeded;
+        if (path.options.profile == .web_pki) try checkWebPki(issuer, if (role == .anchor) .anchor else .intermediate);
+        if (issuer.ext.name_constraints) |*constraints| {
+            for (path.certificates(), 0..) |cert, i| {
+                // A self-issued certificate is exempt unless it is the leaf.
+                if (i != 0 and cert.isSelfIssued()) continue;
+                const alternative = if (cert.ext.alternative_names) |list| list.list else null;
+                try constraints.check(cert.subject.constraintSubject(), alternative, &path.budget.names);
+            }
+        }
+        if (!verified) {
+            try Budget.spend(&path.budget.signature_checks);
+            try subject.signed.verifyWith(issuer.spki);
+        }
+        path.buffer[path.len] = issuer;
+        path.len += 1;
+    }
+
+    /// Intermediates so far that are not self-issued.
+    fn intermediatesBelow(path: *const Path) usize {
+        var count: usize = 0;
+        for (path.certificates()[1..]) |cert| count += @intFromBool(!cert.isSelfIssued());
+        return count;
+    }
+
+    /// The same key under the same name again adds nothing to a path.
+    fn contains(path: *const Path, cert: *const Certificate) bool {
+        for (path.certificates()) |used|
+            if (used.subject.eql(cert.subject) and std.mem.eql(u8, used.spki, cert.spki)) return true;
+        return false;
+    }
+
+    /// Checks what needs the complete path, which ends with a trust anchor.
+    fn finish(path: *const Path) Error!void {
+        const certs = path.certificates();
+        for (certs[0 .. certs.len - 1], certs[1..]) |cert, issuer| {
+            var covered = false;
+            for (path.options.crls) |*crl| {
+                if (!crl.issuer.eql(cert.issuer)) continue;
+                try Budget.spend(&path.budget.signature_checks);
+                try crl.verify(issuer, path.options.now);
+                if (crl.isRevoked(cert.serial)) return error.Revoked;
+                covered = true;
+            }
+            if (!covered and path.options.revocation == .required) return error.RevocationUnknown;
+        }
+    }
+};
+
+/// Names, and key identifiers where both certificates have them.
+fn mayIssue(issuer: *const Certificate, subject: *const Certificate) bool {
+    if (!issuer.subject.eql(subject.issuer)) return false;
+    const authority = subject.ext.authority_key_id orelse return true;
+    if (authority.serial) |serial| {
+        const digits = std.mem.trimStart(u8, serial, "\x00");
+        if (!std.mem.eql(u8, digits, std.mem.trimStart(u8, issuer.serial, "\x00"))) return false;
+    }
+    const wanted = authority.bytes orelse return true;
+    const id = issuer.ext.subject_key_id orelse return true;
+    return std.mem.eql(u8, wanted, id.bytes);
+}
+
+/// What every certificate of a path needs, the trust anchor included.
+fn checkCommon(options: *const Options, cert: *const Certificate) Error!void {
+    if (options.now < cert.not_before) return error.NotYetValid;
+    if (options.now > cert.not_after) return error.Expired;
+    if (cert.ext.unhandled) return error.UnhandledCriticalExtension;
+    // An extended key usage limits everything below a CA as well. One that has
+    // only anyExtendedKeyUsage is refused, as libcrypto does.
+    if (cert.ext.ext_key_usage) |usage| {
+        const allowed = switch (options.usage) {
+            .server_auth => usage.server_auth,
+            .client_auth => usage.client_auth,
+        };
+        if (!allowed) return error.WrongUsage;
+    }
+}
+
+fn checkWebPki(cert: *const Certificate, role: Role) error{ProfileViolation}!void {
+    const ext = &cert.ext;
+    const violation = error.ProfileViolation;
+    if (ext.subject_key_id) |id| if (id.critical) return violation;
+    if (ext.authority_key_id) |id| if (id.critical) return violation;
+    if (role != .leaf) {
+        if (ext.subject_key_id == null or !ext.basic_constraints.?.critical) return violation;
+        if (ext.name_constraints) |constraints| if (constraints.leading_dot) return violation;
+    }
+    if (role == .anchor) {
+        if (ext.ext_key_usage != null) return violation;
+        const authority = ext.authority_key_id orelse return if (cert.isSelfIssued()) {} else violation;
+        const bytes = authority.bytes orelse return violation;
+        if (authority.other) return violation;
+        if (cert.isSelfIssued() and !std.mem.eql(u8, bytes, ext.subject_key_id.?.bytes)) return violation;
+        return;
+    }
+    if (std.mem.eql(u8, cert.serial, "\x00")) return violation;
+    const authority = ext.authority_key_id orelse return violation;
+    if (authority.bytes == null) return violation;
+    if (role != .leaf) return;
+
+    if (cert.isCa()) return violation;
+    const usage = ext.ext_key_usage orelse return violation;
+    if (usage.critical or usage.any) return violation;
+    const alternative = ext.alternative_names orelse return violation;
+    if (alternative.critical and !cert.subject.isEmpty()) return violation;
+    var it = alternative.list.iterate();
+    while (it.next()) |name| switch (name) {
+        .dns => |dns| if (!names.isDnsName(dns, .{ .wildcard = true })) return violation,
+        else => {},
+    };
+}
+
+/// A validated path, from the leaf to the trust anchor.
+pub const Verified = struct {
+    /// Includes both ends.
+    length: usize,
+    /// Which of `anchors` ended it.
+    anchor: usize,
+};
+
+/// Finds and validates a path from `leaf` to one of `anchors`. Any anchor ends
+/// a path, also one that is not self-signed, and has to be valid itself: its
+/// dates, usages, path length and name constraints apply. `intermediates` come
+/// from the peer in any order, and those that are of no use are ignored.
+///
+/// `gpa` holds the decoded intermediates during the call: a fixed size for each
+/// one, and not more than `Limits.intermediates` of them.
+pub fn verify(
+    gpa: std.mem.Allocator,
+    leaf: *const Certificate,
+    intermediates: []const []const u8,
+    anchors: []const Certificate,
+    options: *const Options,
+) (Error || std.mem.Allocator.Error)!Verified {
+    if (intermediates.len > options.limits.intermediates) return error.LimitExceeded;
+    const pool = try gpa.alloc(Certificate, intermediates.len);
+    defer gpa.free(pool);
+    var count: usize = 0;
+    next: for (intermediates) |bytes| {
+        for (pool[0..count]) |*known| if (std.mem.eql(u8, known.der, bytes)) continue :next;
+        pool[count] = Certificate.parse(bytes) catch continue;
+        count += 1;
+    }
+    // For the leaf and each intermediate, what is known of the signature by
+    // each intermediate.
+    const signatures = try gpa.alloc(Signature, (count + 1) * count);
+    defer gpa.free(signatures);
+    @memset(signatures, .unknown);
+
+    var budget: Budget = .init(options.limits);
+    var search: Search = .{
+        .path = try .start(options, &budget, leaf),
+        .pool = pool[0..count],
+        .signatures = signatures,
+        .anchors = anchors,
+    };
+    if (try search.run(0)) |anchor| return .{ .length = search.path.len, .anchor = anchor };
+    return search.reason orelse error.UnknownIssuer;
+}
+
+const Signature = enum(u8) { unknown, good, bad };
+
+const Search = struct {
+    path: Path,
+    pool: []const Certificate,
+    signatures: []Signature,
+    anchors: []const Certificate,
+    /// Why the first path that got somewhere failed, or that one was revoked.
+    reason: ?Error = null,
+
+    /// Tries every issuer of the last certificate, which is number `last` with
+    /// the leaf as 0. Depth first, and never deeper than `Limits.depth`.
+    fn run(self: *Search, last: usize) error{LimitExceeded}!?usize {
+        for (self.anchors, 0..) |*anchor, i| {
+            if (!mayIssue(anchor, self.path.last())) continue;
+            try Budget.spend(&self.path.budget.steps);
+            self.path.extend(anchor, .anchor, false) catch |err| {
+                try self.failed(err);
+                continue;
+            };
+            if (self.complete()) |_| return i else |err| try self.failed(err);
+            self.path.len -= 1;
+        }
+        if (self.path.len > @min(self.path.options.limits.depth, depth_max)) return null;
+        for (self.pool, 0..) |*issuer, i| {
+            if (!mayIssue(issuer, self.path.last()) or self.path.contains(issuer)) continue;
+            try Budget.spend(&self.path.budget.steps);
+            const signature = &self.signatures[last * self.pool.len + i];
+            if (signature.* == .bad) continue;
+            self.path.extend(issuer, .intermediate, signature.* == .good) catch |err| {
+                if (err == error.BadSignature or err == error.UnsupportedSignature) signature.* = .bad;
+                try self.failed(err);
+                continue;
+            };
+            signature.* = .good;
+            if (try self.run(i + 1)) |anchor| return anchor;
+            self.path.len -= 1;
+        }
+        return null;
+    }
+
+    fn complete(self: *Search) Error!void {
+        if (self.path.options.max_chain_depth) |limit| {
+            // The trust anchor is not an intermediate.
+            const below: Path = blk: {
+                var copy = self.path;
+                copy.len -= 1;
+                break :blk copy;
+            };
+            if (below.intermediatesBelow() > limit) return error.PathLengthExceeded;
+        }
+        return self.path.finish();
+    }
+
+    fn failed(self: *Search, err: Error) error{LimitExceeded}!void {
+        if (err == error.LimitExceeded) return error.LimitExceeded;
+        if (self.reason == null or err == error.Revoked) self.reason = err;
+    }
+};

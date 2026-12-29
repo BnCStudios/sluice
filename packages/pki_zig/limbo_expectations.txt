@@ -1,0 +1,66 @@
+# Where the Zig PKI decides differently from x509-limbo, and why:
+#   <profile> <accepts|refuses> <id> | <reason>
+# A difference that is not here fails the run, and so does a line without one.
+# "private" is the profile for a CA of one's own. It accepts forms that web_pki
+# refuses and libcrypto takes; the path rules are the same.
+web_pki accepts webpki::cn::not-in-san | the common name is never used, and the certificate is refused for a name that is only there
+web_pki accepts webpki::cn::case-mismatch | the common name is never used, and the certificate is refused for a name that is only there
+web_pki accepts webpki::cn::punycode-not-in-san | the common name is never used, and the certificate is refused for a name that is only there
+web_pki accepts webpki::cn::utf8-vs-punycode-mismatch | the common name is never used, and the certificate is refused for a name that is only there
+web_pki accepts webpki::cn::ipv4-hex-mismatch | the common name is never used, and the certificate is refused for a name that is only there
+web_pki accepts webpki::cn::ipv4-leading-zeros-mismatch | the common name is never used, and the certificate is refused for a name that is only there
+web_pki accepts webpki::cn::ipv6-non-rfc5952-mismatch | the common name is never used, and the certificate is refused for a name that is only there
+web_pki accepts webpki::cn::ipv6-uncompressed-mismatch | the common name is never used, and the certificate is refused for a name that is only there
+web_pki accepts webpki::cn::ipv6-uppercase-mismatch | the common name is never used, and the certificate is refused for a name that is only there
+private accepts webpki::cn::not-in-san | the common name is never used, and the certificate is refused for a name that is only there
+private accepts webpki::cn::case-mismatch | the common name is never used, and the certificate is refused for a name that is only there
+private accepts webpki::cn::punycode-not-in-san | the common name is never used, and the certificate is refused for a name that is only there
+private accepts webpki::cn::utf8-vs-punycode-mismatch | the common name is never used, and the certificate is refused for a name that is only there
+private accepts webpki::cn::ipv4-hex-mismatch | the common name is never used, and the certificate is refused for a name that is only there
+private accepts webpki::cn::ipv4-leading-zeros-mismatch | the common name is never used, and the certificate is refused for a name that is only there
+private accepts webpki::cn::ipv6-non-rfc5952-mismatch | the common name is never used, and the certificate is refused for a name that is only there
+private accepts webpki::cn::ipv6-uncompressed-mismatch | the common name is never used, and the certificate is refused for a name that is only there
+private accepts webpki::cn::ipv6-uppercase-mismatch | the common name is never used, and the certificate is refused for a name that is only there
+web_pki accepts rfc5280::nc::permitted-dns-match-noncritical | applied whether critical or not; webpki::nc::permitted-dns-match-noncritical wants it accepted
+private accepts rfc5280::nc::permitted-dns-match-noncritical | applied whether critical or not; webpki::nc::permitted-dns-match-noncritical wants it accepted
+web_pki accepts webpki::crl::crl-duplicate-revoked-serial | the serial number listed twice is not the leaf's, and either entry would revoke
+private accepts webpki::crl::crl-duplicate-revoked-serial | the serial number listed twice is not the leaf's, and either entry would revoke
+web_pki refuses rfc5280::ca-as-leaf | the key usage has no digitalSignature, which a TLS handshake needs
+web_pki refuses pathlen::validation-ignores-pathlen-in-leaf | the key usage has no digitalSignature, which a TLS handshake needs
+private refuses rfc5280::ca-as-leaf | the key usage has no digitalSignature, which a TLS handshake needs
+private refuses pathlen::validation-ignores-pathlen-in-leaf | the key usage has no digitalSignature, which a TLS handshake needs
+web_pki refuses rfc5280::nc::permitted-dn-match | directory name constraints are not supported and refuse any subject
+private refuses rfc5280::nc::permitted-dn-match | directory name constraints are not supported and refuse any subject
+web_pki refuses rfc5280::nc::nc-permits-email-exact | email constraints are not supported and refuse any email address
+web_pki refuses rfc5280::nc::nc-permits-email-domain | email constraints are not supported and refuse any email address
+web_pki refuses rfc5280::nc::nc-permits-email-literal-asterisk-exact-match | email constraints are not supported and refuse any email address
+web_pki refuses rfc5280::nc::nc-permits-email-literal-double-asterisk | email constraints are not supported and refuse any email address
+web_pki refuses rfc5280::nc::nc-permits-email-literal-mid-asterisk | email constraints are not supported and refuse any email address
+private refuses rfc5280::nc::nc-permits-email-exact | email constraints are not supported and refuse any email address
+private refuses rfc5280::nc::nc-permits-email-domain | email constraints are not supported and refuse any email address
+private refuses rfc5280::nc::nc-permits-email-literal-asterisk-exact-match | email constraints are not supported and refuse any email address
+private refuses rfc5280::nc::nc-permits-email-literal-double-asterisk | email constraints are not supported and refuse any email address
+private refuses rfc5280::nc::nc-permits-email-literal-mid-asterisk | email constraints are not supported and refuse any email address
+web_pki refuses rfc5280::eku::ee-without-eku | webpki::eku::ee-without-eku wants it refused
+web_pki refuses cve::cve-2024-0567 | the trust anchor is cross-signed without an authority key identifier, as in rfc5280::aki::cross-signed-root-missing-aki
+private accepts rfc5280::aki::leaf-missing-aki | key identifiers only help to find an issuer; the signature decides
+private accepts rfc5280::aki::intermediate-missing-aki | key identifiers only help to find an issuer; the signature decides
+private accepts rfc5280::aki::cross-signed-root-missing-aki | key identifiers only help to find an issuer; the signature decides
+private accepts rfc5280::ski::root-missing-ski | key identifiers only help to find an issuer; the signature decides
+private accepts rfc5280::ski::intermediate-missing-ski | key identifiers only help to find an issuer; the signature decides
+private accepts rfc5280::aki::critical-aki | the extension is known, so that it may be critical
+private accepts webpki::aki::root-with-aki-all-fields | about the root's own issuer, which nobody looks for
+private accepts webpki::aki::root-with-aki-authoritycertissuer | about the root's own issuer, which nobody looks for
+private accepts webpki::aki::root-with-aki-authoritycertserialnumber | about the root's own issuer, which nobody looks for
+private accepts webpki::aki::root-with-aki-missing-keyidentifier | about the root's own issuer, which nobody looks for
+private accepts webpki::aki::root-with-aki-ski-mismatch | about the root's own issuer, which nobody looks for
+private accepts rfc5280::nc::invalid-dnsname-leading-period | common in private CAs; taken as the name without the dot is, but only for names below it
+private accepts rfc5280::root-non-critical-basic-constraints | cA and the path length are applied whether critical or not
+private accepts rfc5280::san::underscore-dns | host names in private networks have underscores
+private accepts rfc5280::serial::zero | harmless without a revocation list, and compared like any other with one
+private accepts webpki::ee-basicconstraints-ca | a self-made certificate is often both CA and server; it still has to chain to an anchor and cover the name
+private accepts webpki::eku::ee-anyeku | it has serverAuth as well
+private accepts webpki::eku::ee-critical-eku | the extension is known and applied
+private accepts webpki::eku::ee-without-eku | RFC 5280: without the extension every purpose is allowed
+private accepts webpki::eku::root-has-eku | applied to everything below the root, which can only narrow its use
+private accepts webpki::san::san-critical-with-nonempty-subject | the extension is known and applied
