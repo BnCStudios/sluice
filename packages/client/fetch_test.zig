@@ -751,6 +751,33 @@ fn testRoots() root.FetchRoots {
     return .{ .gpa = testing.allocator, .bundle = .empty };
 }
 
+test "canceling the caller ends dials that run on its own thread" {
+    const io = testing.io;
+    const any: net.IpAddress = .{ .ip4 = .loopback(0) };
+    var server = try any.listen(io, .{});
+    defer server.deinit(io);
+    var addresses: fetch_mod.Addresses = .{ .allowed = null };
+    const Caller = struct {
+        fn run(task_io: Io, dialed: *const fetch_mod.Addresses) !void {
+            // The cancelation is there before the first dial starts.
+            while (true) task_io.checkCancel() catch break;
+            task_io.recancel();
+            const threads = &testing.io_instance;
+            const before = threads.async_limit;
+            threads.setAsyncLimit(.nothing);
+            defer threads.setAsyncLimit(before);
+            const connected = try dialed.connect(task_io);
+            connected.stream.close(task_io);
+        }
+    };
+    // With the second address, the dial after the canceled one has to end too.
+    for (0..2) |_| {
+        try addresses.add(server.socket.address);
+        var caller = try io.concurrent(Caller.run, .{ io, &addresses });
+        try testing.expectError(error.Canceled, caller.cancel(io));
+    }
+}
+
 test "an https fetch fails closed without trust anchors or a TLS peer" {
     try testing.expectError(error.EmptyTrustStore, root.FetchRoots.only(testing.allocator, .empty));
 
