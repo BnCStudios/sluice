@@ -101,7 +101,7 @@ pub fn build(b: *std.Build) !void {
         "Compile out getenv() reads in bundled AWS-LC (OPENSSL_ia32cap/armcap, SSL_CERT_FILE/DIR, console UI, crypto policy); defaults to true on static musl release builds",
     ) orelse default_aws_lc_no_getenv;
     const TlsBackend = enum { @"aws-lc", zig };
-    const tls_backend = b.option(TlsBackend, "tls-backend", "TLS protocol engine behind the OpenSSL API: aws-lc (libssl; the default) or zig (experimental)") orelse .@"aws-lc";
+    const tls_backend = b.option(TlsBackend, "tls-backend", "TLS protocol engine behind the OpenSSL API: zig (the default) or aws-lc (libssl, the fallback)") orelse .zig;
     const QuicBackend = enum { zig, ngtcp2 };
     const quic_backend = b.option(QuicBackend, "quic-backend", "QUIC engine behind the ngtcp2 API: ngtcp2 (the default) or zig (experimental)") orelse .ngtcp2;
 

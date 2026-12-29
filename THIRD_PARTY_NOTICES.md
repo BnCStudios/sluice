@@ -31,7 +31,7 @@ The static dictionary `packages/brotli/dictionary.bin`, taken from [v1.2.0](http
 
 ## AWS-LC
 
-libcrypto and libssl, [v5.15.0](https://github.com/aws/aws-lc/tree/v5.15.0). Linked by `tls`, `h2` and `full`.
+libcrypto and libssl, [v5.15.0](https://github.com/aws/aws-lc/tree/v5.15.0). `tls`, `h2` and `full` link libcrypto, and libssl only with `-Dtls-backend=aws-lc`.
 
 - Apache-2.0, ISC and others, with its third-party notices: [licenses/aws-lc/LICENSE](licenses/aws-lc/LICENSE)
 - [licenses/aws-lc/NOTICE](licenses/aws-lc/NOTICE)

@@ -389,14 +389,19 @@ After the TLS handshake, each HTTP/1 exchange has a 30-second deadline and a fiv
 
 | Value | Handshake and records | Keys, certificates and ciphers |
 | --- | --- | --- |
-| `aws-lc` (default) | AWS-LC's `libssl` | AWS-LC's `libcrypto` |
-| `zig` (experimental) | [`packages/tls/zig_tls`](packages/tls/zig_tls), in Zig | AWS-LC's `libcrypto`, with Zig's standard library for hashes and the P-256 and P-384 key exchange |
+| `zig` (default) | [`packages/tls/zig_tls`](packages/tls/zig_tls), in Zig | AWS-LC's `libcrypto`, with Zig's standard library for hashes and the P-256 and P-384 key exchange |
+| `aws-lc` (fallback) | AWS-LC's `libssl` | AWS-LC's `libcrypto` |
 
 Both serve the same OpenSSL-compatible C interface, so no code changes with the
-choice. A consumer passes `.@"tls-backend" = .zig` next to `.profile`. The way
-back to `libssl` is a build with `-Dtls-backend=aws-lc`; nothing on disk depends
-on the engine. A ticket from one engine means a full handshake with the other,
-and so does every ticket after a restart.
+choice. To roll back to `libssl`, build with `-Dtls-backend=aws-lc`; a consumer
+passes `.@"tls-backend" = .@"aws-lc"` next to `.profile`. Nothing on disk
+depends on the engine. A ticket from one engine means a full handshake with the
+other, and so does every ticket after a restart.
+
+> **Upgrading:** the default used to be `aws-lc`. Handshakes cost more with
+> `zig`: on the Xeon below, about 9% fewer full and 11% fewer resumed TLS 1.3
+> handshakes per second, with bulk throughput about equal. The largest gap is
+> resuming TLS 1.2 with AES-256-GCM: 27 to 31% fewer per second on an EPYC 9V74.
 
 The Zig engine differs from `libssl` on purpose in these points:
 
@@ -413,6 +418,12 @@ The Zig engine differs from `libssl` on purpose in these points:
   between them. `libssl` has no limit.
 - It refuses a message that is too long or not due when its header arrives,
   where `libssl` waits for the body, and some alerts and error reasons differ.
+- As a client it never sends a ClientHello above 16 KiB. It leaves out a
+  session that would not fit together with a 512-byte HelloRetryRequest cookie,
+  which costs a full handshake. A hello that is still too long, including a
+  second one that has no room for the server's cookie, ends the connection with
+  `ClientHelloTooLong`: the alert is `internal_error`, and C callers read the
+  reason as overflow.
 
 On one core of a Xeon X5670 with an ECDSA P-256 certificate and
 AES-128-GCM, client and server together, medians of seven runs
