@@ -15,8 +15,20 @@ const Fate = @import("sim_net.zig").Fate;
 
 const ms = std.time.ns_per_ms;
 
-/// Runs all `fates.len ^ length` combinations on the model of loss recovery.
-fn exhaust(comptime length: usize, fates: []const Fate, chain: u32) !void {
+/// A run that skipped its combinations must not pass, so each test says how
+/// many it ran. The scheduled job in CI looks for these lines.
+fn ran(what: []const u8, cases: usize, smoke: usize, deep: usize) !void {
+    const profile = sinebar.activeAuditProfile();
+    std.debug.print("{t} audit, {s}: {d} cases\n", .{ profile, what, cases });
+    try std.testing.expectEqual(switch (profile) {
+        .smoke => smoke,
+        .deep => deep,
+    }, cases);
+}
+
+/// Runs all `fates.len ^ length` combinations on the model of loss recovery and
+/// returns how many those were.
+fn exhaust(comptime length: usize, fates: []const Fate, chain: u32) !usize {
     var it: sim.Combinations(length) = .{ .fates = fates };
     while (it.next()) |chosen| {
         const run: sim.Run = .{
@@ -29,41 +41,50 @@ fn exhaust(comptime length: usize, fates: []const Fate, chain: u32) !void {
             return err;
         };
     }
+    return it.index;
 }
 
 test "any of the first datagrams lost" {
+    var cases: usize = 0;
     // Within the first flight's allowance, just above it, and far above.
-    for ([_]u32{ 1000, 3000, 12_000 }) |chain| switch (sinebar.activeAuditProfile()) {
+    for ([_]u32{ 1000, 3000, 12_000 }) |chain| cases += switch (sinebar.activeAuditProfile()) {
         .smoke => try exhaust(10, &.{ .deliver, .drop }, chain),
         .deep => try exhaust(14, &.{ .deliver, .drop }, chain),
     };
+    try ran("recovery model, loss", cases, 3 << 10, 3 << 14);
 }
 
 test "any of the first datagrams lost, duplicated or late" {
-    for ([_]u32{ 1000, 3000 }) |chain| switch (sinebar.activeAuditProfile()) {
+    var cases: usize = 0;
+    for ([_]u32{ 1000, 3000 }) |chain| cases += switch (sinebar.activeAuditProfile()) {
         .smoke => try exhaust(5, std.enums.values(Fate), chain),
         .deep => try exhaust(7, std.enums.values(Fate), chain),
     };
+    try ran("recovery model, four fates", cases, 2 << 10, 2 << 14);
 }
 
 test "any of the first datagrams of two complete connections lost" {
     const gpa = std.testing.allocator;
-    for ([_]u32{ 1000, 3000, 12_000 }) |chain| switch (sinebar.activeAuditProfile()) {
+    var cases: usize = 0;
+    for ([_]u32{ 1000, 3000, 12_000 }) |chain| cases += switch (sinebar.activeAuditProfile()) {
         .smoke => try sim_conn.exhaust(gpa, .clean, 8, &.{ .deliver, .drop }, chain),
         .deep => try sim_conn.exhaust(gpa, .clean, 14, &.{ .deliver, .drop }, chain),
     };
     // A Retry is one more round trip that can get lost.
-    switch (sinebar.activeAuditProfile()) {
+    cases += switch (sinebar.activeAuditProfile()) {
         .smoke => try sim_conn.exhaust(gpa, .retry, 8, &.{ .deliver, .drop }, 3000),
         .deep => try sim_conn.exhaust(gpa, .retry, 14, &.{ .deliver, .drop }, 3000),
-    }
+    };
+    try ran("two connections, loss", cases, 4 << 8, 4 << 14);
 }
 
 test "any of the first datagrams of two complete connections lost, duplicated or late" {
-    for ([_]sim_conn.Scenario{ .clean, .retry }) |scenario| switch (sinebar.activeAuditProfile()) {
+    var cases: usize = 0;
+    for ([_]sim_conn.Scenario{ .clean, .retry }) |scenario| cases += switch (sinebar.activeAuditProfile()) {
         .smoke => try sim_conn.exhaust(std.testing.allocator, scenario, 5, std.enums.values(Fate), 3000),
         .deep => try sim_conn.exhaust(std.testing.allocator, scenario, 7, std.enums.values(Fate), 3000),
     };
+    try ran("two connections, four fates", cases, 2 << 10, 2 << 14);
 }
 
 test "a range of seeds in every scenario" {
