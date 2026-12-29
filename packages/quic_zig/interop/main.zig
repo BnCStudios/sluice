@@ -599,6 +599,12 @@ const Endpoint = struct {
         var settings: c.ngtcp2_settings = undefined;
         c.ngtcp2_settings_default(&settings);
         settings.initial_ts = now;
+        // The QUIC Interop Runner drops three datagrams in ten and counts 50
+        // handshakes. From the default of 333 ms the probes of one side come
+        // 1, 2, 4, 8 and 16 s apart, so a few losses in a row outlast the idle
+        // timeout, or the peer's memory of the handshake. Its network has a
+        // round trip of 30 ms.
+        settings.initial_rtt = c.NGTCP2_SECONDS / 10;
         if (@hasField(c.ngtcp2_settings, "no_pmtud") and ep.config.no_pmtud) settings.no_pmtud = 1;
         var params: c.ngtcp2_transport_params = undefined;
         c.ngtcp2_transport_params_default(&params);
@@ -608,7 +614,7 @@ const Endpoint = struct {
         params.initial_max_stream_data_bidi_local = stream_window;
         params.initial_max_stream_data_bidi_remote = stream_window;
         params.initial_max_stream_data_uni = stream_window;
-        params.max_idle_timeout = 30 * c.NGTCP2_SECONDS;
+        params.max_idle_timeout = 120 * c.NGTCP2_SECONDS;
         params.active_connection_id_limit = 7;
         const path: c.ngtcp2_path = .{ .local = conn.local.ngtcp2(), .remote = conn.remote.ngtcp2(), .user_data = null };
         const cbs = callbacks(ep.server);
