@@ -1,16 +1,9 @@
 //! tls_stream: Independent TLS stream listeners that terminate TLS for one
 //! exact SNI name and relay the plaintext byte stream to one TCP upstream.
 //!
-//! Each `Listener` is one immutable generation: its name, endpoint, upstream,
-//! SNI name, certificate chain, TLS policy and deadlines are fixed at
-//! `initInPlace`. A generation always starts paused and accepts connections
-//! only after `activate` confirms the caller-measured `Stamp`. Upgrades prepare
-//! a new generation, activate it, and drain the previous one; nothing is
-//! remapped while a generation runs.
-//!
-//! A single owner thread drives every method. Established sessions keep
-//! running while paused; draining is irreversible and closes every remaining
-//! session at the hard deadline.
+//! Each `Listener` is one immutable generation. Upgrades prepare a new
+//! generation, activate it, and drain the previous one; nothing is remapped
+//! while a generation runs.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -228,6 +221,14 @@ fn monotonicNs(io: std.Io) i64 {
     return @intCast(std.Io.Clock.awake.now(io).nanoseconds);
 }
 
+/// One immutable generation: its name, endpoint, upstream, SNI name, certificate
+/// chain, TLS policy and deadlines are fixed at `initInPlace`. A generation always
+/// starts paused and accepts connections only after `activate` confirms the
+/// caller-measured `Stamp`.
+///
+/// A single owner thread drives every method. Established sessions keep running
+/// while paused; draining is irreversible and closes every remaining session at
+/// the hard deadline.
 pub fn Listener(comptime capacity: usize) type {
     comptime std.debug.assert(capacity > 0);
 

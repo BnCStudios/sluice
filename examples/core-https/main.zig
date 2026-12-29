@@ -7,14 +7,6 @@
 //!
 //!     core-https [--connect IP:PORT] [--ca-file PEM] https://host[:port][/path][?query]
 //!
-//! `--connect` only changes where the TCP connection goes. SNI, certificate
-//! host verification and the `Host` header always use the URL host name.
-//!
-//! Without `--ca-file` the server is checked against the OS trust store. With
-//! it, only the file's roots are trusted. Sluice's verified TLS client is
-//! Zig's TLS client with every certificate, peer and anchor, decoded and
-//! checked by `packages/tls/certificate_policy.zig` before Zig parses it.
-//!
 //! The example sets no deadlines: a peer that stalls without closing keeps it
 //! waiting. Run it under a supervisor (the fixture test uses a wall-clock
 //! kill) or cancel the task through `std.Io` when a time bound is needed.
@@ -24,6 +16,9 @@ const sluice = @import("sluice");
 
 const Io = std.Io;
 const net = Io.net;
+/// Sluice's verified TLS client: Zig's TLS client with every certificate, peer
+/// and anchor, decoded and checked by `packages/tls/certificate_policy.zig`
+/// before Zig parses it.
 const TlsClient = @import("tls_client");
 const Bundle = std.crypto.Certificate.Bundle;
 
@@ -92,12 +87,16 @@ fn isNumericHostLabel(label: []const u8) bool {
 }
 
 /// Parses a `--connect` override such as `127.0.0.1:8443` or `[::1]:8443`.
+/// The override only changes where the TCP connection goes. SNI, certificate host
+/// verification and the `Host` header always use the URL host name.
 pub fn parseDialOverride(text: []const u8) error{InvalidDialAddress}!net.IpAddress {
     const addr = net.IpAddress.parseLiteral(text) catch return error.InvalidDialAddress;
     if (addr.getPort() == 0) return error.InvalidDialAddress;
     return addr;
 }
 
+/// What the server is checked against: the OS trust store without `--ca-file`,
+/// only the file's roots with it.
 pub const Trust = union(enum) {
     /// Operating-system trust store (`TlsClient.rescanSystemRoots`; on Windows
     /// the OS may supply a missing root, which must then pass the same anchor policy).

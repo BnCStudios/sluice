@@ -5,17 +5,7 @@
 //! UDP `sendMany`, and live kernel loopback tests. Zero heap allocation on the
 //! hot path.
 //!
-//! Handle ownership on Windows:
-//! - `core_io.poller.wsaEnsureInitialized()` pins a base process-lifetime
-//!   `WSAStartup(2.2)` reference on first use so raw sockets returned by
-//!   `acceptPeerNonBlocking` / `acceptNonBlocking` and listeners adopted via
-//!   `fromInheritedFd` remain valid even after a `TcpListener` closes.
-//! - `TcpListener.bind` / `bindIp` and `TcpStream.connect` / `connectIp` /
-//!   `accept` / `acceptIfReady` each open a non-inheritable Winsock2 `SOCKET`
-//!   and acquire a paired `wsaAcquire()` reference (`owns_wsa = true`).
-//! - `close(io)` closes the socket via `closesocket` first and then releases
-//!   its `wsaRelease()` reference, so listeners and accepted streams can be
-//!   closed in any order and double-close is a safe no-op.
+//! `TcpListener` and `TcpStream` describe who owns a handle on Windows.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -49,6 +39,16 @@ fn allocListenerGeneration() u64 {
     return next_listener_generation.fetchAdd(1, .monotonic);
 }
 
+/// Handle ownership on Windows:
+/// - `core_io.poller.wsaEnsureInitialized()` pins a base process-lifetime
+///   `WSAStartup(2.2)` reference on first use so raw sockets returned by
+///   `acceptPeerNonBlocking` / `acceptNonBlocking` and listeners adopted via
+///   `fromInheritedFd` remain valid even after a `TcpListener` closes.
+/// - `bind` / `bindIp` open a non-inheritable Winsock2 `SOCKET` and acquire a
+///   paired `wsaAcquire()` reference (`owns_wsa = true`).
+/// - `close(io)` closes the socket via `closesocket` first and then releases
+///   its `wsaRelease()` reference, so listeners and accepted streams can be
+///   closed in any order and double-close is a safe no-op.
 pub const TcpListener = struct {
     server: net.Server,
     bound_addr: core_io.Address,
@@ -275,6 +275,10 @@ pub const TcpListener = struct {
     }
 };
 
+/// On Windows, `connect` / `connectIp` and `TcpListener.accept` /
+/// `acceptIfReady` each open a non-inheritable Winsock2 `SOCKET` with its own
+/// paired `wsaAcquire()` reference (`owns_wsa = true`), which `close(io)` releases
+/// as described for `TcpListener`.
 pub const TcpStream = struct {
     stream: net.Stream,
     peer_addr: core_io.Address,

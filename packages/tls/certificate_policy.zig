@@ -1,40 +1,14 @@
 //! Certificate decoding and path policy for the derived core HTTPS TLS client.
 //!
-//! `std.crypto.Certificate.parse` follows DER offsets without bounds checks,
-//! accepts lengths that are not minimal and reads only some fields: it never
-//! compares the two signature algorithm identifiers, it matches tags by number
-//! without their class and it treats a legacy object identifier as
-//! subjectAltName. So every certificate the client uses, from the peer or from
-//! a trust anchor, is first decoded here with a bounds-checked strict DER reader
-//! against a narrow certificate profile. Only then does std parse the same
+//! `std.crypto.Certificate.parse` is not strict enough for untrusted input (see
+//! `check`). So every certificate the client uses, from the peer or from a trust
+//! anchor, is first decoded here with a bounds-checked strict DER reader against
+//! a narrow certificate profile (see `decode`). Only then does std parse the same
 //! isolated bytes, and each field it returns must be the exact byte range this
 //! decoder found. Signature, validity and host name checks stay with std.
 //!
-//! The profile accepts X.509 v3 certificates with:
-//! - RSA keys of exactly 2048, 3072 or 4096 bits, P-256 and P-384 EC keys in
-//!   uncompressed form, and Ed25519 keys;
-//! - RSA PKCS #1 v1.5 signatures with SHA-256, SHA-384 or SHA-512, ECDSA with
-//!   SHA-256, SHA-384 or SHA-512, and Ed25519. A trust anchor's own signature
-//!   is never checked, so an anchor may also be signed with SHA-1 and RSA;
-//! - UTCTime or GeneralizedTime validity in whole seconds with `Z`;
-//! - names made of directory strings, and DNS names (letters, digits, hyphens,
-//!   an optional leftmost `*` label) or 4- or 16-byte IP addresses in
-//!   subjectAltName. Other subjectAltName entries are only checked for their
-//!   tag and DER length, and a critical subjectAltName may not contain them;
-//! - an empty subject only with a critical subjectAltName (RFC 5280 4.1.2.6).
-//!
-//! Path policy, applied to every certificate the server sends and to the trust
-//! anchor that ends the path: issuers must be CAs with keyCertSign when key
-//! usage is present and must permit the number of non-self-issued
-//! intermediates below them. The leaf must not be a CA, must allow digital
-//! signatures and must not allow keyCertSign when key usage is present. When
-//! extended key usage is present it must allow TLS server authentication. A
-//! host name check needs at least one DNS or IP subjectAltName; the subject
-//! common name is never used. Unknown critical extensions, duplicate
-//! extensions, name constraints, policy mappings, policy constraints, inhibit
-//! anyPolicy and the legacy subjectAltName and basicConstraints identifiers
-//! fail closed. Everything outside the profile is refused, so some valid
-//! certificates are rejected.
+//! `Path` applies the path policy. Everything outside the profile is refused, so
+//! some valid certificates are rejected.
 const std = @import("std");
 const Certificate = std.crypto.Certificate;
 
@@ -143,6 +117,9 @@ const SignatureAlgorithm = struct {
 
 // Complete AlgorithmIdentifier encodings. RSA parameters are NULL and ECDSA
 // and Ed25519 parameters are absent (RFC 4055, RFC 5758, RFC 8410).
+/// RSA PKCS #1 v1.5 signatures with SHA-256, SHA-384 or SHA-512, ECDSA with
+/// SHA-256, SHA-384 or SHA-512, and Ed25519. A trust anchor's own signature is
+/// never checked, so an anchor may also be signed with SHA-1 and RSA.
 const signature_algorithms = [_]SignatureAlgorithm{
     .{ .encoded = "\x30\x0d\x06\x09\x2a\x86\x48\x86\xf7\x0d\x01\x01\x0b\x05\x00", .algorithm = .sha256WithRSAEncryption },
     .{ .encoded = "\x30\x0d\x06\x09\x2a\x86\x48\x86\xf7\x0d\x01\x01\x0c\x05\x00", .algorithm = .sha384WithRSAEncryption },
@@ -172,6 +149,8 @@ const KeyAlgorithm = struct {
     algorithm: Certificate.Parsed.PubKeyAlgo,
 };
 
+/// RSA keys of exactly 2048, 3072 or 4096 bits, P-256 and P-384 EC keys in
+/// uncompressed form, and Ed25519 keys. `checkKey` checks the key itself.
 const key_algorithms = [_]KeyAlgorithm{
     .{ .encoded = "\x30\x0d\x06\x09\x2a\x86\x48\x86\xf7\x0d\x01\x01\x01\x05\x00", .algorithm = .rsaEncryption },
     .{ .encoded = "\x30\x13\x06\x07\x2a\x86\x48\xce\x3d\x02\x01\x06\x08\x2a\x86\x48\xce\x3d\x03\x01\x07", .algorithm = .{ .X9_62_id_ecPublicKey = .X9_62_prime256v1 } },
@@ -336,6 +315,11 @@ const Policy = struct {
     /// DNS and IP entries in subjectAltName.
     identities: u32 = 0,
 
+    /// Issuers must be CAs with keyCertSign when key usage is present and must
+    /// permit the number of non-self-issued intermediates below them. The leaf
+    /// must not be a CA, must allow digital signatures and must not allow
+    /// keyCertSign when key usage is present. When extended key usage is present
+    /// it must allow TLS server authentication.
     fn require(self: Policy, issuer: bool, intermediates_below: u32) Error!void {
         if (self.is_ca != issuer or !self.server_auth) return invalid;
         if (self.usage) |usage| {
@@ -346,6 +330,13 @@ const Policy = struct {
         if (self.path_len) |max| if (!issuer or intermediates_below > max) return invalid;
     }
 
+    /// subjectAltName may hold DNS names (see `canonicalDnsName`) and 4- or
+    /// 16-byte IP addresses. Its other entries are only checked for their tag and
+    /// DER length, and a critical subjectAltName may not contain them.
+    ///
+    /// Unknown critical extensions, duplicate extensions, name constraints,
+    /// policy mappings, policy constraints, inhibit anyPolicy and the legacy
+    /// subjectAltName and basicConstraints identifiers fail closed.
     fn readExtensions(bytes: []const u8) Error!Policy {
         var policy: Policy = .{};
         var fields = try single(bytes, 0x30);
@@ -459,6 +450,11 @@ const Decoded = struct {
 };
 
 /// Strict decoding of every field std reads, in std's order.
+///
+/// The profile accepts X.509 v3 certificates with a key from `key_algorithms`, a
+/// signature from `signature_algorithms`, validity as `time` reads it, names made
+/// of directory strings, and the extensions that `Policy.readExtensions` allows.
+/// An empty subject needs a critical subjectAltName (see `Policy.named`).
 fn decode(encoded: []const u8, use: Use) Error!Decoded {
     if (encoded.len > max_certificate_len) return invalid;
     var cert = try single(encoded, 0x30);
@@ -519,6 +515,11 @@ const Checked = struct {
 
 /// The only way this module lets std parse a certificate: decode `encoded`
 /// strictly, let std parse the same bytes and require identical fields.
+///
+/// `Certificate.parse` follows DER offsets without bounds checks, accepts lengths
+/// that are not minimal and reads only some fields: it never compares the two
+/// signature algorithm identifiers, it matches tags by number without their class
+/// and it treats a legacy object identifier as subjectAltName.
 fn check(encoded: []const u8, use: Use) Error!Checked {
     const d = try decode(encoded, use);
     const parsed = Certificate.parse(.{ .buffer = encoded, .index = 0 }) catch return invalid;
@@ -534,10 +535,14 @@ fn check(encoded: []const u8, use: Use) Error!Checked {
 }
 
 /// One TLS certificate path, from the leaf to the chosen trust anchor.
+/// The policy covers every certificate the server sends and the trust anchor that
+/// ends the path; see `Policy.require` for the issuer and leaf roles.
 pub const Path = struct {
     /// Apply issuer and leaf roles (CA bundle verification).
     roles: bool,
     /// The leaf will be matched against a host name.
+    /// That needs at least one DNS or IP subjectAltName; the subject common name
+    /// is never used.
     host_identity: bool,
     intermediates_below: u32 = 0,
     /// SHA-256 of the leaf's SubjectPublicKeyInfo.

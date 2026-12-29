@@ -4,21 +4,7 @@
 //! `CertEnumCertificatesInStore` loop when an allocation or parse fails. The
 //! certificate context of that iteration is then never freed, and the
 //! `CertCloseStore(.CHECK)` assertion aborts the process. `rescanSystemRoots`
-//! replaces only that loop: it opens the same `ROOT` store with the same calls
-//! and adds each certificate with the same `Bundle.parseCert`, so validity and
-//! duplicate handling are unchanged. It frees the context of an early exit
-//! exactly once, before the store is closed. Other hosts use `Bundle.rescan`.
-//!
-//! A null from `CertEnumCertificatesInStore` is accepted as the end of the
-//! store only for the documented end-of-store codes; any other last error is
-//! an enumeration failure and the scan fails with `error.Unexpected`.
-//!
-//! `Bundle` stores offsets as `u32`, so a certificate whose start or end
-//! offset does not fit fails the scan with `CertificateAuthorityBundleTooBig`
-//! before it is copied.
-//!
-//! On error the bundle is left empty (its capacity is kept, so it still needs
-//! `deinit`); a partly enumerated store is never returned as the system roots.
+//! replaces only that loop; other hosts use `Bundle.rescan`.
 const std = @import("std");
 const builtin = @import("builtin");
 const Bundle = std.crypto.Certificate.Bundle;
@@ -27,6 +13,9 @@ pub const Error = Bundle.RescanError;
 
 /// Clears `bundle` and loads the host's trusted roots into it, like
 /// `Bundle.rescan`.
+///
+/// On error the bundle is left empty (its capacity is kept, so it still needs
+/// `deinit`); a partly enumerated store is never returned as the system roots.
 pub fn rescanSystemRoots(bundle: *Bundle, gpa: std.mem.Allocator, io: std.Io, now: std.Io.Timestamp) Error!void {
     errdefer {
         bundle.bytes.clearRetainingCapacity();
@@ -36,6 +25,10 @@ pub fn rescanSystemRoots(bundle: *Bundle, gpa: std.mem.Allocator, io: std.Io, no
     return rescanWindows(bundle, gpa, now.toSeconds());
 }
 
+/// Opens the same `ROOT` store as `Bundle.rescan` with the same calls and adds
+/// each certificate with the same `Bundle.parseCert`, so validity and duplicate
+/// handling are unchanged. Frees the context of an early exit exactly once,
+/// before the store is closed.
 fn rescanWindows(bundle: *Bundle, gpa: std.mem.Allocator, now_sec: i64) Error!void {
     const w = std.os.windows;
     const crypt32 = w.crypt32;
@@ -68,6 +61,7 @@ fn rescanWindows(bundle: *Bundle, gpa: std.mem.Allocator, now_sec: i64) Error!vo
 /// bundle holding `current` bytes, if both its start and its end fit in the
 /// `u32` offsets of `Bundle`. Subtraction keeps the check overflow-free for
 /// any `usize`.
+/// A certificate that does not fit fails the scan before it is copied.
 fn certificateStart(current: usize, len: usize) error{CertificateAuthorityBundleTooBig}!u32 {
     const limit = std.math.maxInt(u32);
     if (current > limit or len > limit - current) return error.CertificateAuthorityBundleTooBig;
@@ -79,6 +73,7 @@ fn certificateStart(current: usize, len: usize) error{CertificateAuthorityBundle
 /// store, and `ERROR_NO_MORE_FILES` is its documented form for external
 /// stores. Other codes are not passed to `unexpectedError`, whose trace names
 /// the code and is not meant for values outside `Win32Error`.
+/// They are enumeration failures and fail the scan with `error.Unexpected`.
 fn enumerationEnd(status: std.os.windows.Win32Error) error{Unexpected}!void {
     switch (status) {
         .CRYPT_E_NOT_FOUND, .NO_MORE_FILES => {},

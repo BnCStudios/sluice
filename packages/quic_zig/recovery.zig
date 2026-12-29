@@ -2,17 +2,7 @@
 //!
 //! `Recovery(Meta)` remembers every packet that was sent and decides which ones
 //! arrived, which are lost, when to probe, and how much may be sent now. It
-//! does no I/O and reads no clock. `Meta` is what the connection needs to send
-//! the content of a packet again. Every entry comes back through the sink
-//! exactly once:
-//!
-//!     sink.acked(space, pn, meta)      the peer has it
-//!     sink.lost(space, pn, meta)       send its content again if still needed
-//!     sink.discarded(space, pn, meta)  the space is gone, forget it
-//!
-//! except packets that were not in flight (only ACK frames). Those may be
-//! forgotten without a call when nobody acknowledges them, so their `Meta`
-//! must not own anything. A sink must not call back into `Recovery`.
+//! does no I/O and reads no clock.
 
 const std = @import("std");
 const types = @import("types.zig");
@@ -110,6 +100,16 @@ pub const Allowance = struct {
     at: Instant,
 };
 
+/// `Meta` is what the connection needs to send the content of a packet again.
+/// Every entry comes back through the sink exactly once:
+///
+///     sink.acked(space, pn, meta)      the peer has it
+///     sink.lost(space, pn, meta)       send its content again if still needed
+///     sink.discarded(space, pn, meta)  the space is gone, forget it
+///
+/// except packets that were not in flight (only ACK frames). Those may be
+/// forgotten without a call when nobody acknowledges them, so their `Meta`
+/// must not own anything. A sink must not call back into `Recovery`.
 pub fn Recovery(comptime Meta: type) type {
     return struct {
         const Self = @This();

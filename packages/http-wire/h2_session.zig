@@ -4,14 +4,7 @@
 //! Received octets go in through `receive`, which returns one `Event` at a time.
 //! Octets to send come out of `output`, and `sent` reports how many the
 //! transport took. Nothing calls back into the application except the body
-//! source passed to `output`, so events may be handled by closing streams. Whoever
-//! might release the session meanwhile, such as a body source, does not free it
-//! while the caller of `receive` or `output` holds a reference.
-//!
-//! Memory is allocated once in `create`, apart from the queue of control frames
-//! and header blocks, which grows on demand up to `Options.output_bytes_max`.
-//! Bodies are never queued: they are read from the source only when both flow
-//! control windows have room.
+//! source passed to `output`, so events may be handled by closing streams.
 //!
 //! A peer that breaks the protocol costs either its stream (RST_STREAM) or the
 //! connection (GOAWAY, after which all input is ignored). `Options` names every
@@ -271,6 +264,10 @@ const TokenBucket = struct {
     }
 };
 
+/// Memory is allocated once in `create`, apart from the queue of control frames
+/// and header blocks, which grows on demand up to `Options.output_bytes_max`.
+/// Bodies are never queued: they are read from the source only when both flow
+/// control windows have room.
 pub const Session = struct {
     gpa: std.mem.Allocator,
     references: u32 = 1,
@@ -469,6 +466,8 @@ pub const Session = struct {
 
     /// Drops the reference from `create` or `retain`. The last one frees the
     /// session, after erasing field text and queued output.
+    /// Whoever might release the session during `receive` or `output`, such as a
+    /// body source, does not free it while the caller of those holds a reference.
     pub fn release(session: *Session) void {
         session.references -= 1;
         if (session.references > 0) return;
