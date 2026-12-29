@@ -124,6 +124,8 @@ pub fn sign(key: *const c.EVP_PKEY, scheme: SignatureScheme, message: []const u8
     const hash: ?crypto.sign.Hash = switch (scheme) {
         .ecdsa_secp256r1_sha256 => .sha256,
         .ecdsa_secp384r1_sha384 => .sha384,
+        // `load` takes no P-521 key, so this is TLS 1.2 with a smaller curve.
+        .ecdsa_secp521r1_sha512 => .sha512,
         .ed25519 => null,
         else => return error.InternalError,
     };

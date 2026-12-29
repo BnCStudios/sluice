@@ -316,17 +316,25 @@ CURVES = ["-groups", "X25519:P-256:P-384"]
 # Like libssl, our side signs with Ed25519 but does not accept it by default.
 @over([(v, k) for v in (12, 13) for k in ("rsa", "ecdsa", "p384", "ed25519")])
 def certificate_kinds(version, kind):
-    with our_server(*own(kind), "-echo", "1", *CURVES) as server:
-        code, text = go_client(server, version)
-        expect(code == 0, code, text)
-        code, text = s_client(server, version, lines=[b"zzz\n"])
-        expect(code == 0 and "Verify return code: 0 (ok)" in text, code, text)
     with go_server(version, *cert(kind)) as server:
         code, text = our_client(server, "-ca", "ca.pem", "-echo", "10", *CURVES)
         if kind == "ed25519":
             refused(text, "handshake", "SSLV3_ALERT_HANDSHAKE_FAILURE", code=code)
         else:
             expect(code == 0, code, text)
+    with our_server(*own(kind), "-echo", "1", *CURVES) as server:
+        code, text = go_client(server, version)
+        expect(code == 0, code, text)
+        code, text = s_client(server, version, lines=[b"zzz\n"])
+        expect(code == 0 and "Verify return code: 0 (ok)" in text, code, text)
+
+
+# In TLS 1.2 the scheme names the hash only, also for the smaller curves.
+@over([("ecdsa",), ("p384",)])
+def ecdsa_with_sha512_only(kind):
+    with our_server(*cert(kind), "-echo", "1") as server:
+        code, text = s_client(server, 12, "-sigalgs", "ECDSA+SHA512", lines=[b"zzz\n"])
+        expect(code == 0 and "Peer signing digest: SHA512" in text, code, text)
 
 
 @over(BOTH)

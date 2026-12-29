@@ -428,8 +428,9 @@ const Algorithm = struct {
     /// for TLS 1.3.
     fn fits(algorithm: Algorithm, key: *const c.EVP_PKEY, tls13: bool) bool {
         if (kindOf(key) != algorithm.kind) return false;
-        // The Zig cryptography has no P-521.
-        if (backend.zig and algorithm.kind == .ecc and (algorithm.curve == c.NID_secp521r1 or curveOf(key) == c.NID_secp521r1)) return false;
+        // The Zig cryptography has no P-521. ECDSA with SHA-512 is another
+        // matter: in TLS 1.2 the smaller curves sign with it too.
+        if (backend.zig and algorithm.kind == .ecc and curveOf(key) == c.NID_secp521r1) return false;
         if (!tls13) return true;
         if (algorithm.kind == .rsa) return algorithm.pss;
         return algorithm.kind != .ecc or curveOf(key) == algorithm.curve;
@@ -586,6 +587,17 @@ fn testKey(kind: TestKey) !*c.EVP_PKEY {
     return key.?;
 }
 
+/// Signs with the Zig cryptography and verifies with libcrypto.
+fn expectSignedInZig(key: *c.EVP_PKEY, scheme: SignatureScheme) !void {
+    var sig: [512]u8 = undefined;
+    const length = try @import("zig_crypto.zig").sign(key, scheme, "message", &sig);
+    const context = c.EVP_MD_CTX_new() orelse return error.OutOfMemory;
+    defer c.EVP_MD_CTX_free(context);
+    const digest = if (Algorithm.of(scheme).?.digest) |f| f() else null;
+    try std.testing.expectEqual(1, c.EVP_DigestVerifyInit(context, null, digest, null, key));
+    try std.testing.expectEqual(1, c.EVP_DigestVerify(context, &sig, length, "message", 7));
+}
+
 test "a signature scheme takes only its own kind of key" {
     const message = "what was signed";
     const schemes = [_]SignatureScheme{
@@ -612,8 +624,7 @@ test "a signature scheme takes only its own kind of key" {
         defer if (link) |l| l.deinit();
         const leaf = if (link) |*l| l.bytes() else "";
         for (schemes) |scheme| for ([_]bool{ false, true }) |tls13| {
-            const p521 = kind == .p521 or scheme == .ecdsa_secp521r1_sha512;
-            const accepted = !(backend.zig and p521) and switch (scheme) {
+            const fitting = !(backend.zig and kind == .p521) and switch (scheme) {
                 .rsa_pkcs1_sha256, .rsa_pkcs1_sha384, .rsa_pkcs1_sha512 => kind == .rsa and !tls13,
                 .rsa_pss_rsae_sha256, .rsa_pss_rsae_sha384, .rsa_pss_rsae_sha512 => kind == .rsa,
                 .ecdsa_secp256r1_sha256 => kind == .p256 or (!tls13 and (kind == .p384 or kind == .p521)),
@@ -624,6 +635,10 @@ test "a signature scheme takes only its own kind of key" {
                 else => false,
             };
             errdefer std.debug.print("{t} key, {t}, TLS 1.3: {}\n", .{ kind, scheme, tls13 });
+            try std.testing.expectEqual(fitting, if (Algorithm.of(scheme)) |algorithm| algorithm.fits(key, tls13) else false);
+            if (backend.zig and fitting and kind != .rsa) try expectSignedInZig(key, scheme);
+            // The Zig cryptography does not offer this one to peers.
+            const accepted = fitting and !(backend.zig and scheme == .ecdsa_secp521r1_sha512);
             if (!accepted) {
                 try std.testing.expectError(error.IllegalParameter, verifySignature(key, leaf, scheme, tls13, message, "x"));
                 continue;
