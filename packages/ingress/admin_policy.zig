@@ -36,9 +36,9 @@ pub fn authorize(operation: Operation, token: ?[]const u8, authorization: ?[]con
     const expected = token orelse return .forbidden;
     if (expected.len == 0) return .forbidden;
     const field = authorization orelse return .challenge;
-    const separator = std.mem.indexOfScalar(u8, field, ' ') orelse return .challenge;
+    const separator = std.mem.indexOfAny(u8, field, " \t") orelse return .challenge;
     if (!std.ascii.eqlIgnoreCase(field[0..separator], "Bearer")) return .challenge;
-    const value = std.mem.trimStart(u8, field[separator + 1 ..], " ");
+    const value = std.mem.trimStart(u8, field[separator + 1 ..], " \t");
     if (value.len != expected.len) return .challenge;
     var difference: u8 = 0;
     for (value, expected) |a, b| difference |= a ^ b;
@@ -67,6 +67,8 @@ test "route ownership and bearer policy are independent of transport" {
         try t.expectEqual(.challenge, authorize(op, "operator", null));
         try t.expectEqual(.challenge, authorize(op, "operator", "Bearer operator2"));
         try t.expectEqual(.allow, authorize(op, "operator", "bearer operator"));
+        try t.expectEqual(.allow, authorize(op, "operator", "Bearer\toperator"));
+        try t.expectEqual(.allow, authorize(op, "operator", "Bearer \t operator"));
     }
     try t.expectEqual(.allow, authorize(.application, null, null));
     try t.expectEqual(.allow, authorize(.upstream, "operator", null));
