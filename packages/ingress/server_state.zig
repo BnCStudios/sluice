@@ -50,6 +50,9 @@ pub const Routing = struct {
     proxy_config: http_server.proxy.ProxyConfig = .{},
     managed_routes: ?routes.Control = null,
     queued_origins: ?*origin_queue.Scheduler = null,
+    /// The operator API has its own listener. Narrower than
+    /// `Control.admin_isolated`, which embedded startup also sets without one.
+    has_admin_listener: bool = false,
     // One pending upgrade per pump slot. Route publication may replace the
     // matched route while the origin is still sending its response.
     upgrades: [ServerPump.max_conns_count]Upgrade = undefined,

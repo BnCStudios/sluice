@@ -13,6 +13,9 @@ pub const CompileOptions = struct {
     allow_static_routes: bool = false,
     /// Enable only with a configured admission dialer or during offline diff.
     allow_admission_routes: bool = false,
+    /// Permit prefixes under `/admin/`. Enable only when the operator API has
+    /// its own listener or during offline diff.
+    allow_admin_routes: bool = false,
 };
 
 // Explicit null must never silently select a TCP binding.
@@ -98,7 +101,7 @@ pub fn compileWithOptions(
                 return error.InvalidRoute;
             }
         }
-        if (isBuiltinSubtree(r.path_prefix)) {
+        if (isAcmeSubtree(r.path_prefix) or (isAdminSubtree(r.path_prefix) and !options.allow_admin_routes)) {
             diagnostic.* = .{ .route_index = i, .reason = "reserved_builtin_path_prefix" };
             return error.InvalidRoute;
         }
@@ -183,13 +186,17 @@ pub fn pathWithoutQuery(target: []const u8) []const u8 {
     return target[0 .. std.mem.indexOfScalar(u8, target, '?') orelse target.len];
 }
 
-fn isBuiltinSubtree(path: []const u8) bool {
-    return std.mem.startsWith(u8, path, "/admin/") or std.mem.startsWith(u8, path, "/.well-known/acme-challenge/");
+fn isAdminSubtree(path: []const u8) bool {
+    return std.mem.startsWith(u8, path, "/admin/");
+}
+
+fn isAcmeSubtree(path: []const u8) bool {
+    return std.mem.startsWith(u8, path, "/.well-known/acme-challenge/");
 }
 
 pub fn isBuiltinPath(path: []const u8) bool {
     return std.mem.eql(u8, path, "/healthz") or std.mem.eql(u8, path, "/readyz") or
-        std.mem.eql(u8, path, "/metrics") or isBuiltinSubtree(path);
+        std.mem.eql(u8, path, "/metrics") or isAdminSubtree(path) or isAcmeSubtree(path);
 }
 
 const Strings = std.StringArrayHashMapUnmanaged(void);
@@ -303,7 +310,8 @@ pub fn diff(gpa: Allocator, old: *const Table, new: *const Table, out: *std.Io.W
         else
             host;
         for (paths.keys()) |path| {
-            if (isBuiltinPath(path)) continue;
+            // An /admin/ path is here only if a table was allowed to route it.
+            if (isBuiltinPath(path) and !isAdminSubtree(path)) continue;
             const before = destination(old.matchHttp(lookup_host, path));
             const after = destination(new.matchHttp(lookup_host, path));
             if (same(before, after)) continue;
@@ -477,6 +485,31 @@ test "route_preview compiles static_dir routes, enforces allow_static_routes, an
     const text2 = out2.buffered();
     try std.testing.expect(std.mem.indexOf(u8, text2, "\"path\":\"/guide\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, text2, "\"path_prefix\":\"/guide\"") != null);
+}
+
+test "prefixes under /admin/ need permission and then appear in the diff" {
+    const gpa = std.testing.allocator;
+    const old = try gpa.create(Table);
+    defer gpa.destroy(old);
+    old.* = .{};
+    const new = try gpa.create(Table);
+    defer gpa.destroy(new);
+    new.* = .{};
+    var why: ?Diagnostic = null;
+    const root = "{\"host\":\"app.test\",\"upstream_host\":\"127.0.0.1\",\"upstream_port\":9001}";
+    const reports = "{\"routes\":[" ++ root ++ ",{\"host\":\"app.test\",\"path_prefix\":\"/admin/reports\",\"upstream_host\":\"127.0.0.1\",\"upstream_port\":9002}]}";
+    const acme = "{\"routes\":[{\"host\":\"app.test\",\"path_prefix\":\"/.well-known/acme-challenge/x\",\"upstream_host\":\"127.0.0.1\",\"upstream_port\":9002}]}";
+    const allowed: CompileOptions = .{ .allow_admin_routes = true };
+    try std.testing.expectError(error.InvalidRoute, compile(gpa, reports, new, &why));
+    try std.testing.expectEqualStrings("reserved_builtin_path_prefix", why.?.reason);
+    try std.testing.expectError(error.InvalidRoute, compileWithOptions(gpa, acme, new, &why, allowed));
+    try std.testing.expectEqualStrings("reserved_builtin_path_prefix", why.?.reason);
+    try compile(gpa, "{\"routes\":[" ++ root ++ "]}", old, &why);
+    try compileWithOptions(gpa, reports, new, &why, allowed);
+    var buf: [1024]u8 = undefined;
+    var out = std.Io.Writer.fixed(&buf);
+    try diff(gpa, old, new, &out);
+    try std.testing.expect(std.mem.indexOf(u8, out.buffered(), "\"path\":\"/admin/reports\"") != null);
 }
 
 test "route_preview compiles allow_websocket on upstream routes and rejects it on static routes" {
