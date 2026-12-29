@@ -29,6 +29,12 @@ The static dictionary `packages/brotli/dictionary.bin`, taken from [v1.2.0](http
 
 - MIT: [licenses/brotli/LICENSE](licenses/brotli/LICENSE)
 
+## BearSSL
+
+The software AES in `packages/crypto_zig/aes_soft.zig` lays out its data like `src/symcipher/aes_ct64*.c` of [BearSSL](https://www.bearssl.org), compared at commit `7bea48e5e850ab4cafbe68d3765cdaba13a86d6f`. Only builds with `-Dcrypto-backend=zig` carry it.
+
+- MIT: [licenses/bearssl/LICENSE.txt](licenses/bearssl/LICENSE.txt)
+
 ## AWS-LC
 
 libcrypto and libssl, [v5.15.0](https://github.com/aws/aws-lc/tree/v5.15.0). `tls`, `h2` and `full` link libcrypto, and libssl only with `-Dtls-backend=aws-lc`.
