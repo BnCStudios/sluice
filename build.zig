@@ -132,7 +132,7 @@ pub fn build(b: *std.Build) !void {
             else => @panic("-Dingress-clients must be 64, 128, 256 or 512"),
         }
     }
-    addProtocolOptions(build_options, enable_tls, enable_h2, enable_quic, aws_lc_no_getenv);
+    addProtocolOptions(build_options, enable_tls, enable_h2, enable_quic, aws_lc_no_getenv, crypto_backend == .zig);
     const build_options_mod = build_options.createModule();
 
     // Opt-in AWS-LC + ngtcp2 static libraries (lazy fetched only when enabled).
@@ -862,6 +862,7 @@ pub fn build(b: *std.Build) !void {
         .optimize = optimize,
         .imports = &.{.{ .name = "zig_tls", .module = zig_tls_mod }},
     });
+    if (crypto_backend == .zig) pki_mod.addImport("pki_zig", pki_zig_mod);
     const pki_check_exe = b.addExecutable(.{
         .name = "pki-check",
         .root_module = b.createModule(.{
@@ -996,7 +997,8 @@ pub fn build(b: *std.Build) !void {
         .desc = "Compare the Zig cryptography with AWS-LC on random input",
         .mod = cryptoTestingModule(b, "compare", crypto, target, optimize),
     }) catch @panic("OOM");
-    if (libcrypto != null) all_tests.append(b.allocator, .{
+    // With the Zig backend `pki` has its own copy of the files compared here.
+    if (libcrypto != null and crypto_backend == .@"aws-lc") all_tests.append(b.allocator, .{
         .step_name = "test-pki-compare",
         .desc = "Compare the Zig PKI with the one on AWS-LC",
         .mod = b.createModule(.{
@@ -1104,7 +1106,7 @@ pub fn build(b: *std.Build) !void {
     audit_step.dependOn(consumer_smoke_step);
     const windows = b.resolveTargetQuery(.{ .cpu_arch = .x86_64, .os_tag = .windows });
     const core_cross_options = b.addOptions();
-    addProtocolOptions(core_cross_options, false, false, false, false);
+    addProtocolOptions(core_cross_options, false, false, false, false, false);
     const core_cross_options_mod = core_cross_options.createModule();
     const win = client_modules.forCoreTarget(b, windows, optimize, core_cross_options_mod, null);
     for ([_]*std.Build.Module{ win.core_io, win.client }) |mod| {
@@ -1346,7 +1348,7 @@ fn makeSinebarAuditImports(
     optimize: std.builtin.OptimizeMode,
 ) []const std.Build.Module.Import {
     const core_opts = b.addOptions();
-    addProtocolOptions(core_opts, false, false, false, false);
+    addProtocolOptions(core_opts, false, false, false, false, false);
     const core_opts_mod = core_opts.createModule();
 
     const core_io = b.createModule(.{
@@ -1418,12 +1420,13 @@ fn configureSinebarAuditModule(
     mod.addAnonymousImport("std_tls_client", .{ .root_source_file = std_tls_client });
 }
 
-fn addProtocolOptions(options: *std.Build.Step.Options, tls: bool, h2: bool, quic: bool, aws_lc_no_getenv: bool) void {
+fn addProtocolOptions(options: *std.Build.Step.Options, tls: bool, h2: bool, quic: bool, aws_lc_no_getenv: bool, zig_crypto: bool) void {
     options.addOption(bool, "enable_c_cores", tls and quic);
     options.addOption(bool, "enable_tls", tls);
     options.addOption(bool, "enable_h2", h2);
     options.addOption(bool, "enable_quic", quic);
     options.addOption(bool, "aws_lc_no_getenv", aws_lc_no_getenv);
+    options.addOption(bool, "zig_crypto", zig_crypto);
 }
 
 fn disableAwsLcGetenv(b: *std.Build, lib: *std.Build.Step.Compile) void {

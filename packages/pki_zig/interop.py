@@ -79,8 +79,26 @@ authorityKeyIdentifier = keyid
 """
 
 
-def openssl_to_zig(cwd, options):
-    for name, text in {"ca.cnf": CONFIG, "index.txt": "", "serial": "1000\n", "crlnumber": "01\n"}.items():
+# Extensions as other tools write them, for both CAs and for the leaf, and the
+# name to check, or none for a client. The `private` profile accepts all of them.
+SERVER = "extendedKeyUsage = serverAuth\nsubjectAltName = DNS:a.example.com\n"
+EASY_RSA = "basicConstraints = CA:FALSE\nsubjectKeyIdentifier = hash\nauthorityKeyIdentifier = keyid,issuer:always\n"
+EASY_RSA_CA = (
+    "basicConstraints = CA:TRUE\nsubjectKeyIdentifier = hash\n"
+    "authorityKeyIdentifier = keyid:always,issuer:always\nkeyUsage = cRLSign, keyCertSign\n"
+)
+OTHERS = (
+    # [v3_ca] in the openssl.cnf of OpenSSL 1.0.2.
+    ("subjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid:always,issuer\nbasicConstraints = CA:true\n", SERVER, "a.example.com"),
+    ("basicConstraints = CA:TRUE\n", SERVER, "a.example.com"),
+    # x509-types/ca, server and client of easy-rsa 3.2.1.
+    (EASY_RSA_CA, EASY_RSA + SERVER + "keyUsage = digitalSignature,keyEncipherment\n", "a.example.com"),
+    (EASY_RSA_CA, EASY_RSA + "extendedKeyUsage = clientAuth\nkeyUsage = digitalSignature\n", None),
+)
+
+
+def openssl_to_zig(cwd, options, config=CONFIG, host="a.example.com"):
+    for name, text in {"ca.cnf": config, "index.txt": "", "serial": "1000\n", "crlnumber": "01\n"}.items():
         Path(cwd, name).write_text(text)
     for name in ("root", "inter", "leaf"):
         run("openssl", "genpkey", *options, "-out", f"{name}.key", cwd=cwd)
@@ -99,11 +117,13 @@ def openssl_to_zig(cwd, options):
     Path(cwd, "leaf.key").rename(Path(cwd, "key.pem"))
     Path(cwd, "leaf.req").rename(Path(cwd, "req.pem"))
     ca(*issue, "-gencrl", "-out", "crl.pem")
-    run(HARNESS, "check", ".", "a.example.com", cwd=cwd)
-    run(HARNESS, "check", ".", "b.example.com", cwd=cwd, ok=False, says="NameMismatch")
+    check = ("check", ".", host) if host else ("check-client", ".")
+    run(HARNESS, *check, cwd=cwd)
+    says = "NameMismatch" if host else "WrongUsage"
+    run(HARNESS, "check", ".", "b.example.com", cwd=cwd, ok=False, says=says)
     ca(*issue, "-revoke", "leaf.pem")
     ca(*issue, "-gencrl", "-out", "crl.pem")
-    run(HARNESS, "check", ".", "a.example.com", cwd=cwd, ok=False, says="Revoked")
+    run(HARNESS, *check, cwd=cwd, ok=False, says="Revoked")
 
 
 count = 0
@@ -118,5 +138,10 @@ for options in (
 ):
     with tempfile.TemporaryDirectory() as directory:
         openssl_to_zig(directory, options)
+        count += 1
+for ca_ext, leaf_ext, host in OTHERS:
+    config = f"{CONFIG[:CONFIG.index('[ca_ext]')]}[ca_ext]\n{ca_ext}[inter_ext]\n{ca_ext}[leaf_ext]\n{leaf_ext}"
+    with tempfile.TemporaryDirectory() as directory:
+        openssl_to_zig(directory, ("-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-256"), config, host)
         count += 1
 print(f"{count} chains, their keys, requests and revocation lists agree")

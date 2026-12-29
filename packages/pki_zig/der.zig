@@ -116,12 +116,7 @@ pub const Reader = struct {
     /// Magnitude of a minimally encoded INTEGER that is not negative, without
     /// a sign byte. Zero is the single byte 0.
     pub fn unsigned(r: *Reader, max_len: usize) Error![]const u8 {
-        const value = try r.take(Tag.integer);
-        if (value.len == 0 or value[0] & 0x80 != 0) return error.Malformed;
-        if (value.len > 1 and value[0] == 0 and value[1] & 0x80 == 0) return error.Malformed;
-        const magnitude = if (value.len > 1 and value[0] == 0) value[1..] else value;
-        if (magnitude.len > max_len) return error.Malformed;
-        return magnitude;
+        return unsignedDigits(try r.take(Tag.integer), max_len);
     }
 
     pub fn small(r: *Reader) Error!u32 {
@@ -146,6 +141,14 @@ pub const Reader = struct {
     }
 };
 
+/// `Reader.unsigned` for the contents of an INTEGER.
+pub fn unsignedDigits(value: []const u8, max_len: usize) Error![]const u8 {
+    if (value.len == 0 or value[0] & 0x80 != 0) return error.Malformed;
+    if (value.len > 1 and value[0] == 0 and value[1] & 0x80 == 0) return error.Malformed;
+    const digits = if (value.len > 1 and value[0] == 0) value[1..] else value;
+    return if (digits.len <= max_len) digits else error.Malformed;
+}
+
 /// True for the contents of an OBJECT IDENTIFIER, with minimal numbers.
 pub fn isOid(value: []const u8) bool {
     if (value.len == 0 or value.len > 128) return false;
@@ -155,6 +158,26 @@ pub fn isOid(value: []const u8) bool {
         first = byte & 0x80 == 0;
     }
     return first;
+}
+
+/// Checks elements that are not used, with everything inside them. Refuses what
+/// is nested more than 16 deep.
+pub fn checkAll(contents: []const u8) Error!void {
+    var open: [16]Reader = undefined;
+    open[0] = .init(contents);
+    var depth: usize = 1;
+    while (depth > 0) {
+        const r = &open[depth - 1];
+        if (r.isEmpty()) {
+            depth -= 1;
+            continue;
+        }
+        const element = try r.next();
+        if (element.tag & 0x20 == 0) continue;
+        if (depth == open.len) return error.Malformed;
+        open[depth] = .init(element.value);
+        depth += 1;
+    }
 }
 
 /// Contents of an element that must be all there is.

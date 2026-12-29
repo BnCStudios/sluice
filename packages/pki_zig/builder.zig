@@ -131,7 +131,8 @@ pub fn issue(out: []u8, template: *const Template, spki: []const u8, issuer: ?*c
         try writeSubtrees(&w, Tag.constructed(0), template.permitted);
         try writeSubtrees(&w, Tag.constructed(1), template.excluded);
         try w.close(fields);
-        _ = names.Constraints.parse(w.buffer[start..w.len]) catch return error.InvalidConstraint;
+        const made = names.Constraints.parse(w.buffer[start..w.len]) catch return error.InvalidConstraint;
+        if (made.leading_dot) return error.InvalidConstraint;
         try closeExtension(&w, ext);
     }
     {

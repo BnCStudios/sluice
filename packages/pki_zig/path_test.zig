@@ -190,25 +190,198 @@ test "an unknown critical extension anywhere on the path refuses it" {
 }
 
 test "the profiles differ in form, not in what decides about trust" {
+    const Id = extensions.Id;
     const root = try ca("root", null, null);
     var options = web(null);
     options.profile = .private;
     var template = leafTemplate();
     template.alternative_names = &.{ .{ .dns = "a.example.com" }, .{ .dns = "my_worker.example.com" } };
     const worker = try builder.make(testing.io, &template, &root);
-    try testing.expectError(error.ProfileViolation, validate(&worker, &.{}, &root, web(null)));
+    try testing.expectError(error.AlternativeNameForm, validate(&worker, &.{}, &root, web(null)));
     _ = try validate(&worker, &.{}, &root, options);
-    // No server without an extended key usage, and none that is a CA.
-    template.server_auth = false;
-    try testing.expectError(error.ProfileViolation, validate(&try builder.make(testing.io, &template, &root), &.{}, &root, options));
-    template = leafTemplate();
-    template.ca = .{ .path_len = null };
-    try testing.expectError(error.ProfileViolation, validate(&try builder.make(testing.io, &template, &root), &.{}, &root, options));
+
+    const inter = try ca("inter", &root, 0);
+    const end = try leaf(&inter);
+    const no_id = try amended(&inter, &root, Id.subject_key_id, .remove);
+    try testing.expectError(error.KeyIdentifierForm, validate(&end, &.{&no_id}, &root, web(null)));
+    _ = try validate(&end, &.{&no_id}, &root, options);
+    const root_without_id = try amended(&root, null, Id.subject_key_id, .remove);
+    try testing.expectError(error.KeyIdentifierForm, validate(&end, &.{&inter}, &root_without_id, web(null)));
+    _ = try validate(&end, &.{&inter}, &root_without_id, options);
+
     // The common name never identifies a server.
     template = leafTemplate();
     template.alternative_names = &.{.{ .dns = "b.example.com" }};
     options.identity = .{ .dns = "a.example.com" };
     try testing.expectError(error.NameMismatch, validate(&try builder.make(testing.io, &template, &root), &.{}, &root, options));
+}
+
+test "constraints that are not critical apply in full" {
+    const Id = extensions.Id;
+    var options = web(null);
+    options.profile = .private;
+    const root = try ca("root", null, null);
+
+    // cA is TRUE, then FALSE.
+    const inter = try ca("inter", &root, null);
+    const loose = try amended(&inter, &root, Id.basic_constraints, .not_critical);
+    try testing.expect(!loose.certificate().ext.basic_constraints.?.critical);
+    try testing.expectError(error.BasicConstraintsNotCritical, validate(&try leaf(&loose), &.{&loose}, &root, web(null)));
+    _ = try validate(&try leaf(&loose), &.{&loose}, &root, options);
+    var template = caTemplate("inter", null);
+    template.ca = null;
+    const no_ca = try amended(&try builder.make(testing.io, &template, &root), &root, Id.basic_constraints, .not_critical);
+    try testing.expectError(error.NotCertificateAuthority, validate(&try leaf(&no_ca), &.{&no_ca}, &root, options));
+    const none = try amended(&inter, &root, Id.basic_constraints, .remove);
+    try testing.expectError(error.NotCertificateAuthority, validate(&try leaf(&none), &.{&none}, &root, options));
+
+    // One intermediate too many below a path length of 0.
+    const short = try amended(&try ca("short", &root, 0), &root, Id.basic_constraints, .not_critical);
+    const below = try ca("below", &short, null);
+    _ = try validate(&try leaf(&short), &.{&short}, &root, options);
+    try testing.expectError(error.PathLengthExceeded, validate(&try leaf(&below), &.{ &below, &short }, &root, options));
+
+    // Names inside and outside, also when the trust anchor has the constraint.
+    template = caTemplate("named", null);
+    template.permitted = &.{ .{ .dns = "example.com" }, .{ .ip = "\x0a\x00\x00\x00\xff\x00\x00\x00" } };
+    const named = try amended(&try builder.make(testing.io, &template, &root), &root, Id.name_constraints, .not_critical);
+    const named_root = try amended(&try builder.make(testing.io, &template, null), null, Id.name_constraints, .not_critical);
+    for ([_]*const Identity{ &named, &named_root }) |issuer| {
+        const sent: []const *const Identity = if (issuer == &named) &.{&named} else &.{};
+        const anchor = if (issuer == &named) &root else &named_root;
+        try testing.expectError(error.NameConstraintForm, validate(&try leaf(issuer), sent, anchor, web(null)));
+        _ = try validate(&try leaf(issuer), sent, anchor, options);
+        for ([_]builder.AlternativeName{ .{ .dns = "example.org" }, .{ .ip = "\x0b\x00\x00\x01" } }) |outside| {
+            var end = leafTemplate();
+            end.alternative_names = &.{outside};
+            try testing.expectError(error.NameConstraintViolation, validate(&try builder.make(testing.io, &end, issuer), sent, anchor, options));
+        }
+    }
+}
+
+test "both profiles name the form that they refuse" {
+    const Id = extensions.Id;
+    const root = try ca("root", null, null);
+    const good = try leaf(&root);
+    var template = leafTemplate();
+    template.ca = .{ .path_len = null };
+    const is_ca = try builder.make(testing.io, &template, &root);
+    template = leafTemplate();
+    template.server_auth = false;
+    template.extra = .{ .id = "\x55\x1d\x25", .critical = false, .value = "\x30\x10\x06\x08" ++ extensions.purpose.server_auth ++ "\x06\x04" ++ extensions.purpose.any };
+    const any = try builder.make(testing.io, &template, &root);
+    template.extra = .{ .id = "\x55\x1d\x25", .critical = true, .value = "\x30\x0a\x06\x08" ++ extensions.purpose.server_auth };
+    const critical_usage = try builder.make(testing.io, &template, &root);
+    template = leafTemplate();
+    template.alternative_names = &.{};
+    template.extra = .{ .id = "\x55\x1d\x11", .critical = true, .value = "\x30\x0f\x82\x0da.example.com" };
+    const critical_name = try builder.make(testing.io, &template, &root);
+    template.extra = .{ .id = "\x55\x1d\x11", .critical = false, .value = "\x30\x05\x82\x03a b" };
+    const no_host_name = try builder.make(testing.io, &template, &root);
+
+    var with_usage = caTemplate("root", null);
+    with_usage.server_auth = true;
+    const usage_root = try builder.make(testing.io, &with_usage, null);
+    var dotted = caTemplate("root", null);
+    dotted.extra = .{ .id = "\x55\x1d\x1e", .critical = true, .value = "\x30\x12\xa0\x10\x30\x0e\x82\x0c.example.com" };
+    const dotted_root = try builder.make(testing.io, &dotted, null);
+    const no_authority = try amended(&root, null, Id.authority_key_id, .remove);
+
+    for ([_]path.Profile{ .web_pki, .private }) |profile| {
+        var options = web(null);
+        options.profile = profile;
+        _ = try validate(&good, &.{}, &root, options);
+        _ = try validate(&good, &.{}, &no_authority, options);
+        try testing.expectError(error.ExtendedKeyUsageMissing, validate(&try amended(&good, &root, Id.ext_key_usage, .remove), &.{}, &root, options));
+        for ([_]struct { *const Identity, path.Error }{
+            .{ &is_ca, error.CertificateAuthorityAsLeaf },
+            .{ &any, error.ExtendedKeyUsageForm },
+            .{ &critical_usage, error.ExtendedKeyUsageForm },
+            .{ &critical_name, error.AlternativeNameForm },
+            .{ &no_host_name, error.AlternativeNameForm },
+        }) |case| try testing.expectError(case[1], validate(case[0], &.{}, &root, options));
+        try testing.expectError(error.ExtendedKeyUsageForm, validate(&try leaf(&usage_root), &.{}, &usage_root, options));
+        try testing.expectError(error.NameConstraintForm, validate(&try leaf(&dotted_root), &.{}, &dotted_root, options));
+    }
+}
+
+/// An authority key identifier that names `issuer`, with parts left out or wrong.
+const Authority = struct {
+    issuer: *const Certificate,
+    key: enum { right, wrong, missing } = .right,
+    name: enum { right, wrong, missing } = .right,
+    serial: enum { right, wrong, missing } = .right,
+
+    fn write(self: *const Authority, buffer: []u8) ![]const u8 {
+        var w: der.Writer = .init(buffer);
+        const fields = try w.open(der.Tag.sequence);
+        var id: [20]u8 = self.issuer.ext.subject_key_id.?.bytes[0..20].*;
+        if (self.key == .wrong) id[19] ^= 1;
+        if (self.key != .missing) try w.element(der.Tag.primitive(0), &id);
+        if (self.name != .missing) {
+            const sequence = try w.open(der.Tag.constructed(1));
+            // The subject instead of the issuer is the likely mistake, but a
+            // root has the same name twice.
+            const other = "\x30\x0c\x31\x0a\x30\x08\x06\x03\x55\x04\x03\x0c\x01x";
+            try w.element(der.Tag.constructed(4), if (self.name == .right) self.issuer.issuer.encoded else other);
+            try w.close(sequence);
+        }
+        if (self.serial != .missing) try w.element(der.Tag.primitive(2), if (self.serial == .right) self.issuer.serial else "\x7f");
+        try w.close(fields);
+        return w.written();
+    }
+};
+
+test "an authority key identifier may state the issuing certificate, and only that one" {
+    const root = try ca("root", null, null);
+    var template = caTemplate("inter", null);
+    template.serial = "\x02";
+    const inter = try builder.make(testing.io, &template, &root);
+    const end = try leaf(&inter);
+    var options = web(null);
+    options.profile = .private;
+    const root_cert = root.certificate();
+    const inter_cert = inter.certificate();
+
+    for ([_]struct { Authority, ?path.Error }{
+        .{ .{ .issuer = undefined }, null },
+        .{ .{ .issuer = undefined, .key = .missing }, null },
+        .{ .{ .issuer = undefined, .name = .missing, .serial = .missing }, null },
+        .{ .{ .issuer = undefined, .key = .wrong }, error.UnknownIssuer },
+        .{ .{ .issuer = undefined, .name = .wrong }, error.UnknownIssuer },
+        .{ .{ .issuer = undefined, .serial = .wrong }, error.UnknownIssuer },
+        .{ .{ .issuer = undefined, .key = .missing, .name = .wrong }, error.UnknownIssuer },
+        .{ .{ .issuer = undefined, .key = .missing, .serial = .wrong }, error.UnknownIssuer },
+        .{ .{ .issuer = undefined, .name = .missing }, error.KeyIdentifierForm },
+        .{ .{ .issuer = undefined, .serial = .missing }, error.KeyIdentifierForm },
+        .{ .{ .issuer = undefined, .key = .missing, .name = .missing, .serial = .missing }, error.KeyIdentifierForm },
+    }) |case| {
+        var buffer: [128]u8 = undefined;
+        var authority = case[0];
+        const wanted = case[1];
+        const id = extensions.Id.authority_key_id;
+
+        authority.issuer = &root_cert;
+        const own = try amended(&root, null, id, .{ .value = try authority.write(&buffer) });
+        const own_result = validate(&end, &.{&inter}, &own, options);
+        const middle = try amended(&inter, &root, id, .{ .value = try authority.write(&buffer) });
+        const middle_result = validate(&end, &.{&middle}, &root, options);
+        authority.issuer = &inter_cert;
+        const last = try amended(&end, &inter, id, .{ .value = try authority.write(&buffer) });
+        const last_result = validate(&last, &.{&inter}, &root, options);
+        if (wanted) |err| {
+            // A root that names another issuer is no root.
+            try testing.expectError(error.KeyIdentifierForm, own_result);
+            try testing.expectError(err, middle_result);
+            try testing.expectError(err, last_result);
+        } else {
+            _ = try own_result;
+            _ = try middle_result;
+            _ = try last_result;
+        }
+        const plain = authority.key == .right and authority.name == .missing and authority.serial == .missing;
+        if (!plain) try testing.expectError(error.KeyIdentifierForm, validate(&end, &.{&inter}, &own, web(null)));
+    }
 }
 
 test "a weak key issues nothing" {
@@ -393,7 +566,7 @@ test "a hostile set of intermediates runs into a limit" {
     // Without authority key identifiers only the signature tells them apart.
     var sent: [80]*const Identity = undefined;
     var tangled: [12]Identity = undefined;
-    for (&tangled) |*cert| cert.* = try withoutAuthorityKeyId("same", null);
+    for (&tangled) |*cert| cert.* = try amended(&try ca("same", null, null), null, extensions.Id.authority_key_id, .remove);
     for (sent[0..tangled.len], &tangled) |*slot, *cert| slot.* = cert;
     var options = web(null);
     options.profile = .private;
@@ -421,25 +594,60 @@ test "a hostile set of intermediates runs into a limit" {
     try testing.expectError(error.UnknownIssuer, validate(&end, sent[0..deep.len], &root, options));
 }
 
-/// Renames the two key identifier extensions and signs again.
-fn withoutAuthorityKeyId(common_name: []const u8, parent: ?*const Identity) !Identity {
-    var cert = try ca(common_name, parent, null);
-    const body = @constCast(cert.certificate().signed.body);
-    const at = std.mem.indexOf(u8, body, &.{ 0x06, 0x03, 0x55, 0x1d, extensions.Id.authority_key_id }).?;
-    body[at + 4] = 100; // unknown and not critical
-    var signature: [signer.signature_len_max]u8 = undefined;
-    const signing_key = if (parent) |p| &p.key else &cert.key;
-    const sig = try signing_key.sign(body, &signature);
-    var buffer: [Identity.len_max]u8 = undefined;
-    var w: der.Writer = .init(&buffer);
+const Change = union(enum) { remove, not_critical, value: []const u8 };
+
+/// `original` with one extension changed, signed again by `parent` or itself.
+fn amended(original: *const Identity, parent: ?*const Identity, id: u8, change: Change) !Identity {
+    var out = original.*;
+    var w: der.Writer = .init(&out.buffer);
     const outer = try w.open(der.Tag.sequence);
-    try w.bytes(body);
+    const body = try w.open(der.Tag.sequence);
+    var found = false;
+    var fields: der.Reader = .init(original.certificate().signed.contents);
+    while (!fields.isEmpty()) {
+        const field = try fields.next();
+        if (field.tag != der.Tag.constructed(3)) {
+            try w.bytes(field.encoded);
+            continue;
+        }
+        const wrapped = try w.open(field.tag);
+        const all = try w.open(der.Tag.sequence);
+        var it: der.Reader = .init(try der.single(field.value, der.Tag.sequence));
+        while (!it.isEmpty()) {
+            const whole = try it.next();
+            var ext: der.Reader = .init(whole.value);
+            const name = try ext.takeElement(der.Tag.object_identifier);
+            if (!std.mem.eql(u8, name.value, &.{ 0x55, 0x1d, id })) {
+                try w.bytes(whole.encoded);
+                continue;
+            }
+            found = true;
+            if (change == .remove) continue;
+            const again = try w.open(der.Tag.sequence);
+            try w.bytes(name.encoded);
+            switch (change) {
+                .remove => unreachable, // left out above
+                .not_critical => {
+                    try testing.expect(try ext.flag());
+                    try w.bytes(ext.rest);
+                },
+                .value => |value| try w.element(der.Tag.octet_string, value),
+            }
+            try w.close(again);
+        }
+        try w.close(all);
+        try w.close(wrapped);
+    }
+    try testing.expect(found);
+    try w.close(body);
+    const signing_key = if (parent) |issuer| &issuer.key else &original.key;
+    var signature: [signer.signature_len_max]u8 = undefined;
+    const sig = try signing_key.sign(w.buffer[outer..w.len], &signature);
     try w.bytes(signing_key.algorithm().toDer());
     try w.wholeBytes(sig);
     try w.close(outer);
-    cert.buffer = buffer;
-    cert.len = w.len;
-    return cert;
+    out.len = w.len;
+    return out;
 }
 
 test "requests name the host, prove the key and fall back to the alternative name alone" {

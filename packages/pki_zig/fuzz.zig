@@ -50,10 +50,8 @@ pub fn parse(target: Target, input: []const u8) !bool {
             while (blocks.next() catch return false) |block| : (count += 1) {
                 try within(input, block.body);
                 var out: [4096]u8 = undefined;
-                const contents = block.decode(&out) catch |err| switch (err) {
-                    error.NoSpaceLeft => continue, // of this buffer alone
-                    error.Malformed, error.Encrypted => return false,
-                };
+                // One too long for this buffer may be damaged behind its end.
+                const contents = block.decode(&out) catch return false;
                 try expect(contents.len <= block.decodedLenMax());
             }
             return count != 0;
@@ -114,7 +112,7 @@ fn checkExtensions(input: []const u8, ext: *const extensions.Extensions) !void {
         _ = list.match(.{ .dns = "example.com" });
         _ = list.hasWildcard("*.example.com");
     }
-    if (ext.name_constraints) |constraints| constraints.check(.{ .empty = false, .has_email = false }, alternative, &budget) catch {};
+    if (ext.name_constraints) |constraints| constraints.list.check(.{ .empty = false, .has_email = false }, alternative, &budget) catch {};
     if (ext.subject_key_id) |id| try within(input, id.bytes);
 }
 

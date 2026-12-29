@@ -322,8 +322,9 @@ fn write(io: std.Io, dir: std.Io.Dir, name: []const u8, text: []const u8) !void 
 }
 
 /// Reads leaf.pem, inter.pem, root.pem, crl.pem, req.pem and, unless the key
-/// is RSA, key.pem. Fails with the error of the library.
-fn check(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, dir: std.Io.Dir, host: []const u8) !void {
+/// is RSA, key.pem. Fails with the error of the library. Without a host the
+/// leaf is a client.
+fn check(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, dir: std.Io.Dir, host: ?[]const u8) !void {
     const read = struct {
         io: std.Io,
         arena: std.mem.Allocator,
@@ -350,9 +351,9 @@ fn check(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, dir: std.
     }
     _ = try path.verify(gpa, &leaf, &.{inter}, &anchors, &.{
         .profile = .private,
-        .usage = .server_auth,
+        .usage = if (host == null) .client_auth else .server_auth,
         .now = std.Io.Clock.real.now(io).toSeconds(),
-        .identity = try .parse(host),
+        .identity = if (host) |name| try .parse(name) else null,
         .crls = &crls,
     });
 }
@@ -366,6 +367,7 @@ pub fn main(init: std.process.Init) !void {
     defer out.flush() catch {};
     const cwd = std.Io.Dir.cwd();
     if (args.len == 3 and std.mem.eql(u8, args[1], "make")) return make(init.io, try cwd.openDir(init.io, args[2], .{}));
+    if (args.len == 3 and std.mem.eql(u8, args[1], "check-client")) return check(init.io, init.gpa, arena, try cwd.openDir(init.io, args[2], .{}), null);
     if (args.len < 4) return error.Usage;
     if (std.mem.eql(u8, args[1], "check")) return check(init.io, init.gpa, arena, try cwd.openDir(init.io, args[2], .{}), args[3]);
     const text = try cwd.readFileAlloc(init.io, args[2], arena, .limited(suite_bytes_max));

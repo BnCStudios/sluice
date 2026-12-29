@@ -172,6 +172,54 @@ test "certificates, keys and requests made here are read by libcrypto" {
     }
 }
 
+/// `original` with each `from` in its signed part replaced, and signed again.
+fn respell(original: []const u8, comptime from: []const u8, comptime to: *const [from.len]u8, issuer_key: *const signer.KeyPair, out: []u8) ![]const u8 {
+    const cert: Certificate = try .parse(original);
+    var body: [2048]u8 = undefined;
+    try testing.expect(std.mem.replace(u8, cert.signed.body, from, to, &body) != 0);
+    const signed = body[0..cert.signed.body.len];
+    var signature: [signer.signature_len_max]u8 = undefined;
+    var w: der.Writer = .init(out);
+    const outer = try w.open(der.Tag.sequence);
+    try w.bytes(signed);
+    try w.bytes(cert.signed.algorithm);
+    try w.wholeBytes(try issuer_key.sign(signed, &signature));
+    try w.close(outer);
+    return w.written();
+}
+
+test "both accept characters that a PrintableString may not have" {
+    const now = std.Io.Clock.real.now(testing.io).toSeconds();
+    const root = try builder.generateCa(testing.io, "root", null, 1, now, 3600);
+    const inter = try builder.generateCa(testing.io, "inter", &root, 2, now, 3600);
+    var pair: signer.KeyPair = try .generate(testing.io, .p256);
+    defer pair.deinit();
+    var spki_buffer: [128]u8 = undefined;
+    var spki: der.Writer = .init(&spki_buffer);
+    try key.writePublic(&spki, &pair);
+    var buffer: [2048]u8 = undefined;
+    const leaf = try builder.issue(&buffer, &.{
+        .serial = "\x03",
+        .common_name = "a.test",
+        .not_before = now - 60,
+        .not_after = now + 3600,
+        .key_usage = KeyUsage.digital_signature,
+        .server_auth = true,
+        .alternative_names = &.{.{ .dns = "b.test" }},
+    }, spki.written(), &inter.certificate(), &inter.key);
+    inline for (.{ "\x13\x05in@er", "\x13\x05in*er" }, .{ "\x13\x06a@test", "\x13\x06*.test" }) |ca_name, leaf_name| {
+        var ca_out: [2048]u8 = undefined;
+        var renamed: [2048]u8 = undefined;
+        var leaf_out: [2048]u8 = undefined;
+        const ca = try respell(inter.encoded(), "\x0c\x05inter", ca_name, &root.key, &ca_out);
+        const under = try respell(leaf, "\x0c\x05inter", ca_name, &inter.key, &renamed);
+        const last = try respell(under, "\x0c\x06a.test", leaf_name, &inter.key, &leaf_out);
+        const chain = [_][]const u8{ last, ca, root.encoded() };
+        try testing.expectEqual(c.X509_V_OK, try libcryptoVerify(&chain, now, "b.test", .server_auth));
+        _ = try zigVerify(&chain, now, "b.test", .server_auth);
+    }
+}
+
 /// `original` with its signed part damaged and signed again.
 fn damage(random: std.Random, original: *const Certificate, issuer_key: *const signer.KeyPair, out: []u8) ![]const u8 {
     var body: [2048]u8 = undefined;
@@ -251,14 +299,20 @@ test "both decide alike on damaged certificates with good signatures" {
             error.UnknownIssuer, // names that differ in case or string type
             error.NameMismatch, // the common name is no substitute for a subjectAltName
             error.NameConstraintViolation, // a DNS entry that is no host name
-            error.ProfileViolation, // see `path.Profile.private`: key identifiers, usages and flags of the wrong form
+            // The form of the profile.
+            error.KeyIdentifierForm,
+            error.NameConstraintForm,
+            error.ExtendedKeyUsageMissing,
+            error.ExtendedKeyUsageForm,
+            error.SerialNumberZero,
+            error.AlternativeNameForm,
             error.UnhandledCriticalExtension, // policy mappings and other restrictions that are not applied
             error.PathLengthExceeded, // the path length of the trust anchor itself
             => stricter += 1,
             else => return err,
         };
     }
-    // Most damage breaks a chain. Over 20,000 rounds 2.3% are still accepted by
-    // both and 1.7% are refused here alone.
+    // Most damage breaks a chain. Over 20,000 rounds 2.4% are still accepted by
+    // both and 1.6% are refused here alone.
     try testing.expect(both > rounds / 100 and stricter < rounds * 3 / 100);
 }

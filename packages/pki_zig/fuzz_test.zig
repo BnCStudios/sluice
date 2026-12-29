@@ -124,6 +124,12 @@ const Corpus = struct {
     }
 };
 
+test "a PEM block counts as accepted only if all of it decodes" {
+    const good = "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n";
+    try testing.expect(try fuzz.parse(.pem, good));
+    try testing.expect(!try fuzz.parse(.pem, good ++ "-----BEGIN CERTIFICATE-----\n" ++ @as([8192]u8, @splat('A')) ++ "!\n-----END CERTIFICATE-----\n"));
+}
+
 test "fuzz: damaged input to every parser" {
     var corpus: Corpus = .{};
     try corpus.init();

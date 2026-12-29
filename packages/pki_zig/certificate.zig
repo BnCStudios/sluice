@@ -63,7 +63,10 @@ pub const Name = struct {
             try fields.finish();
             const well_formed = switch (value.tag) {
                 0x0c => std.unicode.utf8ValidateSlice(value.value),
-                0x12, 0x13, 0x14, 0x16, 0x1a => true, // Numeric, Printable, Teletex, IA5, Visible
+                // Numeric, Printable, Teletex, IA5, Visible. Real names have
+                // characters outside of these sets, and AWS-LC takes them too.
+                // No decision reads the text: names are compared as encoded.
+                0x12, 0x13, 0x14, 0x16, 0x1a => true,
                 0x1c => value.value.len % 4 == 0, // Universal
                 0x1e => value.value.len % 2 == 0, // BMP
                 else => false,
