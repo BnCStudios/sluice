@@ -204,6 +204,8 @@ fn testTargetFor(rel_path: []const u8) []const u8 {
     if (std.mem.eql(u8, rel_path, "packages/tls/client_handshake.zig")) return "zig build test-client-handshake";
     if (std.mem.eql(u8, rel_path, "packages/tls/client_script_test.zig")) return "zig build test-tls-client-script";
     if (std.mem.startsWith(u8, rel_path, "packages/tls/")) return "zig build test-tls -Dprofile=tls";
+    if (std.mem.eql(u8, rel_path, "packages/pki_zig/compare_test.zig")) return "zig build test-pki-compare -Dprofile=tls";
+    if (std.mem.startsWith(u8, rel_path, "packages/pki_zig/")) return "zig build test-pki-zig";
     if (std.mem.startsWith(u8, rel_path, "packages/pki/")) return "zig build test-pki -Dprofile=tls";
     if (std.mem.startsWith(u8, rel_path, "packages/brotli/")) return "zig build test-brotli";
     if (std.mem.startsWith(u8, rel_path, "packages/content-coding/")) return "zig build test-content-coding";

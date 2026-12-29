@@ -852,3 +852,38 @@ jobs:
             "$RUNNER_TEMP/$mode/bin/crypto-timing" 60 || result=1
           done
           exit $result
+
+  # The Zig PKI. Only the comparison needs a TLS profile, and there only libcrypto.
+  zig-pki:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Zig 0.17.1
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+
+      - name: Run unit tests and a short fuzz run (ReleaseSafe)
+        run: zig build test-pki-zig -Dprofile=core -Doptimize=ReleaseSafe --summary all
+
+      - name: Run x509-limbo, and damage its certificates
+        run: |
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/limbo.json" https://raw.githubusercontent.com/C2SP/x509-limbo/5a527272010712a5f27ba70eaacb3cc3e72f30cd/limbo.json
+          echo "5251fb2c621b3d3e46fb2ed618ee4a93097751479eb2d234306d487d99fac540  $RUNNER_TEMP/limbo.json" | shasum -a 256 -c -
+          zig build pki-check -Dprofile=core -Doptimize=ReleaseSafe -- limbo "$RUNNER_TEMP/limbo.json" packages/pki_zig/limbo_expectations.txt
+          zig build pki-check -Dprofile=core -Doptimize=ReleaseSafe -- fuzz "$RUNNER_TEMP/limbo.json" 200000 1
+
+      - name: Exchange certificates, keys, requests and revocation lists with OpenSSL
+        if: runner.os == 'Linux'
+        run: python3 packages/pki_zig/interop.py zig-out/bin/pki-check
+
+      - name: Compare with the PKI on AWS-LC (ReleaseSafe)
+        if: runner.os == 'Linux'
+        run: zig build test-pki-compare -Dprofile=tls -Dtls-backend=aws-lc -Doptimize=ReleaseSafe --summary all
