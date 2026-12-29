@@ -158,15 +158,24 @@ pub const SendBuffer = struct {
         return b.base - before;
     }
 
-    pub fn onLost(b: *SendBuffer, offset: u64, len: usize) void {
+    /// Returns whether octets wait to be sent that did not before.
+    pub fn onLost(b: *SendBuffer, offset: u64, len: usize) bool {
         const start = @max(offset, b.base);
         const end = @min(offset + len, b.sent);
-        if (start >= end) return;
+        if (start >= end) return false;
+        const before = b.waiting();
         b.lost.insertLoose(start, end - 1);
         for (b.acked.slice()) |range| {
             if (range.smallest >= end) break;
             if (range.largest >= start) b.lost.removeLoose(range.smallest, range.largest);
         }
+        return b.waiting() > before;
+    }
+
+    fn waiting(b: *const SendBuffer) u64 {
+        var n: u64 = 0;
+        for (b.lost.slice()) |range| n += range.largest - range.smallest + 1;
+        return n;
     }
 
     pub fn isInFlight(b: *const SendBuffer) bool {
@@ -175,7 +184,7 @@ pub const SendBuffer = struct {
 
     /// Queues the oldest unacknowledged data for a probe.
     pub fn probe(b: *SendBuffer, limit: usize) void {
-        b.onLost(b.base, @intCast(@min(limit, b.sent - b.base)));
+        _ = b.onLost(b.base, @intCast(@min(limit, b.sent - b.base)));
     }
 };
 
@@ -199,7 +208,7 @@ test "data is borrowed until it is acknowledged, and lost data is sent again" {
     try testing.expectEqual(null, b.next());
 
     try testing.expectEqual(0, b.onAcked(gpa, 16, 8));
-    b.onLost(8, 24);
+    try testing.expect(b.onLost(8, 24));
     try testing.expectEqual(SendBuffer.Range{ .offset = 8, .len = 8 }, b.next().?);
     var out: [16]u8 = undefined;
     b.read(8, &out);
@@ -257,7 +266,7 @@ test "random losses and acknowledgments deliver every octet" {
                 const range = flight.swapRemove(random.uintLessThan(usize, flight.items.len));
                 var all = true;
                 for (0..range.len) |i| all = all and has.isSet(@intCast(range.offset + i));
-                if (all) released += b.onAcked(gpa, range.offset, range.len) else b.onLost(range.offset, range.len);
+                if (all) released += b.onAcked(gpa, range.offset, range.len) else _ = b.onLost(range.offset, range.len);
             }
             try testing.expectEqual(released, b.base);
         }

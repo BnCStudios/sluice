@@ -213,10 +213,13 @@ pub const Remote = struct {
         return null;
     }
 
-    pub fn onRetiredLost(r: *Remote, sequence: u64) void {
-        for (r.retired[0..r.retired_len]) |*entry| if (entry.sequence == sequence) {
+    /// Returns whether a frame is due that was not before.
+    pub fn onRetiredLost(r: *Remote, sequence: u64) bool {
+        for (r.retired[0..r.retired_len]) |*entry| if (entry.sequence == sequence and entry.delivery != .waiting) {
             entry.delivery = .waiting;
+            return true;
         };
+        return false;
     }
 
     pub fn onRetiredAcked(r: *Remote, sequence: u64) void {
@@ -305,7 +308,7 @@ test "IDs of the peer are used, repeated and replaced" {
     try r.onNewConnectionId(numbered(4, 4));
     try testing.expectEqual(2, r.retired_len);
     while (r.nextRetired()) |entry| entry.delivery = .sent;
-    r.onRetiredLost(3);
+    try testing.expect(r.onRetiredLost(3));
     try testing.expectEqual(3, r.nextRetired().?.sequence);
     try r.onNewConnectionId(numbered(3, 0));
     try testing.expectEqual(2, r.retired_len);

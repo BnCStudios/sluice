@@ -775,7 +775,7 @@ pub const Connection = struct {
             while (i != no_record) {
                 const record = sink.c.records.take(i);
                 i = record.next;
-                sink.c.onRecordLost(s, record.content);
+                _ = sink.c.onRecordLost(s, record.content);
             }
         }
 
@@ -811,46 +811,62 @@ pub const Connection = struct {
             },
             .retire_connection_id => |sequence| c.remote.onRetiredAcked(sequence),
             .handshake_done => c.handshake_done = .acknowledged,
-            .max_data, .max_stream_data, .max_streams, .data_blocked, .stream_data_blocked, .streams_blocked => {},
+            .max_data => |max| c.in_credit.onAcked(max),
+            .max_stream_data => |r| if (c.streams.get(r.id)) |st| st.credit.onAcked(r.max),
+            .max_streams => |r| c.max_remote.getPtr(r.kind).onAcked(r.max),
+            .data_blocked, .stream_data_blocked, .streams_blocked => {},
         }
     }
 
-    fn onRecordLost(c: *Connection, s: Space, content: Record.Content) void {
+    /// Returns whether something waits to be sent that did not before.
+    fn onRecordLost(c: *Connection, s: Space, content: Record.Content) bool {
         switch (content) {
-            .crypto => |r| c.space(s).crypto_out.onLost(r.offset, r.len),
+            .crypto => |r| return c.space(s).crypto_out.onLost(r.offset, r.len),
             .stream => |r| if (c.streams.get(r.id)) |st| {
-                st.onLost(r.offset, r.len, r.fin);
+                const queued = st.onLost(r.offset, r.len, r.fin);
                 c.noteWork(st);
+                return queued;
             },
             .reset_stream => |id| if (c.streams.get(id)) |st| {
-                if (st.reset.delivery == .sent) st.reset.delivery = .waiting;
+                const queued = st.reset.delivery == .sent;
+                if (queued) st.reset.delivery = .waiting;
                 c.noteWork(st);
+                return queued;
             },
             .stop_sending => |id| if (c.streams.get(id)) |st| {
                 // The peer has answered if the end of the stream is known.
-                if (st.stop.delivery == .sent and st.receiving == .stopped) st.stop.delivery = .waiting;
+                const queued = st.stop.delivery == .sent and st.receiving == .stopped;
+                if (queued) st.stop.delivery = .waiting;
                 c.noteWork(st);
+                return queued;
             },
-            .max_data => |max| c.in_credit.onLost(max),
+            .max_data => |max| return c.in_credit.onLost(max),
             .max_stream_data => |r| if (c.streams.get(r.id)) |st| {
-                st.credit.onLost(r.max);
+                const queued = st.credit.onLost(r.max);
                 c.noteWork(st);
+                return queued and st.receiving == .open and st.extent.final == null;
             },
-            .max_streams => |r| c.max_remote.getPtr(r.kind).onLost(r.max),
-            .data_blocked => |max| c.out_blocked.onLost(max, c.out_max),
+            .max_streams => |r| return c.max_remote.getPtr(r.kind).onLost(r.max),
+            .data_blocked => |max| return c.out_blocked.onLost(max, c.out_max),
             .stream_data_blocked => |r| if (c.streams.get(r.id)) |st| {
-                if (st.sending == .open) st.blocked.onLost(r.max, st.out_max);
+                const queued = st.sending == .open and st.blocked.onLost(r.max, st.out_max);
                 c.noteWork(st);
+                return queued;
             },
-            .streams_blocked => |r| c.streams_blocked.getPtr(r.kind).onLost(r.max, c.max_local.get(r.kind)),
+            .streams_blocked => |r| return c.streams_blocked.getPtr(r.kind).onLost(r.max, c.max_local.get(r.kind)),
             .new_connection_id => |sequence| if (c.local.find(sequence)) |entry| {
-                if (entry.delivery == .sent) entry.delivery = .waiting;
+                const queued = entry.delivery == .sent;
+                if (queued) entry.delivery = .waiting;
+                return queued;
             },
-            .retire_connection_id => |sequence| c.remote.onRetiredLost(sequence),
-            .handshake_done => if (c.handshake_done == .sent) {
-                c.handshake_done = .waiting;
+            .retire_connection_id => |sequence| return c.remote.onRetiredLost(sequence),
+            .handshake_done => {
+                const queued = c.handshake_done == .sent;
+                if (queued) c.handshake_done = .waiting;
+                return queued;
             },
         }
+        return false;
     }
 
     /// Remembers the first error of a callback that ran where it cannot be
@@ -882,18 +898,21 @@ pub const Connection = struct {
     /// Queues again what the oldest unacknowledged 1-RTT packets carried, two
     /// datagrams of them, for a probe (RFC 9002 Section 6.2.4). The packets stay
     /// in flight, so an acknowledgment of either copy settles the data. The
-    /// other spaces carry only CRYPTO, which a probe queues by itself.
+    /// other spaces carry only CRYPTO, which a probe queues by itself. A call
+    /// looks at each packet that loss recovery holds once at most.
     fn requeueUnacked(c: *Connection) void {
         var left: usize = 2 * @as(usize, c.max_datagram_size);
         var packets = c.recovery.unacked(.application);
         while (packets.next()) |sent| {
             var i = sent.meta.records;
-            if (i == no_record) continue;
+            var queued = false;
             while (i != no_record) {
                 const record = c.records.items.items[i];
                 i = record.next;
-                c.onRecordLost(.application, record.content);
+                if (c.onRecordLost(.application, record.content)) queued = true;
             }
+            // A packet of obsolete or acknowledged data takes none of the probe.
+            if (!queued) continue;
             left -|= sent.size;
             if (left == 0) return;
         }

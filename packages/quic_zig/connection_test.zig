@@ -974,6 +974,38 @@ test "probes repeat stream data and resets until an acknowledgment arrives" {
     try testing.expectEqual(c.records.items.items.len, c.records.free_count);
 }
 
+test "data of a reset stream does not use up a probe" {
+    var p: Pair = try .init(testing.allocator, 43, .{}, .{});
+    defer p.deinit();
+    try p.connect();
+    const c = &p.server.conn;
+    const id = try c.openStream(.uni);
+    // More than the two datagrams of a probe, then the reset behind them.
+    try p.server.send(id, largeText()[0..3000], false);
+    try p.deafenServer();
+    c.shutdownWrite(id, 77);
+    try p.deafenServer();
+    try p.runFor(2000 * ms);
+    try testing.expectEqual(77, (try p.client.stream(id)).reset);
+}
+
+test "acknowledged data does not use up a probe" {
+    var p: Pair = try .init(testing.allocator, 44, .{}, .{});
+    defer p.deinit();
+    try p.connect();
+    const c = &p.server.conn;
+    const id = try c.openStream(.uni);
+    try p.server.send(id, largeText()[0..3000], false);
+    try p.deafenServer();
+    const before = p.client.conn.out_max;
+    c.extendMaxOffset(1 << 20);
+    try p.deafenServer();
+    // As if copies of the data had been acknowledged.
+    _ = c.streams.get(id).?.out.onAcked(testing.allocator, 0, 3000);
+    try p.runFor(2000 * ms);
+    try testing.expectEqual(before + (1 << 20), p.client.conn.out_max);
+}
+
 /// The end of a round with hostile input: whatever happened, each connection
 /// can write its close, and its timers lead to the end.
 fn finish(p: *Pair) !void {
