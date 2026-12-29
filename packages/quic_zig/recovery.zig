@@ -600,6 +600,25 @@ pub fn Recovery(comptime Meta: type) type {
             return timeout.at;
         }
 
+        pub const Unacked = struct {
+            queue: *const Queue,
+            index: usize = 0,
+
+            pub fn next(it: *Unacked) ?Packet {
+                while (it.index < it.queue.len) {
+                    const entry = it.queue.at(it.index);
+                    it.index += 1;
+                    if (!entry.acked) return entry.packet;
+                }
+                return null;
+            }
+        };
+
+        /// The packets that wait for an acknowledgment, oldest first.
+        pub fn unacked(self: *const Self, space: Space) Unacked {
+            return .{ .queue = &self.spaces[@backingInt(space)].queue };
+        }
+
         /// Harmless before the deadline.
         pub fn onTimeout(self: *Self, now: Instant, sink: anytype) Action {
             self.clock = @max(self.clock, now);

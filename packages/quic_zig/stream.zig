@@ -41,6 +41,8 @@ pub const Credit = struct {
     window: u64,
     /// The last frame with `max` was lost.
     again: bool = false,
+    /// The largest limit that the peer acknowledged.
+    acked: u64 = 0,
 
     pub fn init(window: u64) Credit {
         return .{ .max = window, .next = window, .window = window };
@@ -61,8 +63,18 @@ pub const Credit = struct {
         return c.max;
     }
 
-    pub fn onLost(c: *Credit, max: u64) void {
-        if (max == c.max) c.again = true;
+    pub fn onAcked(c: *Credit, max: u64) void {
+        c.acked = @max(c.acked, max);
+        if (max == c.max) c.again = false;
+    }
+
+    /// Returns whether a frame is due that was not before.
+    pub fn onLost(c: *Credit, max: u64) bool {
+        // Another copy of the frame may have arrived.
+        if (max != c.max or max <= c.acked) return false;
+        const due = c.isDue();
+        c.again = true;
+        return !due;
     }
 };
 
@@ -76,8 +88,11 @@ pub const Blocked = struct {
         b.* = .{ .at = limit, .pending = true };
     }
 
-    pub fn onLost(b: *Blocked, limit: u64, current: u64) void {
-        if (b.at == limit and current == limit) b.pending = true;
+    /// Returns whether a frame is due that was not before.
+    pub fn onLost(b: *Blocked, limit: u64, current: u64) bool {
+        if (b.at != limit or current != limit or b.pending) return false;
+        b.pending = true;
+        return true;
     }
 };
 
@@ -148,10 +163,15 @@ pub const Stream = struct {
         return released;
     }
 
-    pub fn onLost(s: *Stream, offset: u64, len: usize, fin: bool) void {
-        if (s.sending == .reset or s.sending == .done) return;
-        s.out.onLost(offset, len);
-        if (fin and s.fin == .sent) s.fin = .waiting;
+    /// Returns whether something waits to be sent that did not before.
+    pub fn onLost(s: *Stream, offset: u64, len: usize, fin: bool) bool {
+        if (s.sending == .reset or s.sending == .done) return false;
+        var queued = s.out.onLost(offset, len);
+        if (fin and s.fin == .sent) {
+            s.fin = .waiting;
+            queued = true;
+        }
+        return queued;
     }
 };
 
@@ -175,10 +195,13 @@ test "credit is given in steps and again after a loss" {
     try testing.expect(c.isDue());
     try testing.expectEqual(1500, c.onSent());
     try testing.expect(!c.isDue());
-    c.onLost(1000);
+    try testing.expect(!c.onLost(1000));
     try testing.expect(!c.isDue());
-    c.onLost(1500);
+    try testing.expect(c.onLost(1500));
     try testing.expect(c.isDue());
+    // Once a copy has arrived, the loss of another does not matter.
+    c.onAcked(1500);
+    try testing.expect(!c.isDue() and !c.onLost(1500));
     c.extend(std.math.maxInt(u64));
     try testing.expectEqual(varint.max, c.onSent());
 
@@ -188,8 +211,8 @@ test "credit is given in steps and again after a loss" {
     b.pending = false;
     b.set(5);
     try testing.expect(!b.pending);
-    b.onLost(5, 6);
+    try testing.expect(!b.onLost(5, 6));
     try testing.expect(!b.pending);
-    b.onLost(5, 5);
+    try testing.expect(b.onLost(5, 5));
     try testing.expect(b.pending);
 }
