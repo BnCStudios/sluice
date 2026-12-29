@@ -16,6 +16,9 @@ const testing = std.testing;
 const KeyUsage = extensions.KeyUsage;
 const now = 1_800_000_000;
 
+/// Point arithmetic takes far longer in Debug, which gets fewer rounds.
+const slow = if (@import("builtin").mode == .debug) 5 else 1;
+
 /// One or two inputs for each parser, made from fixed keys so that a seed
 /// always gives the same run.
 const Corpus = struct {
@@ -127,8 +130,8 @@ test "fuzz: damaged input to every parser" {
     for (std.enums.values(fuzz.Target)) |target| {
         const seeds = corpus.get(target);
         var accepted: usize = 0;
-        // Each accepted private key costs a point multiplication, which is slow in Debug.
-        const rounds: usize = if (target == .key) 500 else if (@import("builtin").mode == .debug) 3_000 else 15_000;
+        // Each accepted private key costs point multiplications.
+        const rounds: usize = (if (target == .key) @as(usize, 500) else 15_000) / slow;
         for ([_]u64{ 1, 0x5280 }) |seed| {
             var prng: std.Random.DefaultPrng = .init(seed);
             for (0..rounds) |i| {
@@ -157,7 +160,7 @@ test "fuzz: damaged chains are refused, also when memory runs out" {
     var memory: [fuzz.memoryMax(1)]u8 = undefined;
     try testing.expect(try fuzz.validate(&corpus.chain(&whole), &memory, &genuine));
     var prng: std.Random.DefaultPrng = .init(6125);
-    for (0..1_500) |i| {
+    for (0..1_500 / slow) |i| {
         var buffer: [2100]u8 = undefined;
         var parts = whole;
         const damaged = &parts[i % parts.len];
