@@ -335,6 +335,8 @@ pub const Network = struct {
     duplicate: u32 = 0,
     reorder: u32 = 0,
     corrupt: u32 = 0,
+    /// Nothing from the client arrives.
+    lose_to_server: bool = false,
 };
 
 pub const Pair = struct {
@@ -389,7 +391,17 @@ pub const Pair = struct {
         p.accepted = true;
     }
 
+    /// What the server has ready is lost, and so is all in flight and all that
+    /// the client sends from now on.
+    pub fn deafenServer(p: *Pair) !void {
+        var out: [1500]u8 = undefined;
+        while (try p.server.next(&out, p.now) > 0) {}
+        p.flying.clearRetainingCapacity();
+        p.network.lose_to_server = true;
+    }
+
     fn post(p: *Pair, to_server: bool, bytes: []const u8) !void {
+        if (to_server and p.network.lose_to_server) return;
         const random = p.prng.random();
         const copies: usize = if (random.uintLessThan(u32, 1000) < p.network.loss) 0 else if (random.uintLessThan(u32, 1000) < p.network.duplicate) 2 else 1;
         for (0..copies) |_| {

@@ -874,23 +874,28 @@ pub const Connection = struct {
                 c.space(s).probes = 2;
                 // The other spaces use the opportunity (RFC 9002 Section 6.2.4).
                 for (&c.spaces) |*other| other.crypto_out.probe(crypto_send_max);
-                if (s == .application) c.probeStreams();
+                c.requeueUnacked();
             },
         }
     }
 
-    /// Queues the oldest data of one stream again.
-    fn probeStreams(c: *Connection) void {
-        var it = c.streams.valueIterator();
-        while (it.next()) |entry| {
-            const st = entry.*;
-            if (st.sending != .open and st.sending != .finished) continue;
-            if (!st.out.isInFlight() and st.fin != .sent) continue;
-            const base = st.out.base;
-            st.out.probe(2 * packet.initial_datagram_min);
-            if (st.out.sent - base <= 2 * packet.initial_datagram_min and st.fin == .sent) st.fin = .waiting;
-            c.noteWork(st);
-            return;
+    /// Queues again what the oldest unacknowledged 1-RTT packets carried, two
+    /// datagrams of them, for a probe (RFC 9002 Section 6.2.4). The packets stay
+    /// in flight, so an acknowledgment of either copy settles the data. The
+    /// other spaces carry only CRYPTO, which a probe queues by itself.
+    fn requeueUnacked(c: *Connection) void {
+        var left: usize = 2 * @as(usize, c.max_datagram_size);
+        var packets = c.recovery.unacked(.application);
+        while (packets.next()) |sent| {
+            var i = sent.meta.records;
+            if (i == no_record) continue;
+            while (i != no_record) {
+                const record = c.records.items.items[i];
+                i = record.next;
+                c.onRecordLost(.application, record.content);
+            }
+            left -|= sent.size;
+            if (left == 0) return;
         }
     }
 
@@ -1670,7 +1675,9 @@ pub const Connection = struct {
                 if (!p.ack_eliciting) {
                     // The second datagram repeats the first.
                     s.crypto_out.probe(crypto_send_max);
+                    if (p.space == .application) c.requeueUnacked();
                     c.fillCrypto(p);
+                    if (p.space == .application) c.fillApplication(p, request, expand);
                 }
                 if (!p.ack_eliciting) _ = p.add(c, .ping, null);
                 if (p.ack_eliciting) s.probes -= 1;

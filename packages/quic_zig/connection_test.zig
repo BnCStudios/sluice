@@ -899,6 +899,81 @@ test "a probe of two packets in one datagram leaves the second probe its turn" {
     try testing.expect(c.recovery.pto_count <= timeouts);
 }
 
+test "a probe repeats HANDSHAKE_DONE, and so does its second datagram" {
+    var p: Pair = try .init(testing.allocator, 40, .{}, .{});
+    defer p.deinit();
+    try p.run(5000, struct {
+        fn done(q: *Pair) bool {
+            return q.server.live and q.server.conn.confirmed;
+        }
+    }.done);
+    // HANDSHAKE_DONE is lost, and from here on every acknowledgment.
+    try p.deafenServer();
+    try testing.expect(!p.client.conn.confirmed);
+    const c = &p.server.conn;
+    p.now = c.recovery.deadline().?;
+    try c.onTimeout(p.now);
+    var out: [1500]u8 = undefined;
+    try testing.expect(try p.server.next(&out, p.now) > 0);
+    // The first datagram of the probe is lost too.
+    const n = try p.server.next(&out, p.now);
+    try testing.expect(n > 0);
+    try p.client.conn.readPacket(out[0..n], .{}, p.now);
+    try testing.expect(p.client.conn.confirmed);
+}
+
+test "a probe repeats what is unacknowledged ahead of new data" {
+    var p: Pair = try .init(testing.allocator, 42, .{}, .{});
+    defer p.deinit();
+    try p.run(5000, struct {
+        fn done(q: *Pair) bool {
+            return q.server.live and q.server.conn.confirmed;
+        }
+    }.done);
+    // More waits to be sent than the window takes.
+    const c = &p.server.conn;
+    try p.server.send(try c.openStream(.uni), largeText(), true);
+    try p.deafenServer();
+    p.now = c.recovery.deadline().?;
+    try c.onTimeout(p.now);
+    var out: [1500]u8 = undefined;
+    const n = try p.server.next(&out, p.now);
+    try testing.expect(n > 0);
+    try p.client.conn.readPacket(out[0..n], .{}, p.now);
+    try testing.expect(p.client.conn.confirmed);
+}
+
+test "probes repeat stream data and resets until an acknowledgment arrives" {
+    var p: Pair = try .init(testing.allocator, 41, .{}, .{});
+    defer p.deinit();
+    try p.connect();
+    const c = &p.server.conn;
+    var ids: [3]u64 = undefined;
+    for (&ids) |*id| id.* = try c.openStream(.uni);
+    try p.server.send(ids[0], largeText()[0..300], true);
+    try p.server.send(ids[1], largeText()[300..600], true);
+    c.shutdownWrite(ids[2], 77);
+    try p.deafenServer();
+    try p.runFor(2000 * ms);
+    for (ids[0..2], 0..) |id, i| {
+        const got = try p.client.stream(id);
+        try testing.expectEqualSlices(u8, largeText()[i * 300 ..][0..300], got.data.items);
+        try testing.expect(got.fin);
+    }
+    try testing.expectEqual(77, (try p.client.stream(ids[2])).reset);
+
+    // One acknowledgment settles every copy, each only once.
+    p.network.lose_to_server = false;
+    try p.run(20_000, Pair.idle);
+    for (ids[0..2]) |id| {
+        const sent = p.server.streams.get(id).?;
+        try testing.expect(sent.closed and sent.acked == 300);
+    }
+    try p.runFor(2000 * ms);
+    try testing.expectEqual(0, c.recovery.bytes_in_flight);
+    try testing.expectEqual(c.records.items.items.len, c.records.free_count);
+}
+
 /// The end of a round with hostile input: whatever happened, each connection
 /// can write its close, and its timers lead to the end.
 fn finish(p: *Pair) !void {
