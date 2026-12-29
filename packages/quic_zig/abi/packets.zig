@@ -4,7 +4,7 @@
 const std = @import("std");
 const c = @import("ngtcp2_c");
 const quic = @import("quic_zig");
-const provider = @import("provider.zig").provider;
+const backend = @import("backend.zig");
 const packet = quic.packet;
 
 /// The shortest datagram that may carry a client's first Initial packet.
@@ -100,7 +100,7 @@ pub fn generateRetryToken(
     const scid = fromCid(retry_scid) orelse return -1;
     const original = fromCid(odcid) orelse return -1;
     var nonce: [quic.token.nonce_length]u8 = undefined;
-    if (c.RAND_bytes(&nonce, nonce.len) != 1) return -1;
+    if (!backend.fillRandom(&nonce)) return -1;
     var sealer: quic.token.Sealer = .init(slice(secret, secretlen));
     defer sealer.deinit();
     const sealed = sealer.retry(nonce, version, address, scid.slice(), original, ts);
@@ -144,9 +144,9 @@ pub fn writeRetry(
     const to = fromCid(dcid) orelse return -1;
     const from = fromCid(scid) orelse return -1;
     const original = fromCid(odcid) orelse return -1;
-    var unused: u8 = 0;
-    if (c.RAND_bytes(&unused, 1) != 1) return -1;
-    const written = quic.protection.writeRetry(dest[0..destlen], to.slice(), from.slice(), original.slice(), slice(token, tokenlen), @truncate(unused)) catch return -1;
+    var unused: [1]u8 = undefined;
+    if (!backend.fillRandom(&unused)) return -1;
+    const written = quic.protection.writeRetry(dest[0..destlen], to.slice(), from.slice(), original.slice(), slice(token, tokenlen), @truncate(unused[0])) catch return -1;
     return @intCast(written.len);
 }
 
@@ -182,7 +182,7 @@ fn closePacket(out: []u8, dcid: []const u8, scid: []const u8, error_code: u64, r
     packet.finishLongHeader(bytes, pn_offset, bytes.len - pn_offset);
     var secrets = quic.protection.initialSecrets(scid);
     defer std.crypto.secureZero(u8, std.mem.asBytes(&secrets));
-    var keys: quic.protection.Keys = try .init(provider, .aes_128_gcm_sha256, &secrets.server);
+    var keys: quic.protection.Keys = try .init(backend.provider, .aes_128_gcm_sha256, &secrets.server);
     defer keys.deinit();
     try keys.seal(bytes, pn_offset, pn_length, pn);
     return bytes;

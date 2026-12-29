@@ -3,7 +3,7 @@
 const std = @import("std");
 const c = @import("ngtcp2_c");
 const quic = @import("quic_zig");
-const provider = @import("provider.zig").provider;
+const backend = @import("backend.zig");
 const packets = @import("packets.zig");
 
 const connection = quic.connection;
@@ -370,7 +370,7 @@ fn create(
         .role = role,
         .now = settings.initial_ts,
         .handler = .{ .ptr = conn, .vtable = &handler_vtable },
-        .provider = provider,
+        .provider = backend.provider,
         .params = toEngine(params),
         .dcid = destination,
         .scid = packets.fromCid(scid) orelse return error.InvalidArgument,

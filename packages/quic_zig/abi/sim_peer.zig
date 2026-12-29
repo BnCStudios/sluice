@@ -312,6 +312,23 @@ pub const Identity = struct {
     }
 };
 
+var signing_key: ?*c.EVP_PKEY = null;
+const key_method: c.SSL_PRIVATE_KEY_METHOD = .{ .sign = signPss, .decrypt = null, .complete = null };
+
+fn signPss(_: ?*c.SSL, out: [*c]u8, out_length: [*c]usize, out_max: usize, scheme: u16, in: [*c]const u8, in_length: usize) callconv(.c) c.enum_ssl_private_key_result_t {
+    const failed = c.ssl_private_key_failure;
+    if (scheme != c.SSL_SIGN_RSA_PSS_RSAE_SHA256) return failed;
+    const context_md = c.EVP_MD_CTX_new() orelse return failed;
+    defer c.EVP_MD_CTX_free(context_md);
+    var key_context: ?*c.EVP_PKEY_CTX = null;
+    out_length.* = out_max;
+    if (c.EVP_DigestSignInit(context_md, &key_context, c.EVP_sha256(), null, signing_key) != 1 or
+        c.EVP_PKEY_CTX_set_rsa_padding(key_context, c.RSA_PKCS1_PSS_PADDING) != 1 or
+        c.EVP_PKEY_CTX_set_rsa_pss_saltlen(key_context, -1) != 1 or
+        c.EVP_DigestSign(context_md, out, out_length, in, in_length) != 1) return failed;
+    return c.ssl_private_key_success;
+}
+
 fn selectProtocol(_: ?*c.SSL, out: [*c][*c]const u8, out_length: [*c]u8, in: [*c]const u8, _: c_uint, _: ?*anyopaque) callconv(.c) c_int {
     out.* = in + 1;
     out_length.* = in[0];
@@ -326,7 +343,13 @@ pub fn context(identity: ?Identity) !*c.SSL_CTX {
     if (configured != 0) return error.TlsFailed;
     if (identity) |id| {
         c.SSL_CTX_set_alpn_select_cb(ctx, selectProtocol, null);
-        if (c.SSL_CTX_use_certificate(ctx, id.certificate) != 1 or c.SSL_CTX_use_PrivateKey(ctx, id.key) != 1) return error.TlsFailed;
+        if (c.SSL_CTX_use_certificate(ctx, id.certificate) != 1) return error.TlsFailed;
+        if (signing_key != null or c.SSL_CTX_use_PrivateKey(ctx, id.key) != 1) {
+            // The Zig cryptography signs with no RSA key, so this program does.
+            c.ERR_clear_error();
+            signing_key = id.key;
+            c.SSL_CTX_set_private_key_method(ctx, &key_method);
+        }
     }
     return ctx;
 }

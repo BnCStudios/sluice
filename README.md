@@ -459,6 +459,46 @@ AES-128-GCM, client and server together, medians of seven runs
 that the comparison of the two finds, and the `bogo-*.txt` files next to it those
 from AWS-LC's own protocol tests, each with a reason.
 
+### Cryptography in Zig
+
+`-Dcrypto-backend=zig` takes the ciphers, key exchange, signatures and random
+numbers of the Zig TLS and QUIC engines from
+[`packages/crypto_zig`](packages/crypto_zig) and Zig's standard library instead
+of AWS-LC's `libcrypto`. It is **experimental, nobody has audited it**, and it
+serves less than half as many TLS 1.3 handshakes per second (see the table).
+Use the default, `aws-lc`, for anything that matters. It needs the Zig TLS
+engine, and `-Dquic-backend=zig` in a build with QUIC; other combinations do not
+build.
+
+- It has no RSA or P-521 private key operations. A server or client with such a
+  key gets an error when it loads the key. RSA signatures of the other side are
+  verified; P-521 ones are not, and are not offered.
+- `libcrypto` is still linked. It reads and writes certificates and keys, builds
+  and checks certificate chains, and issues certificates.
+- AES-GCM and QUIC header protection pick their code at run time: VAES with
+  AVX2, AES-NI, or the ARMv8 instructions. A CPU without them gets bitsliced
+  code without secret-dependent branches or lookups, which is 14 times slower
+  than AES-NI. All else is portable Zig, slower than AWS-LC's assembly.
+- Received text is written to the output buffer before its tag is checked, and
+  zeroed if the check fails, as in AWS-LC.
+
+The same benchmark as above on the Zig TLS engine, medians of seven runs:
+
+| | `aws-lc` | `zig` |
+| --- | --- | --- |
+| TLS 1.3 full handshakes | 982/s | 404/s |
+| TLS 1.3 resumed handshakes | 1290/s | 623/s |
+| TLS 1.2 full handshakes | 1679/s | 556/s |
+| TLS 1.2 resumed handshakes | 9615/s | 8783/s |
+| 16 KiB writes, AES-128-GCM | 417 MiB/s | 418 MiB/s |
+| 16 KiB writes, ChaCha20-Poly1305 | 280 MiB/s | 101 MiB/s |
+
+`zig build test-crypto-vectors -Dcrypto-vectors` checks the code with
+[Project Wycheproof](https://github.com/C2SP/wycheproof)'s vectors, and
+`test-crypto-compare` compares it with AWS-LC on random input. `crypto-tools`
+builds `crypto-bench` and `crypto-timing`, which looks for secrets in running
+times.
+
 ### Accepting TLS 1.2 clients
 
 HTTPS over TCP requires TLS 1.3 by default. For clients limited to TLS 1.2,

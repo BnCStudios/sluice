@@ -717,3 +717,138 @@ jobs:
             done
           done
           "$RUNNER_TEMP/quic-tests/bin/python" packages/quic_zig/interop/interop.py "${programs[@]}"
+
+  # The cryptography in Zig. On x86_64 and on both kinds of ARM the runners have
+  # AES instructions; which ones, and so which code ran, is in the log.
+  zig-crypto-primitives:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Zig 0.17.1
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+
+      - name: Show the CPU
+        shell: bash
+        run: |
+          case "$RUNNER_OS" in
+            Linux) lscpu | grep -E 'Model name|^Flags' | sed 's/\s\+/ /g' ;;
+            Windows) powershell -Command "(Get-CimInstance Win32_Processor).Name" ;;
+            macOS) sysctl machdep.cpu.brand_string hw.optional.arm.FEAT_AES ;;
+          esac
+
+      - name: Run the unit tests on every AES implementation this CPU has
+        shell: bash
+        run: |
+          for mode in Debug ReleaseSafe ReleaseFast; do
+            zig build test-crypto-zig -Dcpu=baseline "-Doptimize=$mode" --summary all
+          done
+
+      - name: Check Project Wycheproof's vectors, and say which AES code ran
+        shell: bash
+        run: |
+          set -o pipefail
+          zig build test-crypto-vectors -Dcrypto-vectors -Dcpu=baseline -Doptimize=ReleaseSafe 2>&1 | tee "$RUNNER_TEMP/vectors"
+          while read -r line; do echo "::notice title=$RUNNER_OS $RUNNER_ARCH::$line"; done < <(grep -E '^(dispatch picks|AES )' "$RUNNER_TEMP/vectors")
+
+      # On the same machine as the steps above, so with the same AES code.
+      - name: Compare with AWS-LC on random input
+        shell: bash
+        run: |
+          for mode in Debug ReleaseSafe ReleaseFast; do
+            zig build test-crypto-compare -Dprofile=tls -Dtls-backend=zig -Dcpu=baseline "-Doptimize=$mode" --summary all
+          done
+
+  zig-crypto-backend:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Zig 0.17.1
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+
+      - name: Setup Go 1.27.1
+        uses: actions/setup-go@v5
+        with:
+          go-version: 1.27.1
+          cache: false
+
+      - name: Refuse builds that would use other cryptography than asked for
+        run: |
+          refuse() {
+            if zig build test-crypto-zig "$@" 2> "$RUNNER_TEMP/refusal"; then exit 1; fi
+            grep -F -e '-Dcrypto-backend=zig needs' -e '-Dcrypto-backend=zig is for' "$RUNNER_TEMP/refusal"
+          }
+          refuse -Dcrypto-backend=zig -Dprofile=core -Dtls-backend=zig
+          refuse -Dcrypto-backend=zig -Dprofile=tls -Dtls-backend=aws-lc
+          refuse -Dcrypto-backend=zig -Dprofile=full -Dtls-backend=zig -Dquic-backend=ngtcp2
+
+      - name: Compare the speed with std and AWS-LC, for reading only
+        run: |
+          zig build crypto-tools -Dprofile=tls -Dtls-backend=zig -Dcpu=baseline -Doptimize=ReleaseSafe --prefix "$RUNNER_TEMP/tools"
+          lscpu | grep 'Model name'
+          "$RUNNER_TEMP/tools/bin/crypto-bench" 5 2>&1
+
+      - name: Run all package tests with TLS, QUIC and cryptography in Zig
+        run: zig build test -Dprofile=full -Dtls-backend=zig -Dquic-backend=zig -Dcrypto-backend=zig --summary all
+
+      - name: Run the engines' tests in ReleaseSafe
+        run: zig build test-zig-tls-abi test-quic-abi test-http-wire -Dprofile=full -Dtls-backend=zig -Dquic-backend=zig -Dcrypto-backend=zig -Doptimize=ReleaseSafe --summary all
+
+      - name: Connect with OpenSSL and Go
+        run: |
+          zig build zig-tls-harness -Dprofile=tls -Dtls-backend=zig -Dcrypto-backend=zig -Doptimize=ReleaseSafe --prefix "$RUNNER_TEMP/zig"
+          go build -o "$RUNNER_TEMP/gopeer" packages/tls/zig_tls/harness/gopeer/main.go
+          python3 packages/tls/zig_tls/harness/interop.py "$RUNNER_TEMP/zig/bin/zig-tls-peer" "$RUNNER_TEMP/gopeer" "$RUNNER_TEMP/interop" --no-rsa-key
+
+      - name: Serve HTTP/1.1, HTTP/2 and HTTP/3
+        run: |
+          python3 -m venv "$RUNNER_TEMP/quic-tests"
+          "$RUNNER_TEMP/quic-tests/bin/pip" install aioquic==1.9.2
+          zig build -Dprofile=full -Dtls-backend=zig -Dquic-backend=zig -Dcrypto-backend=zig -Doptimize=ReleaseSafe
+          "$RUNNER_TEMP/quic-tests/bin/python" tests/h3_abuse.py zig-out/bin/sluice-server --quic-backend zig
+          ./zig-out/bin/sluice-server --port 18445 --max-requests 2 &
+          SRV_PID=$!
+          sleep 0.5
+          test "$(curl -sk --http1.1 https://127.0.0.1:18445/healthz)" = "ok"
+          test "$(curl -sk --http2 https://127.0.0.1:18445/api/jobs/42)" = "42"
+          wait $SRV_PID
+
+  # Measures time on a shared machine, so a failure is something to look into
+  # and not proof of a leak.
+  zig-crypto-timing:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Zig 0.17.1
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+
+      - name: Look for secrets in running times
+        run: |
+          lscpu | grep 'Model name'
+          for mode in ReleaseSafe ReleaseFast; do
+            zig build crypto-tools -Dprofile=tls -Dtls-backend=zig -Dcpu=baseline "-Doptimize=$mode" --prefix "$RUNNER_TEMP/$mode"
+          done
+          result=0
+          for mode in ReleaseSafe ReleaseFast; do
+            "$RUNNER_TEMP/$mode/bin/crypto-timing" 60 || result=1
+          done
+          exit $result
