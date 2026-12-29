@@ -209,7 +209,8 @@ pub fn dispatchPumpRequestWithOptions(
             observation.respond(pump, ev, &resp) catch {};
             return;
         }
-        if (decision.is_preflight) {
+        // A preflight never carries credentials; one with the operator's gets the 403 below.
+        if (decision.is_preflight and !proxy_operator_credential) {
             if (ev.body_streaming) pump.abortRequestBody(ev.conn_id, ev.stream_id);
             var resp = http_server.Response{ .status = 204 };
             endpoints.addCorsResponseHeaders(&resp, decision.allow_origin, vary_static_origin);

@@ -245,7 +245,8 @@ fn detectInheritedListenFds() core_io.listen_fds.ActivationError!?core_io.listen
 fn expectsAdminListener(config: *const Config, activation: ?core_io.listen_fds.ActivationSet) !bool {
     if (config.admin_listen != null or config.admin_unix != null) return true;
     const set = activation orelse (if (config.use_inherited_listen_fd) try peekInheritedListenFds() else null) orelse return false;
-    for (set.slice()) |entry| if (entry.role == .admin) return true;
+    // `takeByRole` skips adopted entries, so they open no listener here either.
+    for (set.slice(), 0..) |entry, i| if (entry.role == .admin and !set.isAdopted(@intCast(i))) return true;
     return false;
 }
 
@@ -1767,6 +1768,40 @@ test "caller-owned server recovers from failed startup and adopts only explicit 
     });
     try std.testing.expectEqual(socket.port, port.load(.acquire));
     try std.testing.expectEqual(consumed, inherited_listen_fd_consumed.load(.acquire));
+}
+
+test "an admin descriptor adopted earlier does not open /admin/ route prefixes" {
+    if (!build_options.enable_tls or builtin.os.tag == .windows) return error.SkipZigTest;
+    const t = std.testing;
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "routes.json", .data = "{\"routes\":[{\"host\":\"app.test\",\"path_prefix\":\"/admin/reports\",\"upstream_host\":\"127.0.0.1\",\"upstream_port\":1}]}" });
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const routes_file = path_buf[0..try tmp.dir.realPathFile(io, "routes.json", &path_buf)];
+    const server = try t.allocator.create(Server);
+    defer t.allocator.destroy(server);
+    server.init();
+    const stop = std.atomic.Value(bool).init(true);
+    for ([_]bool{ true, false }) |adopted| {
+        const https = try bindDetachedLoopbackTcpFd(io);
+        const admin = try bindDetachedLoopbackTcpFd(io);
+        var set = try core_io.listen_fds.ActivationSet.fromSlice(&.{
+            .{ .fd = https.fd, .name = "https" },
+            .{ .fd = admin.fd, .name = "admin" },
+        });
+        // The caller keeps a descriptor that it adopted before the run.
+        if (adopted) _ = set.takeByRole(.admin).?;
+        defer if (adopted) core_io.poller.closeSocket(@intCast(admin.fd));
+        const result = server.run(t.allocator, io, .{
+            .port = 0,
+            .admin_token = "operator",
+            .routes_path = routes_file,
+            .inherited_fds = set,
+            .stop_requested = &stop,
+        });
+        if (adopted) try t.expectError(error.InvalidRoute, result) else try result;
+    }
 }
 
 test "ingress.run adopts named LISTEN_FDS (https, http, admin) and closes unused fds" {
