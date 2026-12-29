@@ -140,7 +140,10 @@ pub const Extensions = struct {
                     self.ext_key_usage = .{ .server_auth = server_auth, .client_auth = client_auth, .any = any, .critical = ext.critical };
                 },
                 Id.subject_alt_name => self.alternative_names = .{ .list = try .parse(ext.value), .critical = ext.critical },
-                Id.name_constraints => self.name_constraints = try .parse(ext.value),
+                Id.name_constraints => {
+                    if (!ext.critical) return error.Malformed; // RFC 5280 section 4.2.1.10
+                    self.name_constraints = try .parse(ext.value);
+                },
                 Id.subject_key_id => {
                     const bytes = try der.single(ext.value, Tag.octet_string);
                     if (bytes.len == 0) return error.Malformed;

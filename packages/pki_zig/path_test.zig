@@ -188,15 +188,21 @@ test "an unknown critical extension anywhere on the path refuses it" {
     try testing.expectError(error.UnhandledCriticalExtension, validate(&try leaf(&inter), &.{}, &inter, web(null)));
 }
 
-test "the profiles differ in form, not in path rules" {
+test "the profiles differ in form, not in what decides about trust" {
     const root = try ca("root", null, null);
     var options = web(null);
     options.profile = .private;
     var template = leafTemplate();
-    template.server_auth = false; // no extended key usage at all
+    template.alternative_names = &.{ .{ .dns = "a.example.com" }, .{ .dns = "my_worker.example.com" } };
     const worker = try builder.make(testing.io, &template, &root);
     try testing.expectError(error.ProfileViolation, validate(&worker, &.{}, &root, web(null)));
     _ = try validate(&worker, &.{}, &root, options);
+    // No server without an extended key usage, and none that is a CA.
+    template.server_auth = false;
+    try testing.expectError(error.ProfileViolation, validate(&try builder.make(testing.io, &template, &root), &.{}, &root, options));
+    template = leafTemplate();
+    template.ca = .{ .path_len = null };
+    try testing.expectError(error.ProfileViolation, validate(&try builder.make(testing.io, &template, &root), &.{}, &root, options));
     // The common name never identifies a server.
     template = leafTemplate();
     template.alternative_names = &.{.{ .dns = "b.example.com" }};
@@ -284,13 +290,10 @@ test "a revocation list revokes, and one that is not valid refuses what it cover
 test "a hostile set of intermediates runs into a limit" {
     const root = try ca("root", null, null);
     // Every one of these can issue every other, and none leads to the root.
-    var same: [12]Identity = undefined;
-    for (&same) |*cert| cert.* = try ca("same", null, null);
+    // Without authority key identifiers only the signature tells them apart.
     var sent: [80]*const Identity = undefined;
-    for (sent[0..same.len], &same) |*slot, *cert| slot.* = cert;
     var tangled: [12]Identity = undefined;
-    // Without key identifiers only the signature tells them apart.
-    for (&tangled) |*cert| cert.* = try withoutKeyIds("same", null);
+    for (&tangled) |*cert| cert.* = try withoutAuthorityKeyId("same", null);
     for (sent[0..tangled.len], &tangled) |*slot, *cert| slot.* = cert;
     var options = web(null);
     options.profile = .private;
@@ -319,13 +322,11 @@ test "a hostile set of intermediates runs into a limit" {
 }
 
 /// Renames the two key identifier extensions and signs again.
-fn withoutKeyIds(common_name: []const u8, parent: ?*const Identity) !Identity {
+fn withoutAuthorityKeyId(common_name: []const u8, parent: ?*const Identity) !Identity {
     var cert = try ca(common_name, parent, null);
     const body = @constCast(cert.certificate().signed.body);
-    for ([_]u8{ extensions.Id.subject_key_id, extensions.Id.authority_key_id }) |id| {
-        const at = std.mem.indexOf(u8, body, &.{ 0x06, 0x03, 0x55, 0x1d, id }).?;
-        body[at + 4] = 100 + id - 14;
-    }
+    const at = std.mem.indexOf(u8, body, &.{ 0x06, 0x03, 0x55, 0x1d, extensions.Id.authority_key_id }).?;
+    body[at + 4] = 100; // unknown and not critical
     var signature: [signer.signature_len_max]u8 = undefined;
     const signing_key = if (parent) |p| &p.key else &cert.key;
     const sig = try signing_key.sign(body, &signature);

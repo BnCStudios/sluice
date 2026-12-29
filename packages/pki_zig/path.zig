@@ -16,17 +16,16 @@ const KeyUsage = extensions.KeyUsage;
 /// The most intermediates that any path has.
 pub const depth_max = 16;
 
-/// How closely certificates have to follow their profile. Both apply the same
-/// path rules.
+/// How closely certificates have to follow their profile. Whatever decides
+/// about trust is the same in both: signatures, keys, dates, basic constraints,
+/// usages, name constraints and critical extensions.
 pub const Profile = enum {
     /// RFC 5280 and the parts of the CA/Browser Forum Baseline Requirements
-    /// that can be seen in a certificate: key identifiers, an extended key
-    /// usage, and no CA as a server. The common name is never looked at.
+    /// that can be seen in a certificate.
     web_pki,
-    /// For a CA of one's own. Certificates without key identifiers or extended
-    /// key usage, self-signed CA certificates as a server, names with an
-    /// underscore and DNS constraints with a leading dot are common there, and
-    /// libcrypto accepts them.
+    /// For a CA of one's own, such as the one in `packages/pki`. Certificates
+    /// may lack an authority key identifier and clients a subjectAltName, and
+    /// DNS names may have an underscore.
     private,
 };
 
@@ -131,7 +130,7 @@ pub const Path = struct {
     pub fn start(options: *const Options, budget: *Budget, leaf: *const Certificate) Error!Path {
         try checkCommon(options, leaf);
         try leaf.key.check();
-        if (leaf.ext.name_constraints != null and !leaf.isCa()) return error.ProfileViolation;
+        if (leaf.ext.name_constraints != null) return error.ProfileViolation;
         // RFC 5280 section 4.1.2.6.
         if (leaf.subject.isEmpty()) {
             const alternative = leaf.ext.alternative_names orelse return error.ProfileViolation;
@@ -139,9 +138,9 @@ pub const Path = struct {
         }
         if (leaf.ext.key_usage) |usage| {
             if (!usage.has(KeyUsage.digital_signature)) return error.WrongUsage;
-            if (usage.has(KeyUsage.key_cert_sign) and !leaf.isCa()) return error.WrongUsage;
+            if (usage.has(KeyUsage.key_cert_sign)) return error.WrongUsage;
         }
-        if (options.profile == .web_pki) try checkWebPki(leaf, .leaf);
+        try checkProfile(options.profile, leaf, .leaf);
         if (options.identity) |identity| if (!leaf.covers(identity)) return error.NameMismatch;
         var path: Path = .{ .options = options, .budget = budget };
         path.buffer[0] = leaf;
@@ -161,7 +160,7 @@ pub const Path = struct {
         if (!mayIssue(issuer, subject)) return error.UnknownIssuer;
         try issuer.key.check();
         if (issuer.ext.basic_constraints.?.path_len) |limit| if (path.intermediatesBelow() > limit) return error.PathLengthExceeded;
-        if (path.options.profile == .web_pki) try checkWebPki(issuer, if (role == .anchor) .anchor else .intermediate);
+        try checkProfile(path.options.profile, issuer, if (role == .anchor) .anchor else .intermediate);
         if (issuer.ext.name_constraints) |*constraints| {
             for (path.certificates(), 0..) |cert, i| {
                 // A self-issued certificate is exempt unless it is the leaf.
@@ -238,36 +237,32 @@ fn checkCommon(options: *const Options, cert: *const Certificate) Error!void {
     }
 }
 
-fn checkWebPki(cert: *const Certificate, role: Role) error{ProfileViolation}!void {
+fn checkProfile(profile: Profile, cert: *const Certificate, role: Role) error{ProfileViolation}!void {
     const ext = &cert.ext;
     const violation = error.ProfileViolation;
     if (ext.subject_key_id) |id| if (id.critical) return violation;
-    if (ext.authority_key_id) |id| if (id.critical) return violation;
-    if (role != .leaf) {
-        if (ext.subject_key_id == null or !ext.basic_constraints.?.critical) return violation;
-        if (ext.name_constraints) |constraints| if (constraints.leading_dot) return violation;
-    }
+    if (ext.authority_key_id) |id| if (id.critical or id.bytes == null) return violation;
+    if (role != .leaf and (ext.subject_key_id == null or !ext.basic_constraints.?.critical)) return violation;
     if (role == .anchor) {
         if (ext.ext_key_usage != null) return violation;
-        const authority = ext.authority_key_id orelse return if (cert.isSelfIssued()) {} else violation;
-        const bytes = authority.bytes orelse return violation;
+        const authority = ext.authority_key_id orelse
+            return if (cert.isSelfIssued() or profile == .private) {} else violation;
         if (authority.other) return violation;
-        if (cert.isSelfIssued() and !std.mem.eql(u8, bytes, ext.subject_key_id.?.bytes)) return violation;
+        if (cert.isSelfIssued() and !std.mem.eql(u8, authority.bytes.?, ext.subject_key_id.?.bytes)) return violation;
         return;
     }
     if (std.mem.eql(u8, cert.serial, "\x00")) return violation;
-    const authority = ext.authority_key_id orelse return violation;
-    if (authority.bytes == null) return violation;
+    if (ext.authority_key_id == null and profile == .web_pki) return violation;
     if (role != .leaf) return;
 
     if (cert.isCa()) return violation;
     const usage = ext.ext_key_usage orelse return violation;
     if (usage.critical or usage.any) return violation;
-    const alternative = ext.alternative_names orelse return violation;
+    const alternative = ext.alternative_names orelse return if (profile == .private) {} else violation;
     if (alternative.critical and !cert.subject.isEmpty()) return violation;
     var it = alternative.list.iterate();
     while (it.next()) |name| switch (name) {
-        .dns => |dns| if (!names.isDnsName(dns, .{ .wildcard = true })) return violation,
+        .dns => |dns| if (!names.isDnsName(dns, .{ .wildcard = true, .underscore = profile == .private })) return violation,
         else => {},
     };
 }

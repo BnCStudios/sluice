@@ -876,6 +876,7 @@ pub fn build(b: *std.Build) !void {
     pki_check.has_side_effects = true;
     const pki_check_step = b.step("pki-check", "Run x509-limbo or a long fuzz run on the Zig PKI (-- limbo FILE EXPECTATIONS, -- fuzz FILE RUNS SEED)");
     pki_check_step.dependOn(&pki_check.step);
+    pki_check_step.dependOn(&b.addInstallArtifact(pki_check_exe, .{}).step);
     const named_tests = [_]NamedTest{
         .{ .step_name = "test-sim", .desc = "Check stream replay and its failure detection", .mod = replay_mod },
         .{ .step_name = "test-quic-recovery", .desc = "Run QUIC loss recovery, congestion control and network simulation tests", .mod = quic_sim_mod },

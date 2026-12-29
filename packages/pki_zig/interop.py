@@ -2,7 +2,9 @@
 """Exchanges certificates, keys, requests and revocation lists between the Zig
 PKI and the openssl command line.
 
-    zig build pki-check --prefix OUT && python3 interop.py OUT/bin/pki-check
+    python3 interop.py zig-out/bin/pki-check
+
+`zig build pki-check` puts the program there.
 """
 import subprocess
 import sys

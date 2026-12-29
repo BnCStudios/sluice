@@ -501,6 +501,30 @@ The same benchmark as above on the Zig TLS engine, medians of nine runs:
 builds `crypto-bench` and `crypto-timing`, which looks for secrets in running
 times.
 
+### Certificates in Zig (experimental)
+
+[`packages/pki_zig`](packages/pki_zig) reads, makes and validates X.509
+certificates without C. **It is experimental and has not been audited.** Nothing
+in Sluice uses it: every profile still handles certificates with AWS-LC. A
+program can import it as the `pki_zig` module of this package.
+
+- Keys: ECDSA P-256 and P-384 and Ed25519 for signing, and RSA of 2048 to 8192
+  bits for verification only. Private keys are PKCS#8 or SEC 1; encrypted ones
+  are refused with `error.Encrypted`.
+- `path.verify` finds a chain within fixed limits on certificates, depth, steps
+  and signature checks. It applies dates, path lengths, usages, and DNS and IP
+  name constraints. A constraint of another kind refuses every chain with a name
+  of that kind, and so does an unknown critical extension.
+- The common name never identifies anyone; only the subjectAltName does.
+- A revocation list that covers a certificate must be valid, or the chain is
+  refused. Without a list a certificate counts as not revoked unless
+  `.revocation = .required`. Nothing is fetched: no OCSP and no CRL download.
+- SHA-1, P-521, RSA-PSS keys, ML-DSA and policy processing are not supported.
+
+It is tested with [x509-limbo](https://x509-limbo.com), including BetterTLS.
+[`limbo_expectations.txt`](packages/pki_zig/limbo_expectations.txt) lists each
+case it decides differently, with the reason.
+
 ### Accepting TLS 1.2 clients
 
 HTTPS over TCP requires TLS 1.3 by default. For clients limited to TLS 1.2,
