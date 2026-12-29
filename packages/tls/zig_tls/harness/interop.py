@@ -28,6 +28,7 @@ parser.add_argument("--openssl", default="openssl")
 parser.add_argument("--jobs", type=int, default=6)
 parser.add_argument("--shard", default="0/1")
 parser.add_argument("--only", default="")
+parser.add_argument("--no-rsa-key", action="store_true", help="the peer is built with -Dcrypto-backend=zig: it must refuse RSA keys of its own")
 options = parser.parse_args()
 peer, gopeer, out = map(os.path.abspath, (options.peer, options.gopeer, options.out))
 os.makedirs(out, exist_ok=True)
@@ -213,6 +214,22 @@ def cert(name):
     return ["-cert", name + ".pem", "-key", name + ".key"]
 
 
+class KeyRefused(Exception):
+    """The case needs what the peer rightly refuses."""
+
+
+def own(name="any"):
+    """A certificate and key for our side; `any` is RSA where that works."""
+    if not options.no_rsa_key:
+        return cert("rsa" if name == "any" else name)
+    if name in ("rsa", "client"):
+        code, text = client([peer, "client", "-port", "1", *cert(name)])
+        refused(text, "setup", "UNKNOWN_CERTIFICATE_TYPE", 0, code)
+        expect("private key refused: built with -Dcrypto-backend=zig" in text, text)
+        raise KeyRefused
+    return cert("ecdsa" if name == "any" else name)
+
+
 def versions(version):
     return ["-min", str(version), "-max", str(version)]
 
@@ -257,7 +274,7 @@ SUITE_MATRIX = [(v, s, g) for v in (12, 13) for s in SUITES[v] for g in GROUPS]
 
 @over(SUITE_MATRIX)
 def openssl_client(version, suite, group):
-    with our_server(*cert(certificate_for(suite)), *versions(version), "-groups", group_list(version, suite, group)) as server:
+    with our_server(*own(certificate_for(suite)), *versions(version), "-groups", group_list(version, suite, group)) as server:
         code, text = s_client(server, version, *openssl_suite(version, suite), "-groups", group_list(version, suite, group), lines=[b"GET /100000 HTTP/1.0\r\n\r\n"], answer=SIZE)
         expect(code == 0 and text.count("z") >= SIZE, code, text[:3000])
         expect("Verify return code: 0 (ok)" in text and f"Cipher is {suite}" in text, text[:3000])
@@ -277,7 +294,7 @@ GO_MATRIX = [(v, s, g) for v in (12, 13) for s in SUITES[v] for g in GO_GROUPS i
 
 @over(GO_MATRIX)
 def go_client_(version, suite, group):
-    with our_server(*cert(certificate_for(suite)), "-echo", "1", "-groups", group_list(version, suite, group), *suite_flags(version, suite)) as server:
+    with our_server(*own(certificate_for(suite)), "-echo", "1", "-groups", group_list(version, suite, group), *suite_flags(version, suite)) as server:
         code, text = go_client(server, version, "-groups", group_list(version, suite, group))
         expect(seen(server, f"group={group} "), code, text, server.output)
         expect(code == 0 and f"cipher={SUITES[version][suite]} " in text, code, text)
@@ -299,7 +316,7 @@ CURVES = ["-groups", "X25519:P-256:P-384"]
 # Like libssl, our side signs with Ed25519 but does not accept it by default.
 @over([(v, k) for v in (12, 13) for k in ("rsa", "ecdsa", "p384", "ed25519")])
 def certificate_kinds(version, kind):
-    with our_server(*cert(kind), "-echo", "1", *CURVES) as server:
+    with our_server(*own(kind), "-echo", "1", *CURVES) as server:
         code, text = go_client(server, version)
         expect(code == 0, code, text)
         code, text = s_client(server, version, lines=[b"zzz\n"])
@@ -314,7 +331,7 @@ def certificate_kinds(version, kind):
 
 @over(BOTH)
 def resumption_openssl_client(version):
-    with our_server(*cert("rsa")) as server:
+    with our_server(*own()) as server:
         saved = f"session-{version}.pem"
         code, text = s_client(server, version, "-sess_out", saved)
         expect(code == 0 and "\nNew, TLS" in text, code, text)
@@ -331,7 +348,7 @@ def resumption_openssl_server(version):
 
 @over(BOTH)
 def resumption_go(version):
-    with our_server(*cert("rsa"), "-echo", "1") as server:
+    with our_server(*own(), "-echo", "1") as server:
         code, text = go_client(server, version, "-resume")
         expect(code == 0 and "resumed=true" in text, code, text)
     with go_server(version, *cert("rsa")) as server:
@@ -341,7 +358,7 @@ def resumption_go(version):
 
 @over([(v, k) for v in (12, 13) for k in ("client", "ecdsa")] + [(12, "ed25519"), (13, "ed25519")])
 def client_certificate(version, kind):
-    with our_server(*cert("rsa"), "-ca", "ca.pem", "-require-cert", "-echo", "1") as server:
+    with our_server(*own(), "-ca", "ca.pem", "-require-cert", "-echo", "1") as server:
         code, text = go_client(server, version, *cert(kind))
         if kind == "ed25519":
             expect(code != 0, code, text)
@@ -352,16 +369,16 @@ def client_certificate(version, kind):
         code, text = s_client(server, version, *cert(kind), lines=[b"zzz\n"])
         expect(code == 0 and seen(server, "peer-certificate=1", 2), code, text, server.output.decode())
     with go_server(version, *cert("rsa"), "-require-cert") as server:
-        code, text = our_client(server, "-ca", "ca.pem", *cert(kind), "-echo", "1000")
+        code, text = our_client(server, "-ca", "ca.pem", *own(kind), "-echo", "1000")
         expect(code == 0, code, text)
     with openssl_server(version, *cert("rsa"), "-CAfile", "ca.pem", "-Verify", "2", "-verify_return_error") as server:
-        code, text = our_client(server, "-ca", "ca.pem", *cert(kind))
+        code, text = our_client(server, "-ca", "ca.pem", *own(kind))
         expect(code == 0, code, text)
 
 
 @over(BOTH)
 def missing_client_certificate_is_refused(version):
-    with our_server(*cert("rsa"), "-ca", "ca.pem", "-require-cert", "-echo", "1") as server:
+    with our_server(*own(), "-ca", "ca.pem", "-require-cert", "-echo", "1") as server:
         code, text = go_client(server, version)
         expect(code != 0 and f"tls: {'certificate required' if version == 13 else 'handshake failure'}\n" in text, code, text)
         server_refused(server, "handshake", "PEER_DID_NOT_RETURN_A_CERTIFICATE")
@@ -376,7 +393,7 @@ def missing_client_certificate_is_refused(version):
 
 @over(BOTH)
 def untrusted_client_certificate_is_refused(version):
-    with our_server(*cert("rsa"), "-ca", "other-ca.pem", "-require-cert", "-echo", "1") as server:
+    with our_server(*own(), "-ca", "other-ca.pem", "-require-cert", "-echo", "1") as server:
         code, text = go_client(server, version, *cert("client"))
         expect(code != 0 and "tls: unknown certificate authority" in text, code, text)
         server_refused(server, "handshake", "CERTIFICATE_VERIFY_FAILED", NO_ISSUER)
@@ -398,7 +415,7 @@ def wrong_name_is_refused(version):
 
 @over([()])
 def hello_retry_openssl():
-    with our_server(*cert("rsa"), "-groups", "P-384") as server:
+    with our_server(*own(), "-groups", "P-384") as server:
         code, text = s_client(server, 13, "-groups", "X25519:P-384")
         expect(code == 0 and seen(server, "hrr=1") and "zzz" in text, code, text, server.output.decode())
     with openssl_server(13, *cert("rsa"), "-groups", "P-384") as server:
@@ -408,7 +425,7 @@ def hello_retry_openssl():
 
 @over([()])
 def hello_retry_go():
-    with our_server(*cert("rsa"), "-groups", "P-384", "-echo", "1") as server:
+    with our_server(*own(), "-groups", "P-384", "-echo", "1") as server:
         code, text = go_client(server, 13, "-groups", "X25519:P-384")
         expect(code == 0 and seen(server, "hrr=1"), code, text, server.output.decode())
     with go_server(13, *cert("rsa"), "-groups", "P-384") as server:
@@ -423,7 +440,7 @@ def key_updates(text):
 
 @over([()])
 def key_update_openssl():
-    with our_server(*cert("rsa"), "-key-update") as server:
+    with our_server(*own(), "-key-update") as server:
         code, text = s_client(server, 13, "-msg", lines=[b"K\n"] + [b"GET /3 HTTP/1.0\r\n\r\n"] * 2 + [b"GET /100000 HTTP/1.0\r\n\r\n"], answer=SIZE)
         # Each side asks the other for an update once. The server's goes out
         # with its second answer, and the client's reply with the last request.
@@ -439,21 +456,21 @@ def key_update_openssl():
 
 @over([()])
 def key_update_go():
-    with our_server(*cert("rsa"), "-key-update", "-echo", "1") as server:
+    with our_server(*own(), "-key-update", "-echo", "1") as server:
         code, text = go_client(server, 13, "-n", "1000000")
         expect(code == 0 and "new keys: read=true write=true" in text, code, text)
     with go_server(13, *cert("rsa")) as server:
         code, text = our_client(server, "-ca", "ca.pem", "-key-update", "-echo", "1000000")
         expect(code == 0 and seen(server, "new keys: read=true write=true"), code, text, server.output)
     # Without an update the keys stay, or the checks above would mean nothing.
-    with our_server(*cert("rsa"), "-echo", "1") as server:
+    with our_server(*own(), "-echo", "1") as server:
         code, text = go_client(server, 13)
         expect(code == 0 and "new keys: read=false write=false" in text, code, text)
 
 
 @over(BOTH)
 def protocols_go(version):
-    with our_server(*cert("rsa"), "-echo", "1", "-alpn", "h2,http/1.1") as server:
+    with our_server(*own(), "-echo", "1", "-alpn", "h2,http/1.1") as server:
         code, text = go_client(server, version, "-alpn", "http/1.1")
         expect(code == 0 and "alpn=http/1.1" in text, code, text)
         code, text = go_client(server, version, "-alpn", "other")
@@ -474,16 +491,23 @@ def run(item):
     try:
         function(*arguments)
         return name, None
+    except KeyRefused:
+        return name, KeyRefused
     except (AssertionError, subprocess.TimeoutExpired) as error:
         return name, str(error)
 
 
-failed = 0
+failed = refusals = 0
 with concurrent.futures.ThreadPoolExecutor(options.jobs) as pool:
     for name, error in pool.map(run, chosen):
+        if error is KeyRefused:
+            refusals += 1
+            print(f"REFUSED {name}")
+            continue
         # An assertion can come without any text.
         if error is not None:
             failed += 1
             print(f"FAILED {name}\n{error}\n")
-print(f"{len(chosen)} cases: {len(chosen) - failed} pass, {failed} fail")
+own_key = f", {refusals} need an RSA key of our own and are refused" if options.no_rsa_key else ""
+print(f"{len(chosen)} cases: {len(chosen) - failed - refusals} pass, {failed} fail{own_key}")
 sys.exit(bool(failed) or not chosen)

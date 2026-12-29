@@ -2,8 +2,10 @@
 //! operations stay in libcrypto; the engine sees DER and a signing callback.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const c = @import("openssl_c");
 const zig_tls = @import("zig_tls");
+const backend = @import("backend.zig");
 const errors = @import("errors.zig");
 
 const types = zig_tls.types;
@@ -208,6 +210,17 @@ pub const Certs = struct {
         };
         const kind = kindOf(key) orelse {
             errors.put(c.SSL_R_UNKNOWN_CERTIFICATE_TYPE);
+            return false;
+        };
+        if (backend.zig) @import("zig_crypto.zig").checkPrivateKey(key) catch |err| {
+            const text = switch (err) {
+                error.Unsupported => "built with -Dcrypto-backend=zig, which signs with ECDSA P-256, ECDSA P-384 and Ed25519 keys only",
+                error.BadPrivateKey => "not a usable private key",
+            };
+            errors.put(c.SSL_R_UNKNOWN_CERTIFICATE_TYPE);
+            c.ERR_add_error_data(1, @as([*c]const u8, text));
+            // Most callers report a failure without the error queue.
+            if (!builtin.is_test) std.debug.print("TLS: private key refused: {s}\n", .{text});
             return false;
         };
         const slot = certs.slotFor(kind);
@@ -415,6 +428,8 @@ const Algorithm = struct {
     /// for TLS 1.3.
     fn fits(algorithm: Algorithm, key: *const c.EVP_PKEY, tls13: bool) bool {
         if (kindOf(key) != algorithm.kind) return false;
+        // The Zig cryptography has no P-521.
+        if (backend.zig and algorithm.kind == .ecc and (algorithm.curve == c.NID_secp521r1 or curveOf(key) == c.NID_secp521r1)) return false;
         if (!tls13) return true;
         if (algorithm.kind == .rsa) return algorithm.pss;
         return algorithm.kind != .ecc or curveOf(key) == algorithm.curve;
@@ -433,10 +448,12 @@ fn curveOf(key: *const c.EVP_PKEY) c_int {
     return c.EC_GROUP_get_curve_name(c.EC_KEY_get0_group(ec));
 }
 
-/// Checks a handshake signature with the peer's key.
-pub fn verifySignature(key: *c.EVP_PKEY, scheme: SignatureScheme, tls13: bool, message: []const u8, sig: []const u8) types.Error!void {
+/// Checks a handshake signature with the peer's key, which is the one in the
+/// certificate `leaf`.
+pub fn verifySignature(key: *c.EVP_PKEY, leaf: []const u8, scheme: SignatureScheme, tls13: bool, message: []const u8, sig: []const u8) types.Error!void {
     const algorithm = Algorithm.of(scheme) orelse return error.IllegalParameter;
     if (!algorithm.fits(key, tls13)) return error.IllegalParameter;
+    if (backend.zig) return @import("zig_crypto.zig").verify(scheme, tls13, leaf, message, sig);
     const context = c.EVP_MD_CTX_new() orelse return error.OutOfMemory;
     defer c.EVP_MD_CTX_free(context);
     var key_context: ?*c.EVP_PKEY_CTX = null;
@@ -521,6 +538,7 @@ pub const Presented = struct {
         const key = p.key orelse return error.InternalError;
         const algorithm = Algorithm.of(scheme) orelse return error.InternalError;
         if (!algorithm.fits(key, p.connection.info().version == .tls1_3)) return error.InternalError;
+        if (backend.zig) return @import("zig_crypto.zig").sign(key, scheme, message, out);
         const context = c.EVP_MD_CTX_new() orelse return error.OutOfMemory;
         defer c.EVP_MD_CTX_free(context);
         var key_context: ?*c.EVP_PKEY_CTX = null;
@@ -577,11 +595,25 @@ test "a signature scheme takes only its own kind of key" {
         .ecdsa_secp256r1_sha256, .ecdsa_secp384r1_sha384, .ecdsa_secp521r1_sha512,
         .ed25519,
     };
+    const issuer = try testKey(.p256);
+    defer c.EVP_PKEY_free(issuer);
     for (std.enums.values(TestKey)) |kind| {
         const key = try testKey(kind);
         defer c.EVP_PKEY_free(key);
+        const x509 = c.X509_new() orelse return error.OutOfMemory;
+        defer c.X509_free(x509);
+        _ = c.X509_gmtime_adj(c.X509_getm_notBefore(x509), 0);
+        _ = c.X509_gmtime_adj(c.X509_getm_notAfter(x509), 3600);
+        // libcrypto writes no RSASSA-PSS keys, and no scheme gets as far as
+        // reading one.
+        if (kind != .rsa_pss) try std.testing.expectEqual(1, c.X509_set_pubkey(x509, key));
+        try std.testing.expect(kind == .rsa_pss or c.X509_sign(x509, issuer, c.EVP_sha256()) != 0);
+        const link: ?Link = if (kind == .rsa_pss) null else Link.init(x509) orelse return error.OutOfMemory;
+        defer if (link) |l| l.deinit();
+        const leaf = if (link) |*l| l.bytes() else "";
         for (schemes) |scheme| for ([_]bool{ false, true }) |tls13| {
-            const accepted = switch (scheme) {
+            const p521 = kind == .p521 or scheme == .ecdsa_secp521r1_sha512;
+            const accepted = !(backend.zig and p521) and switch (scheme) {
                 .rsa_pkcs1_sha256, .rsa_pkcs1_sha384, .rsa_pkcs1_sha512 => kind == .rsa and !tls13,
                 .rsa_pss_rsae_sha256, .rsa_pss_rsae_sha384, .rsa_pss_rsae_sha512 => kind == .rsa,
                 .ecdsa_secp256r1_sha256 => kind == .p256 or (!tls13 and (kind == .p384 or kind == .p521)),
@@ -593,7 +625,7 @@ test "a signature scheme takes only its own kind of key" {
             };
             errdefer std.debug.print("{t} key, {t}, TLS 1.3: {}\n", .{ kind, scheme, tls13 });
             if (!accepted) {
-                try std.testing.expectError(error.IllegalParameter, verifySignature(key, scheme, tls13, message, "x"));
+                try std.testing.expectError(error.IllegalParameter, verifySignature(key, leaf, scheme, tls13, message, "x"));
                 continue;
             }
             const algorithm = Algorithm.of(scheme).?;
@@ -605,8 +637,10 @@ test "a signature scheme takes only its own kind of key" {
             var sig: [512]u8 = undefined;
             var length: usize = sig.len;
             try std.testing.expectEqual(1, c.EVP_DigestSign(context, &sig, &length, message, message.len));
-            try verifySignature(key, scheme, tls13, message, sig[0..length]);
-            try std.testing.expectError(error.DecryptError, verifySignature(key, scheme, tls13, "something else", sig[0..length]));
+            try verifySignature(key, leaf, scheme, tls13, message, sig[0..length]);
+            // A stale error would end the connection.
+            try std.testing.expectEqual(0, c.ERR_peek_error());
+            try std.testing.expectError(error.DecryptError, verifySignature(key, leaf, scheme, tls13, "something else", sig[0..length]));
             c.ERR_clear_error();
         };
     }
@@ -625,7 +659,8 @@ test "the server picks a certificate that suits the client" {
         try std.testing.expectEqual(1, c.X509_set_pubkey(x509, key));
         try std.testing.expect(c.X509_sign(x509, key, c.EVP_sha256()) != 0);
         try std.testing.expect(certs.useCertificate(x509));
-        try std.testing.expect(certs.usePrivateKey(key));
+        // Any key of our own will do here, also one held by the application.
+        if (backend.zig and kind == .rsa) certs.setKeyMethod(&std.mem.zeroes(KeyMethod)) else try std.testing.expect(certs.usePrivateKey(key));
     }
     const rsa_suite: types.CipherSuite = .ecdhe_rsa_aes_128_gcm_sha256;
     const ecdsa_suite: types.CipherSuite = .ecdhe_ecdsa_aes_128_gcm_sha256;

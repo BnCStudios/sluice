@@ -5,10 +5,9 @@ const std = @import("std");
 const builtin = @import("builtin");
 const c = @import("openssl_c");
 const zig_tls = @import("zig_tls");
-const aead = @import("aead.zig");
+const backend = @import("backend.zig");
 const errors = @import("errors.zig");
 const ex_data = @import("ex_data.zig");
-const kx = @import("kx.zig");
 const suites = @import("suites.zig");
 const tickets = @import("tickets.zig");
 const certs_mod = @import("certs.zig");
@@ -300,8 +299,8 @@ pub const Ssl = struct {
             .tls12_suites = ssl.ctx.tls12_suites.slice(),
             .groups = ssl.groups.slice(),
             .verify_schemes = ssl.ctx.overrides.verify_schemes,
-            .aead = &aead.provider,
-            .key_exchange = &kx.provider,
+            .aead = &backend.aead,
+            .key_exchange = &backend.kx,
             .signing_schemes = ssl.ctx.overrides.signing_schemes,
             .prefer_server_order = ssl.options & @as(u32, c.SSL_OP_CIPHER_SERVER_PREFERENCE) != 0,
             // The hook decides; see `verifyChainHook`.
@@ -1176,13 +1175,8 @@ fn self(ptr: *anyopaque) *Ssl {
     return @ptrCast(@alignCast(ptr));
 }
 
-fn fillRandom(out: []u8) void {
-    // Going on without randomness would expose every key.
-    if (c.RAND_bytes(out.ptr, out.len) != 1) std.process.abort();
-}
-
 fn randomHook(_: *anyopaque, out: []u8) void {
-    fillRandom(out);
+    backend.fillRandom(out);
 }
 
 pub fn nowMs() i64 {
@@ -1219,7 +1213,7 @@ fn verifySignatureHook(ptr: *anyopaque, version: types.ProtocolVersion, scheme: 
         try ssl.keepPeer(leaf);
     }
     const key = c.X509_get0_pubkey(ssl.peer) orelse return error.DecodeError;
-    certs_mod.verifySignature(key, scheme, version == .tls1_3, message, sig) catch |err| {
+    certs_mod.verifySignature(key, leaf, scheme, version == .tls1_3, message, sig) catch |err| {
         // libcrypto's own reasons would hide which check failed.
         c.ERR_clear_error();
         errors.put(if (err == error.IllegalParameter) c.SSL_R_WRONG_SIGNATURE_TYPE else c.SSL_R_BAD_SIGNATURE);
@@ -1344,7 +1338,7 @@ fn sealTicketHook(ptr: *anyopaque, plaintext: []const u8, out: []u8) ?usize {
     }
     @memcpy(joined[0..@sizeOf(TicketPrefix)], std.mem.asBytes(&prefix));
     @memcpy(joined[@sizeOf(TicketPrefix)..], plaintext);
-    return ssl.session_ctx.ticket_keys.seal(ssl.now(), fillRandom, joined, out);
+    return ssl.session_ctx.ticket_keys.seal(ssl.now(), backend.fillRandom, joined, out);
 }
 
 fn openTicketHook(ptr: *anyopaque, ticket: []const u8, out: []u8) ?usize {
