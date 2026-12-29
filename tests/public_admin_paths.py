@@ -254,6 +254,18 @@ def run_unix(binary, directory, port, other, http2):
             expect(f"validate {prefix}", server.operator("POST", "/admin/routes/validate", body=document)[0], status)
 
 
+def run_cors(binary, directory, port):
+    """A preflight is answered here, unless it carries the operator token."""
+    routes = table(directory, "cors", dict(upstream_port=port))
+    origin = "https://ui.example.test"
+    with Server(binary, directory, "cors", ["--routes-file", str(routes), "--admin-unix", str(directory / "cors.sock"),
+                                            "--cors-origin", origin]) as server:
+        preflight = [f"Origin: {origin}", "Access-Control-Request-Method: POST"]
+        expect("preflight", server.public("OPTIONS", "/admin/login", preflight)[0], 204)
+        status, fields, _ = server.public("OPTIONS", "/admin/login", [*preflight, BEARER])
+        expect("preflight with the operator token", (status, fields.get("x-app")), (403, None))
+
+
 def run_inherited(binary, directory, port, other):
     routes = table(directory, "inherited", dict(upstream_port=port), dict(upstream_port=other, path_prefix="/admin/reports"))
     with Server(binary, directory, "inherited", ["--routes-file", str(routes)], inherited=True) as server:
@@ -314,6 +326,7 @@ def run(binary, http2, http3):
         directory = Path(name)
         jobs = {
             "admin-unix": pool.submit(run_unix, binary, directory, port, other, http2),
+            "CORS": pool.submit(run_cors, binary, directory, port),
             "inherited admin fd": pool.submit(run_inherited, binary, directory, port, other),
             "admin-listen": pool.submit(run_listen, binary, directory, port, http2, http3),
             "no isolated listener": pool.submit(run_shared, binary, directory, port, http2),
