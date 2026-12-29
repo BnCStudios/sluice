@@ -322,7 +322,8 @@ fn write(io: std.Io, dir: std.Io.Dir, name: []const u8, text: []const u8) !void 
 }
 
 /// Reads leaf.pem, inter.pem, root.pem, crl.pem, req.pem and, unless the key
-/// is RSA, key.pem. Fails with the error of the library.
+/// is RSA, key.pem. Fails with the error of the library. The host `client`
+/// stands for any client.
 fn check(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, dir: std.Io.Dir, host: []const u8) !void {
     const read = struct {
         io: std.Io,
@@ -348,11 +349,12 @@ fn check(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, dir: std.
         try key.writePublic(&spki, &pair);
         if (!std.mem.eql(u8, spki.written(), leaf.spki)) return error.KeyMismatch;
     }
+    const is_client = std.mem.eql(u8, host, "client");
     _ = try path.verify(gpa, &leaf, &.{inter}, &anchors, &.{
         .profile = .private,
-        .usage = .server_auth,
+        .usage = if (is_client) .client_auth else .server_auth,
         .now = std.Io.Clock.real.now(io).toSeconds(),
-        .identity = try .parse(host),
+        .identity = if (is_client) null else try .parse(host),
         .crls = &crls,
     });
 }

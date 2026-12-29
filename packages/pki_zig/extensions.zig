@@ -100,10 +100,10 @@ pub const Extensions = struct {
     key_usage: ?KeyUsage = null,
     ext_key_usage: ?struct { server_auth: bool, client_auth: bool, any: bool, critical: bool } = null,
     alternative_names: ?struct { list: names.AlternativeNames, critical: bool } = null,
-    name_constraints: ?names.Constraints = null,
+    name_constraints: ?struct { list: names.Constraints, critical: bool } = null,
     subject_key_id: ?struct { bytes: []const u8, critical: bool } = null,
-    /// `other` tells of an issuer name or serial number. `serial` is an INTEGER.
-    authority_key_id: ?struct { bytes: ?[]const u8, serial: ?[]const u8, other: bool, critical: bool } = null,
+    /// `issuer` is the contents of GeneralNames and `serial` that of an INTEGER.
+    authority_key_id: ?struct { bytes: ?[]const u8, issuer: ?[]const u8, serial: ?[]const u8, critical: bool } = null,
 
     /// `encoded` is the whole SEQUENCE OF Extension.
     pub fn parse(encoded: []const u8) der.Error!Extensions {
@@ -140,10 +140,7 @@ pub const Extensions = struct {
                     self.ext_key_usage = .{ .server_auth = server_auth, .client_auth = client_auth, .any = any, .critical = ext.critical };
                 },
                 Id.subject_alt_name => self.alternative_names = .{ .list = try .parse(ext.value), .critical = ext.critical },
-                Id.name_constraints => {
-                    if (!ext.critical) return error.Malformed; // RFC 5280 section 4.2.1.10
-                    self.name_constraints = try .parse(ext.value);
-                },
+                Id.name_constraints => self.name_constraints = .{ .list = try .parse(ext.value), .critical = ext.critical },
                 Id.subject_key_id => {
                     const bytes = try der.single(ext.value, Tag.octet_string);
                     if (bytes.len == 0) return error.Malformed;
@@ -156,7 +153,7 @@ pub const Extensions = struct {
                     const serial = try r.optional(Tag.primitive(2));
                     try r.finish();
                     if (bytes != null and bytes.?.len == 0) return error.Malformed;
-                    self.authority_key_id = .{ .bytes = bytes, .serial = serial, .other = issuer != null or serial != null, .critical = ext.critical };
+                    self.authority_key_id = .{ .bytes = bytes, .issuer = issuer, .serial = serial, .critical = ext.critical };
                 },
                 7, 10, 33, 36, 54 => self.unhandled = true,
                 else => self.unhandled = self.unhandled or ext.critical,

@@ -154,10 +154,10 @@ fn checkAttributes(contents: []const u8) der.Error!void {
     while (!list.isEmpty()) {
         var attribute = try list.enter(Tag.sequence);
         _ = try attribute.oid();
-        var values = try attribute.enter(Tag.set);
+        const values = try attribute.take(Tag.set);
         try attribute.finish();
-        if (values.isEmpty()) return error.Malformed;
-        while (!values.isEmpty()) _ = try values.next();
+        if (values.len == 0) return error.Malformed;
+        try der.checkAll(values);
     }
 }
 
@@ -330,14 +330,25 @@ test "scalars out of range and public keys of another pair are refused" {
     }
 }
 
+/// An attribute whose value is `depth` sequences inside each other.
+fn nested(comptime depth: u8) []const u8 {
+    var value: []const u8 = "";
+    for (0..depth) |_| value = "\x30" ++ [_]u8{value.len} ++ value;
+    return "\x30" ++ [_]u8{value.len + 7} ++ "\x06\x03\x2a\x03\x04\x31" ++ [_]u8{value.len} ++ value;
+}
+
 test "attributes of a private key are optional and well-formed" {
     const head = "\x02\x01\x00\x30\x05\x06\x03" ++ oid.ed25519 ++ "\x04\x22\x04\x20" ++ @as([32]u8, @splat(7));
     const good = "\x30\x09\x06\x03\x2a\x03\x04\x31\x02\x05\x00";
     for ([_]struct { []const u8, bool }{
-        .{ "", true },                                          .{ good, true },
-        .{ "\xff", false },                                     .{ "\x05\x00", false },
-        .{ "\x30\x05\x06\x03\x2a\x03\x04", false },             .{ "\x30\x07\x06\x03\x2a\x03\x04\x31\x00", false },
+        .{ "", true },                                                  .{ good, true },
+        .{ "\xff", false },                                             .{ "\x05\x00", false },
+        .{ "\x30\x05\x06\x03\x2a\x03\x04", false },                     .{ "\x30\x07\x06\x03\x2a\x03\x04\x31\x00", false },
         .{ "\x30\x08\x06\x03\x2a\x03\x04\x31\x01\x05", false },
+        // A value that holds others, whole and with a damaged one.
+                .{ "\x30\x0b\x06\x03\x2a\x03\x04\x31\x04\x30\x02\x05\x00", true },
+        .{ "\x30\x0a\x06\x03\x2a\x03\x04\x31\x03\x30\x01\xff", false }, .{ comptime nested(15), true },
+        .{ comptime nested(16), false },
     }) |case| {
         var buffer: [128]u8 = undefined;
         var w: der.Writer = .init(&buffer);

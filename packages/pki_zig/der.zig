@@ -157,6 +157,26 @@ pub fn isOid(value: []const u8) bool {
     return first;
 }
 
+/// Checks elements that are not used, with everything inside them. Refuses what
+/// is nested more than 16 deep.
+pub fn checkAll(contents: []const u8) Error!void {
+    var open: [16]Reader = undefined;
+    open[0] = .init(contents);
+    var depth: usize = 1;
+    while (depth > 0) {
+        const r = &open[depth - 1];
+        if (r.isEmpty()) {
+            depth -= 1;
+            continue;
+        }
+        const element = try r.next();
+        if (element.tag & 0x20 == 0) continue;
+        if (depth == open.len) return error.Malformed;
+        open[depth] = .init(element.value);
+        depth += 1;
+    }
+}
+
 /// Contents of an element that must be all there is.
 pub fn single(bytes: []const u8, tag: u8) Error![]const u8 {
     var r: Reader = .init(bytes);

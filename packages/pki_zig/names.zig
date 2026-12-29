@@ -202,6 +202,9 @@ pub const ConstraintError = error{ NameConstraintViolation, UnsupportedNameConst
 pub const Constraints = struct {
     permitted: []const u8,
     excluded: []const u8,
+    /// A DNS constraint starts with a dot, which RFC 5280 has for URIs only.
+    /// No path accepts it.
+    leading_dot: bool = false,
 
     pub fn parse(value: []const u8) der.Error!Constraints {
         var r: der.Reader = .init(try der.single(value, Tag.sequence));
@@ -209,7 +212,7 @@ pub const Constraints = struct {
         const excluded = try r.optional(Tag.constructed(1));
         try r.finish();
         if (permitted == null and excluded == null) return error.Malformed;
-        const self: Constraints = .{ .permitted = permitted orelse "", .excluded = excluded orelse "" };
+        var self: Constraints = .{ .permitted = permitted orelse "", .excluded = excluded orelse "" };
         for ([_]?[]const u8{ permitted, excluded }) |present| {
             const subtrees = present orelse continue;
             if (subtrees.len == 0) return error.Malformed;
@@ -217,8 +220,9 @@ pub const Constraints = struct {
             while (try it.read(GeneralName.read)) |base| switch (base) {
                 .dns => |name| {
                     if (name.len == 0) continue; // Every name.
-                    // A leading dot is for URI constraints only.
-                    if (!isDnsName(name, .{ .underscore = true })) return error.Malformed;
+                    const dot = name[0] == '.';
+                    self.leading_dot = self.leading_dot or dot;
+                    if (!isDnsName(name[@intFromBool(dot)..], .{ .underscore = true })) return error.Malformed;
                 },
                 .ip => |bytes| if (!isPrefixMask(bytes[bytes.len / 2 ..])) return error.Malformed,
                 else => {},
@@ -407,7 +411,8 @@ test "DNS constraints cover a name and everything below it" {
     inline for (.{ "bad.example.com", "a.bad.example.com", "*.bad.example.com", "*.example.com" }) |name|
         try testing.expectError(error.NameConstraintViolation, allows(excluded, dnsEntry(name)));
     try testing.expectError(error.NameConstraintViolation, allows(try constraints("", comptime sequence(dnsEntry(""))), dnsEntry("example.com")));
-    try testing.expectError(error.Malformed, constraints(comptime sequence(dnsEntry(".example.com")), ""));
+    try testing.expect((try constraints(comptime sequence(dnsEntry(".example.com")), "")).leading_dot);
+    try testing.expectError(error.Malformed, constraints(comptime sequence(dnsEntry("..example.com")), ""));
 }
 
 test "IP constraints compare the masked bits of the same address family" {

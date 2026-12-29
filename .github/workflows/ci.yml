@@ -886,4 +886,10 @@ jobs:
 
       - name: Compare with the PKI on AWS-LC (ReleaseSafe)
         if: runner.os == 'Linux'
-        run: zig build test-pki-compare -Dprofile=tls -Dtls-backend=aws-lc -Doptimize=ReleaseSafe --summary all
+        run: zig build test-pki-compare -Dprofile=tls -Dtls-backend=aws-lc -Dcrypto-backend=aws-lc -Doptimize=ReleaseSafe --summary all
+
+      - name: Load server chains with each cryptography backend (ReleaseSafe)
+        run: |
+          for backend in aws-lc zig; do
+            zig build test-pki -Dprofile=tls -Dtls-backend=zig -Dcrypto-backend=$backend -Doptimize=ReleaseSafe --summary all
+          done

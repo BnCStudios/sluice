@@ -473,8 +473,10 @@ build.
 - It has no RSA or P-521 private key operations. A server or client with such a
   key gets an error when it loads the key. RSA signatures of the other side are
   verified; P-521 ones are not, and are not offered.
-- `libcrypto` is still linked. It reads and writes certificates and keys, builds
-  and checks certificate chains, and issues certificates.
+- `libcrypto` is still linked. It reads and writes private keys, issues
+  certificates, and checks the certificates of clients and upstream servers in
+  the handshake. Which server certificates are accepted is decided in Zig, more
+  strictly; see [the list](#certificates-in-zig-experimental).
 - The HTTP/3 layer's random callback still uses `RAND_bytes`. The QUIC engine
   calls it to choose the packet number it skips; no key comes from it.
 - AES-GCM and QUIC header protection pick their code at run time: VAES with
@@ -504,9 +506,9 @@ times.
 ### Certificates in Zig (experimental)
 
 [`packages/pki_zig`](packages/pki_zig) reads, makes and validates X.509
-certificates without C. **It is experimental and has not been audited.** Nothing
-in Sluice uses it: every profile still handles certificates with AWS-LC. A
-program can import it as the `pki_zig` module of this package.
+certificates without C. **It is experimental and has not been audited.** By
+default Sluice does not use it. A program can import it as the `pki_zig` module
+of this package.
 
 - Keys: ECDSA P-256 and P-384 and Ed25519 for signing, and RSA of 2048 to 8192
   bits for verification only. Private keys are PKCS#8 or SEC 1; encrypted ones
@@ -520,6 +522,44 @@ program can import it as the `pki_zig` module of this package.
   refused. Without a list a certificate counts as not revoked unless
   `.revocation = .required`. Nothing is fetched: no OCSP and no CRL download.
 - SHA-1, P-521, RSA-PSS keys, ML-DSA and policy processing are not supported.
+
+`-Dcrypto-backend=zig` uses it for the server certificates and client CAs of
+`--mtls-provisioned-dir`, for certificates from ACME, and for those that a
+program installs for a host name. Files given with `--cert-dir` or `--mtls-dir`
+are loaded by `libcrypto` as before. A server chain that `aws-lc` accepts is
+refused if
+
+- the server certificate has no extended key usage (`CertExtendedKeyUsageMissing`),
+  or a critical one or `anyExtendedKeyUsage` (`CertExtendedKeyUsageForm`);
+- it is a CA certificate, such as a self-signed one with `CA:TRUE`
+  (`CertLeafIsCertificateAuthority`), or any but the root has serial number 0
+  (`CertSerialNumberZero`);
+- its subjectAltName is critical although there is a subject, or has a DNS entry
+  that is no host name, like `*.test` (`CertAlternativeNameForm`). With only a
+  common name it loads, but covers no host (`CertHostMismatch`);
+- a root in the file has an extended key usage (`CertExtendedKeyUsageForm`).
+  Leave the root out of the file;
+- an authority key identifier is empty, or has only one of issuer and serial
+  number (`CertKeyIdentifierForm`). With both, as easy-rsa writes them, they
+  have to be those of the certificate that issued this one. A server certificate
+  with the name and key of its own CA states another serial number than its own,
+  so it needs that CA in the file;
+- a name constraint starts with a dot (`CertNameConstraintForm`), or is of
+  another kind than DNS and IP and meets a name of that kind
+  (`CertNameConstraintUnsupported`);
+- certificate policies are critical, or there are policy constraints
+  (`CertCriticalExtension`);
+- it is signed with SHA-1 or with ECDSA and SHA-512 (`CertSignatureUnsupported`),
+  or has an RSA key below 2048 or above 8192 bits, an RSA-PSS key or a P-521 key
+  (`CertKeyUnsupported`);
+- a certificate is of version 1, is not strict DER or is longer than 64 KiB
+  (`CertLoadFailed`, `CertChainMalformed`);
+- an issuer is spelled differently from the subject it names, also in case or
+  string type (`CertChainBroken`);
+- there are more than 16 intermediates (`CertChainTooLong`).
+
+CAs without a subject key identifier, and basic or name constraints that are not
+critical, are accepted and applied in full.
 
 It is tested with [x509-limbo](https://x509-limbo.com), including BetterTLS.
 [`limbo_expectations.txt`](packages/pki_zig/limbo_expectations.txt) lists each

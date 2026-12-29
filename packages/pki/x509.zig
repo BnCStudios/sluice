@@ -7,6 +7,8 @@ const assert = std.debug.assert;
 const build_options = @import("build_options");
 
 pub const c = if (build_options.enable_tls) @import("pki_c") else struct {};
+/// With `-Dcrypto-backend=zig` this decides about server identities.
+const zig_identity = if (build_options.zig_crypto) @import("zig_identity.zig") else void;
 
 pub const LeafUsage = enum(u8) {
     server_auth,
@@ -631,27 +633,77 @@ fn prepareServerIdentity(ca_pem: ?[]const u8, chain_pem: []const u8, key_pem: []
     const ctx = c.SSL_CTX_new(c.TLS_method()) orelse return error.SslCtxInitFailed;
     errdefer c.SSL_CTX_free(ctx);
 
+    const anchors_sha256 = if (ca_pem) |pem| try installAnchors(ctx, pem, now_epoch) else null;
+    const leaf = try installChain(ctx, chain_pem, now_epoch);
+    defer c.X509_free(leaf);
+
+    const pkey = try decodePrivateKey(key_pem);
+    defer c.EVP_PKEY_free(pkey);
+    if (c.X509_check_private_key(leaf, pkey) != 1) return error.KeyCertMismatch;
+    if (c.SSL_CTX_use_PrivateKey(ctx, pkey) != 1) return error.KeyLoadFailed;
+    if (ca_pem != null) c.SSL_CTX_set_verify(ctx, c.SSL_VERIFY_PEER | c.SSL_VERIFY_FAIL_IF_NO_PEER_CERT, null);
+    return .{
+        .ctx = ctx,
+        .leaf_sha256 = try computeCertSha256(leaf),
+        .client_ca_sha256 = anchors_sha256 orelse @splat(0),
+    };
+}
+
+/// Adds the trust anchors for clients to `ctx` and returns the SHA-256 over them.
+fn installAnchors(ctx: *c.SSL_CTX, anchor_pem: []const u8, now_epoch: i64) ![32]u8 {
     var anchors_sha256 = std.crypto.hash.sha2.Sha256.init(.{});
-    if (ca_pem) |anchor_pem| {
-        const store = c.SSL_CTX_get_cert_store(ctx) orelse return error.StoreInitFailed;
-        var anchors: PemCertificates = .{ .blocks = .{ .rest = anchor_pem } };
-        var anchor_count: usize = 0;
-        while (try anchors.next(if (anchor_count == 0) error.CaLoadFailed else error.CaBundleMalformed)) |anchor| : (anchor_count += 1) {
+    const store = c.SSL_CTX_get_cert_store(ctx) orelse return error.StoreInitFailed;
+    if (build_options.zig_crypto) {
+        var arena: std.heap.ArenaAllocator = .init(std.heap.c_allocator);
+        defer arena.deinit();
+        for (try zig_identity.readAnchors(arena.allocator(), anchor_pem, now_epoch)) |*checked| {
+            const anchor = decodeChecked(checked.der) orelse return error.CaLoadFailed;
             defer c.X509_free(anchor);
-            if (!isValidAt(anchor, now_epoch)) return error.CaNotCurrentlyValid;
-            if (!isCertificateAuthority(anchor)) return error.CaNotCertificateAuthority;
-            try hashCertDer(&anchors_sha256, anchor);
+            anchors_sha256.update(checked.der);
             if (c.X509_STORE_add_cert(store, anchor) != 1) return error.CaLoadFailed;
         }
-        if (anchor_count == 0) return error.CaLoadFailed;
-        // Listener contexts share this store, so TCP and QUIC both verify clients
-        // against the configured anchors themselves, not only self-signed roots.
         if (c.X509_STORE_set_flags(store, c.X509_V_FLAG_PARTIAL_CHAIN) != 1) return error.StoreInitFailed;
+        return anchors_sha256.finalResult();
     }
+    var anchors: PemCertificates = .{ .blocks = .{ .rest = anchor_pem } };
+    var anchor_count: usize = 0;
+    while (try anchors.next(if (anchor_count == 0) error.CaLoadFailed else error.CaBundleMalformed)) |anchor| : (anchor_count += 1) {
+        defer c.X509_free(anchor);
+        if (!isValidAt(anchor, now_epoch)) return error.CaNotCurrentlyValid;
+        if (!isCertificateAuthority(anchor)) return error.CaNotCertificateAuthority;
+        try hashCertDer(&anchors_sha256, anchor);
+        if (c.X509_STORE_add_cert(store, anchor) != 1) return error.CaLoadFailed;
+    }
+    if (anchor_count == 0) return error.CaLoadFailed;
+    // Listener contexts share this store, so TCP and QUIC both verify clients
+    // against the configured anchors themselves, not only self-signed roots.
+    if (c.X509_STORE_set_flags(store, c.X509_V_FLAG_PARTIAL_CHAIN) != 1) return error.StoreInitFailed;
+    return anchors_sha256.finalResult();
+}
 
+/// Adds the server certificate and its issuers to `ctx` once they are found
+/// valid. Returns the server certificate, owned by the caller.
+fn installChain(ctx: *c.SSL_CTX, chain_pem: []const u8, now_epoch: i64) !*c.X509 {
+    if (build_options.zig_crypto) {
+        var arena: std.heap.ArenaAllocator = .init(std.heap.c_allocator);
+        defer arena.deinit();
+        const checked = try zig_identity.readChain(arena.allocator(), chain_pem, now_epoch);
+        const leaf = decodeChecked(checked[0].der) orelse return error.CertLoadFailed;
+        errdefer c.X509_free(leaf);
+        if (c.SSL_CTX_use_certificate(ctx, leaf) != 1) return error.CertLoadFailed;
+        for (checked[1..]) |*cert| {
+            const issuer = decodeChecked(cert.der) orelse return error.CertChainMalformed;
+            // The context owns the issuer unless this fails.
+            if (c.SSL_CTX_add_extra_chain_cert(ctx, issuer) != 1) {
+                c.X509_free(issuer);
+                return error.CertLoadFailed;
+            }
+        }
+        return leaf;
+    }
     var chain: PemCertificates = .{ .blocks = .{ .rest = chain_pem } };
     const leaf = (try chain.next(error.CertLoadFailed)) orelse return error.CertLoadFailed;
-    defer c.X509_free(leaf);
+    errdefer c.X509_free(leaf);
     if (!isValidAt(leaf, now_epoch)) return error.CertNotCurrentlyValid;
     if (c.X509_get_extension_flags(leaf) & c.EXFLAG_CRITICAL != 0) return error.CertCriticalExtension;
     if (c.X509_get_extension_flags(leaf) & c.EXFLAG_INVALID != 0 or
@@ -694,17 +746,17 @@ fn prepareServerIdentity(ca_pem: ?[]const u8, chain_pem: []const u8, key_pem: []
     if (held_issuer) |terminus| {
         try verifyChainAgainstAnchor(leaf, untrusted, terminus, now_epoch);
     }
+    return leaf;
+}
 
-    const pkey = try decodePrivateKey(key_pem);
-    defer c.EVP_PKEY_free(pkey);
-    if (c.X509_check_private_key(leaf, pkey) != 1) return error.KeyCertMismatch;
-    if (c.SSL_CTX_use_PrivateKey(ctx, pkey) != 1) return error.KeyLoadFailed;
-    if (ca_pem != null) c.SSL_CTX_set_verify(ctx, c.SSL_VERIFY_PEER | c.SSL_VERIFY_FAIL_IF_NO_PEER_CERT, null);
-    return .{
-        .ctx = ctx,
-        .leaf_sha256 = try computeCertSha256(leaf),
-        .client_ca_sha256 = anchors_sha256.finalResult(),
-    };
+/// A certificate that `zig_identity.zig` accepted, as libcrypto's own object.
+fn decodeChecked(der: []const u8) ?*c.X509 {
+    var cursor: [*c]const u8 = der.ptr;
+    const length = std.math.cast(c_long, der.len) orelse return null;
+    const cert = c.d2i_X509(null, &cursor, length) orelse return null;
+    if (@intFromPtr(cursor) == @intFromPtr(der.ptr) + der.len) return cert;
+    c.X509_free(cert);
+    return null;
 }
 
 /// Releases an identity context from `initMtlsServerIdentity`. Listener
@@ -749,6 +801,13 @@ pub fn serverCredentialsValidAt(ctx_raw: *anyopaque, now_epoch: i64) error{ Cryp
 pub fn serverIdentityCoversHost(identity: *anyopaque, host: []const u8) error{ CryptoDisabled, CertLoadFailed, InvalidHost }!bool {
     if (!build_options.enable_tls) return error.CryptoDisabled;
     const leaf = c.SSL_CTX_get0_certificate(@ptrCast(@alignCast(identity))) orelse return error.CertLoadFailed;
+    if (build_options.zig_crypto) {
+        var der: [*c]u8 = null;
+        const length = c.i2d_X509(leaf, &der);
+        if (length <= 0 or der == null) return error.CertLoadFailed;
+        defer c.OPENSSL_free(der);
+        return zig_identity.coversHost(der[0..@intCast(length)], host);
+    }
     if (!std.mem.startsWith(u8, host, "*.")) return checkHost(leaf, host);
     if (!hasMatchingWildcardDnsSan(leaf, host)) return false;
     var probe_buf: [probe_host_bytes_max]u8 = undefined;
@@ -2030,7 +2089,8 @@ test "initServerIdentity rejects issuer name constraints violations and unhandle
         _ = c.X509_set_issuer_name(ca_cert, ca_name);
         try addExt(ca_cert, ca_cert, c.NID_basic_constraints, "critical,CA:TRUE");
         try addExt(ca_cert, ca_cert, c.NID_key_usage, "critical,keyCertSign,cRLSign");
-        try addExt(ca_cert, ca_cert, c.NID_name_constraints, "critical,permitted;DNS:.allowed.test");
+        // The leading dot is a form of its own, see the test of the two backends.
+        try addExt(ca_cert, ca_cert, c.NID_name_constraints, "critical,permitted;DNS:" ++ (if (build_options.zig_crypto) "" else ".") ++ "allowed.test");
         if (c.X509_sign(ca_cert, ca_pkey, c.EVP_sha256()) == 0) return error.SignFailed;
         break :blk .{ .cert = ca_cert, .pkey = ca_pkey };
     };
@@ -2079,4 +2139,310 @@ test "initServerIdentity rejects issuer name constraints violations and unhandle
         error.CertCriticalExtension,
         initServerIdentity(try exportCertPem(crit_cert, &pem_a), try exportKeyPem(crit_pkey, &key_buf), now),
     );
+}
+
+/// Changes one extension of a test certificate. Without a value it is left out.
+const Change = struct { nid: c_int = 0, value: ?[*:0]const u8 = null };
+
+const TestCertificate = struct {
+    name: [*:0]const u8,
+    is_ca: bool = false,
+    change: Change = .{},
+    usage: [*:0]const u8 = "serverAuth",
+    authority: ?[*:0]const u8 = null,
+    serial: c_long = 5,
+    version: c_long = 2,
+    digest: enum { sha1, sha256, sha512 } = .sha256,
+    rsa_bits: ?c_uint = null,
+    issuer_name: ?[*:0]const u8 = null,
+    /// Whose key it has, if not one of its own.
+    key_of: ?*const KeyCertPair = null,
+
+    fn issue(self: *const TestCertificate, issuer: ?*const KeyCertPair) !KeyCertPair {
+        const pkey = if (self.key_of) |other| blk: {
+            if (c.EVP_PKEY_up_ref(other.pkey) != 1) return error.KeyGenFailed;
+            break :blk other.pkey;
+        } else if (self.rsa_bits) |bits| try generateRsaKey(bits) else try generateEcP256Key();
+        errdefer c.EVP_PKEY_free(pkey);
+        const cert = c.X509_new() orelse return error.CertGenFailed;
+        errdefer c.X509_free(cert);
+        if (c.X509_set_version(cert, self.version) != 1) return error.CertGenFailed;
+        if (c.ASN1_INTEGER_set(c.X509_get_serialNumber(cert), self.serial) != 1) return error.CertGenFailed;
+        _ = c.X509_gmtime_adj(c.X509_getm_notBefore(cert), -60);
+        _ = c.X509_gmtime_adj(c.X509_getm_notAfter(cert), 3600);
+        if (c.X509_set_pubkey(cert, pkey) != 1) return error.CertGenFailed;
+        if (self.issuer_name) |name| {
+            try setCommonName(cert, name);
+            if (c.X509_set_issuer_name(cert, c.X509_get_subject_name(cert)) != 1) return error.CertGenFailed;
+            const empty = c.X509_NAME_new() orelse return error.CertGenFailed;
+            defer c.X509_NAME_free(empty);
+            if (c.X509_set_subject_name(cert, empty) != 1) return error.CertGenFailed;
+        }
+        try setCommonName(cert, self.name);
+        const issuer_cert = if (issuer) |pair| pair.cert else cert;
+        if (self.issuer_name == null and c.X509_set_issuer_name(cert, c.X509_get_subject_name(issuer_cert)) != 1) return error.CertGenFailed;
+
+        const extensions = [_]Change{
+            .{ .nid = c.NID_basic_constraints, .value = if (self.is_ca) "critical,CA:TRUE" else "critical,CA:FALSE" },
+            .{ .nid = c.NID_key_usage, .value = if (self.is_ca) "critical,keyCertSign,cRLSign" else "critical,digitalSignature" },
+            .{ .nid = c.NID_subject_key_identifier, .value = "hash" },
+            .{ .nid = c.NID_ext_key_usage, .value = if (self.is_ca) null else self.usage },
+            .{ .nid = c.NID_subject_alt_name, .value = if (self.is_ca) null else "DNS:a.test" },
+            .{ .nid = c.NID_authority_key_identifier, .value = self.authority },
+        };
+        if (self.version == 2) {
+            var changed = self.change.nid == 0;
+            for (extensions) |standard| {
+                const extension = if (standard.nid == self.change.nid) self.change else standard;
+                changed = changed or standard.nid == self.change.nid;
+                if (extension.value) |value| try addExt(cert, issuer_cert, extension.nid, value);
+            }
+            if (!changed) try addExt(cert, issuer_cert, self.change.nid, self.change.value.?);
+        }
+        const digest = switch (self.digest) {
+            .sha1 => c.EVP_sha1(),
+            .sha256 => c.EVP_sha256(),
+            .sha512 => c.EVP_sha512(),
+        };
+        if (c.X509_sign(cert, if (issuer) |pair| pair.pkey else pkey, digest) == 0) return error.CertSignFailed;
+        return .{ .pkey = pkey, .cert = cert };
+    }
+};
+
+fn generateRsaKey(bits: c_uint) !*c.EVP_PKEY {
+    const ctx = c.EVP_PKEY_CTX_new_id(c.EVP_PKEY_RSA, null) orelse return error.KeyGenFailed;
+    defer c.EVP_PKEY_CTX_free(ctx);
+    var pkey: ?*c.EVP_PKEY = null;
+    if (c.EVP_PKEY_keygen_init(ctx) != 1 or c.EVP_PKEY_CTX_set_rsa_keygen_bits(ctx, @intCast(bits)) != 1 or
+        c.EVP_PKEY_keygen(ctx, &pkey) != 1) return error.KeyGenFailed;
+    return pkey orelse error.KeyGenFailed;
+}
+
+/// Loads `pairs`, the server certificate first, as a provisioned identity.
+fn loadChain(pairs: []const KeyCertPair, now: i64) !ServerIdentity {
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(std.testing.allocator);
+    for (pairs) |pair| {
+        var buffer: [4096]u8 = undefined;
+        try text.appendSlice(std.testing.allocator, try exportCertPem(pair.cert, &buffer));
+    }
+    var key: [4096]u8 = undefined;
+    defer std.crypto.secureZero(u8, &key);
+    return initServerIdentity(text.items, try exportKeyPem(pairs[0].pkey, &key), now);
+}
+
+fn expectLoad(wanted: ?anyerror, pairs: []const KeyCertPair, now: i64) !void {
+    if (loadChain(pairs, now)) |loaded| {
+        var identity = loaded;
+        identity.deinit();
+        try std.testing.expectEqual(wanted, null);
+    } else |err| try std.testing.expectEqual(wanted, @as(?anyerror, err));
+    try std.testing.expectEqual(@as(u32, 0), c.ERR_peek_error());
+}
+
+// Every entry of the list in the README is here: what AWS-LC takes and the Zig
+// PKI refuses, and with which name.
+test "what the two cryptography backends make of a server chain" {
+    if (!build_options.enable_tls) return;
+    const Case = struct {
+        name: []const u8,
+        leaf: TestCertificate = .{ .name = "a.test" },
+        ca: TestCertificate = .{ .name = "root", .is_ca = true },
+        aws_lc: ?anyerror = null,
+        zig: ?anyerror = null,
+
+        fn end(name: []const u8, change: Change, zig: ?anyerror) @This() {
+            return .{ .name = name, .leaf = .{ .name = "a.test", .change = change }, .zig = zig };
+        }
+
+        fn root(name: []const u8, change: Change, zig: ?anyerror) @This() {
+            return .{ .name = name, .ca = .{ .name = "root", .is_ca = true, .change = change }, .zig = zig };
+        }
+    };
+    const eku = c.NID_ext_key_usage;
+    const san = c.NID_subject_alt_name;
+    const basic = c.NID_basic_constraints;
+    const limits = c.NID_name_constraints;
+    const authority = c.NID_authority_key_identifier;
+    const cases = [_]Case{
+        .{ .name = "nothing changed" },
+        .end("no extended key usage", .{ .nid = eku }, error.CertExtendedKeyUsageMissing),
+        .end("critical extended key usage", .{ .nid = eku, .value = "critical,serverAuth" }, error.CertExtendedKeyUsageForm),
+        .end("any extended key usage", .{ .nid = eku, .value = "serverAuth,anyExtendedKeyUsage" }, error.CertExtendedKeyUsageForm),
+        .end("only a common name", .{ .nid = san }, null),
+        .end("critical alternative name", .{ .nid = san, .value = "critical,DNS:a.test" }, error.CertAlternativeNameForm),
+        .end("no host name", .{ .nid = san, .value = "DNS:a test" }, error.CertAlternativeNameForm),
+        .end("wildcard above one label", .{ .nid = san, .value = "DNS:*.test" }, error.CertAlternativeNameForm),
+        .{
+            .name = "no digital signature",
+            .leaf = .{ .name = "a.test", .change = .{ .nid = c.NID_key_usage, .value = "critical,keyEncipherment" } },
+            .aws_lc = error.CertLoadFailed,
+            .zig = error.CertServerPurpose,
+        },
+        .end("CA as server", .{ .nid = basic, .value = "critical,CA:TRUE" }, error.CertLeafIsCertificateAuthority),
+        .{
+            .name = "critical key identifier",
+            .leaf = .{ .name = "a.test", .change = .{ .nid = c.NID_subject_key_identifier, .value = "critical,hash" } },
+            .aws_lc = error.CertCriticalExtension,
+            .zig = error.CertKeyIdentifierForm,
+        },
+        .end("critical policies", .{ .nid = c.NID_certificate_policies, .value = "critical,DER:30:07:30:05:06:03:2a:03:04" }, error.CertCriticalExtension),
+        .end("only issuer and serial number of the CA", .{ .nid = authority, .value = "issuer:always" }, null),
+        .end("only the serial number of the CA", .{ .nid = authority, .value = "DER:30:03:82:01:05" }, error.CertKeyIdentifierForm),
+        .{
+            .name = "issuer of another CA",
+            .leaf = .{ .name = "a.test", .authority = "DER:30:15:a1:10:a4:0e:30:0c:31:0a:30:08:06:03:55:04:03:0c:01:78:82:01:05" },
+            .aws_lc = error.CertChainBroken,
+            .zig = error.CertChainBroken,
+        },
+        .{ .name = "serial number zero", .leaf = .{ .name = "a.test", .serial = 0 }, .zig = error.CertSerialNumberZero },
+        .{ .name = "SHA-1", .leaf = .{ .name = "a.test", .digest = .sha1 }, .zig = error.CertSignatureUnsupported },
+        .{ .name = "ECDSA with SHA-512", .leaf = .{ .name = "a.test", .digest = .sha512 }, .zig = error.CertSignatureUnsupported },
+        .{ .name = "version 1", .leaf = .{ .name = "a.test", .version = 0 }, .zig = error.CertLoadFailed },
+        .{ .name = "issuer in capitals", .leaf = .{ .name = "a.test", .issuer_name = "ROOT" }, .zig = error.CertChainBroken },
+        .root("extended key usage in a root", .{ .nid = eku, .value = "serverAuth" }, error.CertExtendedKeyUsageForm),
+        .root("policy constraints", .{ .nid = c.NID_policy_constraints, .value = "critical,DER:30:03:80:01:03" }, error.CertCriticalExtension),
+        .root("root that names itself", .{ .nid = authority, .value = "keyid:always,issuer:always" }, null),
+        .root("root with only its serial number", .{ .nid = authority, .value = "DER:30:03:82:01:05" }, error.CertKeyIdentifierForm),
+        .{
+            .name = "constraint with a leading dot",
+            .ca = .{ .name = "root", .is_ca = true, .change = .{ .nid = limits, .value = "critical,permitted;DNS:.a.test" } },
+            .leaf = .{ .name = "b.a.test", .change = .{ .nid = san, .value = "DNS:b.a.test" } },
+            .zig = error.CertNameConstraintForm,
+        },
+        .{
+            .name = "constraint on a kind that is not applied",
+            .ca = .{ .name = "root", .is_ca = true, .change = .{ .nid = limits, .value = "critical,excluded;URI:b.test" } },
+            .leaf = .{ .name = "a.test", .change = .{ .nid = san, .value = "DNS:a.test,URI:https://a.test/" } },
+            .zig = error.CertNameConstraintUnsupported,
+        },
+        .root("such a constraint without such a name", .{ .nid = limits, .value = "critical,excluded;URI:b.test" }, null),
+        .{ .name = "RSA CA", .ca = .{ .name = "root", .is_ca = true, .rsa_bits = 2048 } },
+        .{ .name = "weak RSA CA", .ca = .{ .name = "root", .is_ca = true, .rsa_bits = 1024 }, .zig = error.CertKeyUnsupported },
+        // As CAs of one's own often are.
+        .root("CA without a key identifier", .{ .nid = c.NID_subject_key_identifier }, null),
+        .root("basic constraints not critical", .{ .nid = basic, .value = "CA:TRUE" }, null),
+        .root("name constraints not critical", .{ .nid = limits, .value = "permitted;DNS:a.test" }, null),
+        // Not critical, and in force all the same.
+        .{
+            .name = "CA:FALSE not critical",
+            .ca = .{ .name = "root", .is_ca = true, .change = .{ .nid = basic, .value = "CA:FALSE" } },
+            .aws_lc = error.CertChainIssuerNotCa,
+            .zig = error.CertChainIssuerNotCa,
+        },
+        .{
+            .name = "forbidden name, not critical",
+            .ca = .{ .name = "root", .is_ca = true, .change = .{ .nid = limits, .value = "excluded;DNS:a.test" } },
+            .aws_lc = error.CertNameConstraint,
+            .zig = error.CertNameConstraint,
+        },
+    };
+    const now = std.Io.Clock.real.now(std.testing.io).toSeconds();
+    var wrong: usize = 0;
+    for (cases) |case| {
+        errdefer std.debug.print("case: {s}\n", .{case.name});
+        var ca = try case.ca.issue(null);
+        defer ca.deinit();
+        var leaf = try case.leaf.issue(&ca);
+        defer leaf.deinit();
+        expectLoad(if (build_options.zig_crypto) case.zig else case.aws_lc, &.{ leaf, ca }, now) catch {
+            std.debug.print("case: {s}\n", .{case.name});
+            wrong += 1;
+        };
+    }
+    try std.testing.expectEqual(0, wrong);
+
+    // Loads with both, but a common name says nothing about hosts to the Zig PKI.
+    {
+        var unnamed = try (TestCertificate{ .name = "a.test", .change = .{ .nid = san } }).issue(null);
+        defer unnamed.deinit();
+        var identity = try loadChain(&.{unnamed}, now);
+        defer identity.deinit();
+        try std.testing.expectEqual(!build_options.zig_crypto, try serverIdentityCoversHost(identity.ctx, "a.test"));
+    }
+
+    // The last second of the period no longer counts.
+    {
+        var alone = try (TestCertificate{ .name = "a.test" }).issue(null);
+        defer alone.deinit();
+        const end = try extractCertNotAfterEpoch(alone.cert);
+        try expectLoad(null, &.{alone}, end - 1);
+        try expectLoad(error.CertNotCurrentlyValid, &.{alone}, end);
+    }
+
+    // A server certificate with the name and key of its own CA. Alone, it looks
+    // like a root, and then the issuer it states has to be itself.
+    for ([_]?[*:0]const u8{ null, "keyid:always", "keyid:always,issuer:always" }, 0..) |stated, i| {
+        var ca = try (TestCertificate{ .name = "root", .is_ca = true }).issue(null);
+        defer ca.deinit();
+        var leaf = try (TestCertificate{ .name = "root", .authority = stated, .key_of = &ca, .serial = 6 }).issue(&ca);
+        defer leaf.deinit();
+        try expectLoad(null, &.{ leaf, ca }, now);
+        try expectLoad(if (build_options.zig_crypto and i == 2) error.CertKeyIdentifierForm else null, &.{leaf}, now);
+    }
+
+    // Longer chains: leaf, intermediate and a root with a path length, and
+    // more CAs than a path may have.
+    for ([_][2][*:0]const u8{ .{ "critical,CA:TRUE,pathlen:0", "critical,CA:TRUE" }, .{ "critical,CA:TRUE", "CA:TRUE,pathlen:0" } }) |basics| {
+        const change = struct {
+            fn of(value: [*:0]const u8) Change {
+                return .{ .nid = basic, .value = value };
+            }
+        }.of;
+        var chain: [4]KeyCertPair = undefined;
+        chain[3] = try (TestCertificate{ .name = "root", .is_ca = true, .change = change(basics[0]) }).issue(null);
+        defer chain[3].deinit();
+        chain[2] = try (TestCertificate{ .name = "middle", .is_ca = true, .change = change(basics[1]) }).issue(&chain[3]);
+        defer chain[2].deinit();
+        chain[1] = try (TestCertificate{ .name = "lower", .is_ca = true }).issue(&chain[2]);
+        defer chain[1].deinit();
+        chain[0] = try (TestCertificate{ .name = "a.test" }).issue(&chain[1]);
+        defer chain[0].deinit();
+        try expectLoad(error.CertChainPathLength, &chain, now);
+    }
+    var long: [19]KeyCertPair = undefined;
+    var made: usize = 0;
+    defer for (long[long.len - made ..]) |*pair| pair.deinit();
+    while (made < long.len) : (made += 1) {
+        const i = long.len - 1 - made;
+        const name = [_:0]u8{ 'C', 'A', 'a' + @as(u8, @intCast(i)) };
+        const spec: TestCertificate = if (i == 0) .{ .name = "a.test" } else .{ .name = &name, .is_ca = true };
+        long[i] = try spec.issue(if (made == 0) null else &long[i + 1]);
+    }
+    try expectLoad(if (build_options.zig_crypto) error.CertChainTooLong else null, &long, now);
+}
+
+// The extensions of x509-types in easy-rsa 3.2.1: every certificate states
+// issuer and serial number of its CA, the root its own.
+test "chains made like those of easy-rsa load with either cryptography backend" {
+    if (!build_options.enable_tls) return;
+    const now = std.Io.Clock.real.now(std.testing.io).toSeconds();
+    const basic: Change = .{ .nid = c.NID_basic_constraints, .value = "CA:TRUE" };
+    const always = "keyid:always,issuer:always";
+    var root = try (TestCertificate{ .name = "Easy-RSA CA", .is_ca = true, .change = basic, .authority = always, .serial = 71 }).issue(null);
+    defer root.deinit();
+    var sub = try (TestCertificate{ .name = "sub", .is_ca = true, .change = basic, .authority = always, .serial = 72 }).issue(&root);
+    defer sub.deinit();
+
+    for ([_]*const KeyCertPair{ &root, &sub }) |issuer| {
+        var server = try (TestCertificate{ .name = "a.test", .authority = "keyid,issuer:always", .serial = 73 }).issue(issuer);
+        defer server.deinit();
+        try expectLoad(null, &.{server}, now);
+        if (issuer == &root) {
+            try expectLoad(null, &.{ server, root }, now);
+        } else {
+            try expectLoad(null, &.{ server, sub }, now);
+            try expectLoad(null, &.{ server, sub, root }, now);
+        }
+
+        var client = try (TestCertificate{ .name = "client", .usage = "clientAuth", .authority = "keyid,issuer:always", .serial = 74 }).issue(issuer);
+        defer client.deinit();
+        var ca_pem: [4096]u8 = undefined;
+        var server_pem: [4096]u8 = undefined;
+        var key_pem: [4096]u8 = undefined;
+        defer std.crypto.secureZero(u8, &key_pem);
+        var identity = try initMtlsServerIdentity(try exportCertPem(root.cert, &ca_pem), try exportCertPem(server.cert, &server_pem), try exportKeyPem(server.pkey, &key_pem), now);
+        defer identity.deinit();
+        try std.testing.expect(try serverAcceptsClient(@ptrCast(@alignCast(identity.ctx)), &client, issuer.cert));
+    }
 }
