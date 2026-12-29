@@ -88,6 +88,57 @@ test "HTTP/2 body admission borrows the pump's own live route table" {
     try testing.expect(!right.select(right.ctx, "site.test", "/admin/health"));
 }
 
+test "HTTP/2 body admission streams /admin/ uploads only with a separate operator listener" {
+    var table: state.Routing = .{};
+    try table.proxy_config.addRoute("*", "/", "127.0.0.1", 8080, false);
+    table.proxy_config.routes[0].upstream_h2c = true;
+    for ([_][]const u8{ "/admin/upload", "/admin/routes/apply", "/admin/sni/site.test" }) |path| {
+        table.has_admin_listener = false;
+        try testing.expect(!dispatch.streamH2AtHeaders(&table, "site.test", path));
+        table.has_admin_listener = true;
+        try testing.expect(dispatch.streamH2AtHeaders(&table, "site.test", path));
+    }
+    for ([_][]const u8{ "/metrics", "/healthz", "/readyz", "/.well-known/acme-challenge/token" }) |path|
+        try testing.expect(!dispatch.streamH2AtHeaders(&table, "site.test", path));
+}
+
+test "HTTP/3 never runs an operator request while the operator API is isolated" {
+    const handlers = @import("admin_handlers.zig");
+    const owner = try Owner.create();
+    defer testing.allocator.destroy(owner);
+    owner.control.admin_isolated.store(true, .release);
+    var auth: handlers.H3Auth = .{
+        .io = testing.io,
+        .token = "operator",
+        .require_client_cert = false,
+        .cors_origin = null,
+        .control = &owner.control,
+        .traffic = &owner.traffic,
+    };
+    var placeholder: u8 = 0;
+    var status: [8]u8 = undefined;
+    var body: [128]u8 = undefined;
+    // HTTP/3 has no proxy, so an application path gets the same answer.
+    for ([_][]const u8{ "/login", "/admin/login", "/admin/drain", "/admin/routes", "/admin/sni", "//admin/drain", "/admin/../admin/drain", "/admin%2fdrain", "/Admin/drain", "https://site.test/admin/drain" }) |path| {
+        for ([_]?[]const u8{ null, "Bearer operator" }) |authorization| {
+            const response = handlers.h3AppDispatch(&auth, .{
+                .method = "POST",
+                .path = path,
+                .authority = "site.test",
+                .authorization = authorization,
+                .ssl = &placeholder,
+                .fetch_site = null,
+                .early_data = false,
+                .preflight = false,
+                .origin = null,
+            }, &status, &body);
+            response.on_handoff.?(&auth, true);
+            try testing.expectEqualStrings("404", status[0..response.status_len]);
+        }
+    }
+    try testing.expect(!owner.control.draining.load(.acquire));
+}
+
 test "a cross-thread drain reaches the next HTTP/3 dispatch without a TCP poll" {
     const handlers = @import("admin_handlers.zig");
     const owner = try Owner.create();
