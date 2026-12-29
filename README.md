@@ -30,19 +30,19 @@ exe.root_module.addImport("sluice", sluice_dep.module("sluice"));
 | Profile | C Dependencies | Included Transports & Pumps |
 | --- | --- | --- |
 | `-Dprofile=core` (default) | None (0 C deps, 0 libc) | `Poller`, `TcpPump`, UDP `SluicePump`, `HttpPump` (HTTP/1.1, `ws://`, SSE, streaming bodies), `fetch` (HTTP/HTTPS), `HttpConnection` (HTTP/2 and HTTP/1.1 client), `h2_session` |
-| `-Dprofile=tls` | AWS-LC (optional with Zig backend) | Everything in `core` + `TlsPump` (TLS 1.3, `wss://`, cert hot-swap), `requestTls13`, `LoopbackMtlsHarness`, SPKI SHA-256 pinning |
-| `-Dprofile=h2` | AWS-LC (optional with Zig backend) | Everything in `tls` + ALPN HTTP/2 stream multiplexing on `TlsPump` |
+| `-Dprofile=tls` | AWS-LC (`libcrypto` linked for cert/key ops) | Everything in `core` + `TlsPump` (TLS 1.3, `wss://`, cert hot-swap), `requestTls13`, `LoopbackMtlsHarness`, SPKI SHA-256 pinning |
+| `-Dprofile=h2` | AWS-LC (`libcrypto` linked for cert/key ops) | Everything in `tls` + ALPN HTTP/2 stream multiplexing on `TlsPump` |
 | `-Dprofile=full` | AWS-LC + `ngtcp2` | Full stack including QUIC v1 / HTTP/3 |
 
 Upgrading from older versions: if you relied on the previous default of `full`, pass `.profile = .full` (or `.tls` / `.h2`) in `build.zig` and `-Dprofile=full` to `zig build`.
 
 ## Zig Backends (TLS, Crypto, QUIC, PKI)
 
-- `-Dtls-backend=zig|aws-lc`: Zig TLS 1.3 engine is the default; keep libssl behind `-Dtls-backend=aws-lc`.
-- `-Dcrypto-backend=zig|aws-lc`: run the Zig TLS and QUIC engines without AWS-LC ciphers using `-Dcrypto-backend=zig`.
+- `-Dtls-backend=zig|aws-lc`: Zig TLS 1.3 engine is the default; keep libssl behind `-Dtls-backend=aws-lc`. `libcrypto` remains linked for certificate and key operations.
+- `-Dcrypto-backend=zig|aws-lc`: **experimental and unaudited** pure-Zig cipher backend for the Zig TLS and QUIC engines (`packages/crypto_zig`); requires `-Dtls-backend=zig` (and `-Dquic-backend=zig` for QUIC). AWS-LC remains the default.
 - `-Dquic-backend=zig|ngtcp2`: experimental Zig QUIC v1 engine (`packages/quic_zig`); `ngtcp2` stays the default.
   - Sends datagrams up to 1200 bytes (no PMTUD) and omits connection migration, 0-RTT, `NEW_TOKEN`, QUIC v2, and ECN marking.
-- `packages/pki`: experimental Zig X.509 library tested with `x509-limbo`, fuzzing, and AWS-LC alongside AWS-LC X.509 helpers.
+- `packages/pki_zig`: experimental Zig X.509 library tested with `x509-limbo`, fuzzing, and AWS-LC. Sluice does not yet use it internally.
 
 ## Builds & Checks
 
@@ -74,7 +74,11 @@ For airgapped CI containers: `-Dprofile=core` needs no network fetches at all. F
 | --- | --- |
 | `packages/core-io` | Cross-platform `Poller`, `TcpPump`, `SluicePump`, `TimerWheel`, deterministic `SimNet`, `PROXY` v2, GSO/QUIC-LB |
 | `packages/tls` | Atomic `HostTlsPolicy` / `CertBundle`, `RevocationList`, external `Signer` hook, `secureZero` wiping, Zig TLS |
-| `packages/pki` | X.509 v3 CA/leaf helpers, PEM codec, SPKI/cert SHA-256 pin verification, `LoopbackMtlsHarness`, Zig X.509 |
+| `packages/pki` | AWS-LC X.509 v3 CA/leaf helpers, PEM codec, SPKI/cert SHA-256 pin verification, `LoopbackMtlsHarness` |
+| `packages/pki_zig` | Experimental Zig X.509 library tested with `x509-limbo`, fuzzing, and AWS-LC (not yet wired internally) |
+| `packages/crypto_zig` | Experimental, unaudited pure-Zig cryptographic primitives for `-Dcrypto-backend=zig` |
+| `packages/cluster` | Multi-node cluster state and coordination helpers |
+| `packages/ingress` | Ingress routing, policy, and connection admission helpers |
 | `packages/http-wire` | RFC 9112 HTTP/1.1, chunked/SSE/multipart, C-free HTTP/2 (`h2_session`), QPACK/HTTP/3 (`h3_session`), `ngtcp2` bindings |
 | `packages/brotli` | Pure-Zig streaming brotli (RFC 7932) decoder with output, expansion, and window limits |
 | `packages/content-coding` | Bounded `gzip`, `deflate`, `br`, and `zstd` decoding over any `std.Io.Reader` |
@@ -93,4 +97,4 @@ CLI binaries (`sluice-server`, `sluice-client`, `sluice-load`, `sluice-audit`) s
 
 ## License
 
-See [LICENSE](LICENSE) and `licenses/`.
+See [LICENSE](LICENSE), `licenses/`, and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
