@@ -25,6 +25,7 @@ pub const Error = error{
     CertNameConstraint,
     // Only this backend has these. AWS-LC accepts most of what they refuse.
     CertChainTooLong,
+    CertNamesTooMany,
     CertKeyUnsupported,
     CertSignatureUnsupported,
     CertNameConstraintUnsupported,
@@ -54,16 +55,28 @@ pub fn readAnchors(arena: std.mem.Allocator, pem: []const u8, now: i64) Error![]
 pub fn readChain(arena: std.mem.Allocator, pem: []const u8, now: i64) Error![]const Certificate {
     const certs = try read(arena, pem, error.CertLoadFailed, error.CertChainMalformed);
     for (certs) |*cert| if (!isValidAt(cert, now)) return error.CertNotCurrentlyValid;
-    const options: path.Options = .{ .profile = .private, .usage = .server_auth, .now = now, .identity = null };
+    const end = &certs[certs.len - 1];
+    const has_root = certs.len > 1 and end.isSelfIssued();
+    if (certs.len - 1 - @intFromBool(has_root) > path.depth_max) return error.CertChainTooLong;
+    const options: path.Options = .{
+        .profile = .private,
+        .usage = .server_auth,
+        .now = now,
+        .identity = null,
+        // Enough for the most expensive key in every issuer.
+        .limits = .{ .signature_checks = 8 * (path.depth_max + 1) },
+    };
     var budget: path.Budget = .init(options.limits);
     var chain = path.Path.start(&options, &budget, &certs[0]) catch |err| return named(err);
     // It issued itself, so it is what its authority key identifier has to name.
     if (certs.len == 1 and certs[0].isSelfIssued() and !path.isOwnAuthority(&certs[0])) return error.CertKeyIdentifierForm;
-    for (certs[1..], 2..) |*issuer, count| {
-        const is_root = count == certs.len and issuer.isSelfIssued();
-        const extended = if (is_root) chain.extend(issuer, .anchor, false) else chain.extend(issuer, .intermediate, false);
+    for (certs[1..]) |*issuer| {
+        const extended = if (has_root and issuer == end) chain.extend(issuer, .anchor, false) else chain.extend(issuer, .intermediate, false);
         extended catch |err| return named(err);
     }
+    // Without its issuer a signature cannot be checked, but its algorithm can.
+    // That of a root says nothing.
+    if (!has_root and pki_zig.verify.Algorithm.fromDer(end.signed.algorithm) == null) return error.CertSignatureUnsupported;
     return certs;
 }
 
@@ -110,7 +123,7 @@ fn named(err: path.Error) Error {
         error.UnknownIssuer, error.BadSignature => error.CertChainBroken,
         error.PathLengthExceeded => error.CertChainPathLength,
         error.NameConstraintViolation => error.CertNameConstraint,
-        error.LimitExceeded => error.CertChainTooLong,
+        error.LimitExceeded => error.CertNamesTooMany, // the only limit that `readChain` leaves
         error.UnsupportedKey => error.CertKeyUnsupported,
         error.UnsupportedSignature => error.CertSignatureUnsupported,
         error.UnsupportedNameConstraint => error.CertNameConstraintUnsupported,

@@ -230,10 +230,7 @@ pub const Path = struct {
 fn mayIssue(issuer: *const Certificate, subject: *const Certificate) bool {
     if (!issuer.subject.eql(subject.issuer)) return false;
     const authority = subject.ext.authority_key_id orelse return true;
-    if (authority.serial) |serial| {
-        const digits = std.mem.trimStart(u8, serial, "\x00");
-        if (!std.mem.eql(u8, digits, std.mem.trimStart(u8, issuer.serial, "\x00"))) return false;
-    }
+    if (authority.serial) |serial| if (!std.mem.eql(u8, serial, issuer.serial)) return false;
     const wanted = authority.bytes orelse return true;
     const id = issuer.ext.subject_key_id orelse return true;
     return std.mem.eql(u8, wanted, id.bytes);

@@ -80,7 +80,7 @@ authorityKeyIdentifier = keyid
 
 
 # Extensions as other tools write them, for both CAs and for the leaf, and the
-# name to check. The `private` profile accepts all of them.
+# name to check, or none for a client. The `private` profile accepts all of them.
 SERVER = "extendedKeyUsage = serverAuth\nsubjectAltName = DNS:a.example.com\n"
 EASY_RSA = "basicConstraints = CA:FALSE\nsubjectKeyIdentifier = hash\nauthorityKeyIdentifier = keyid,issuer:always\n"
 EASY_RSA_CA = (
@@ -93,7 +93,7 @@ OTHERS = (
     ("basicConstraints = CA:TRUE\n", SERVER, "a.example.com"),
     # x509-types/ca, server and client of easy-rsa 3.2.1.
     (EASY_RSA_CA, EASY_RSA + SERVER + "keyUsage = digitalSignature,keyEncipherment\n", "a.example.com"),
-    (EASY_RSA_CA, EASY_RSA + "extendedKeyUsage = clientAuth\nkeyUsage = digitalSignature\n", "client"),
+    (EASY_RSA_CA, EASY_RSA + "extendedKeyUsage = clientAuth\nkeyUsage = digitalSignature\n", None),
 )
 
 
@@ -117,12 +117,13 @@ def openssl_to_zig(cwd, options, config=CONFIG, host="a.example.com"):
     Path(cwd, "leaf.key").rename(Path(cwd, "key.pem"))
     Path(cwd, "leaf.req").rename(Path(cwd, "req.pem"))
     ca(*issue, "-gencrl", "-out", "crl.pem")
-    run(HARNESS, "check", ".", host, cwd=cwd)
-    says = "NameMismatch" if host != "client" else "WrongUsage"
+    check = ("check", ".", host) if host else ("check-client", ".")
+    run(HARNESS, *check, cwd=cwd)
+    says = "NameMismatch" if host else "WrongUsage"
     run(HARNESS, "check", ".", "b.example.com", cwd=cwd, ok=False, says=says)
     ca(*issue, "-revoke", "leaf.pem")
     ca(*issue, "-gencrl", "-out", "crl.pem")
-    run(HARNESS, "check", ".", host, cwd=cwd, ok=False, says="Revoked")
+    run(HARNESS, *check, cwd=cwd, ok=False, says="Revoked")
 
 
 count = 0

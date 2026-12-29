@@ -2218,12 +2218,19 @@ fn generateRsaKey(bits: c_uint) !*c.EVP_PKEY {
     return pkey orelse error.KeyGenFailed;
 }
 
+fn repeat(comptime text: []const u8, comptime times: usize) [text.len * times:0]u8 {
+    @setEvalBranchQuota(100_000);
+    var out: [text.len * times:0]u8 = undefined;
+    for (0..times) |i| @memcpy(out[i * text.len ..][0..text.len], text);
+    return out;
+}
+
 /// Loads `pairs`, the server certificate first, as a provisioned identity.
 fn loadChain(pairs: []const KeyCertPair, now: i64) !ServerIdentity {
     var text: std.ArrayList(u8) = .empty;
     defer text.deinit(std.testing.allocator);
     for (pairs) |pair| {
-        var buffer: [4096]u8 = undefined;
+        var buffer: [16 * 1024]u8 = undefined;
         try text.appendSlice(std.testing.allocator, try exportCertPem(pair.cert, &buffer));
     }
     var key: [4096]u8 = undefined;
@@ -2359,6 +2366,49 @@ test "what the two cryptography backends make of a server chain" {
         var identity = try loadChain(&.{unnamed}, now);
         defer identity.deinit();
         try std.testing.expectEqual(!build_options.zig_crypto, try serverIdentityCoversHost(identity.ctx, "a.test"));
+    }
+
+    // A refused signature algorithm on the last certificate of the file, whose
+    // issuer is not there. On a root it says nothing.
+    {
+        var root = try (TestCertificate{ .name = "root", .is_ca = true, .digest = .sha1 }).issue(null);
+        defer root.deinit();
+        var sub = try (TestCertificate{ .name = "sub", .is_ca = true, .digest = .sha1 }).issue(&root);
+        defer sub.deinit();
+        const refused: ?anyerror = if (build_options.zig_crypto) error.CertSignatureUnsupported else null;
+        var weak = try (TestCertificate{ .name = "a.test", .digest = .sha1 }).issue(&root);
+        defer weak.deinit();
+        try expectLoad(refused, &.{weak}, now);
+        var under_sub = try (TestCertificate{ .name = "a.test" }).issue(&sub);
+        defer under_sub.deinit();
+        try expectLoad(refused, &.{ under_sub, sub }, now);
+        var under_root = try (TestCertificate{ .name = "a.test" }).issue(&root);
+        defer under_root.deinit();
+        try expectLoad(null, &.{ under_root, root }, now);
+    }
+
+    // More names and constraints than are compared.
+    {
+        var ca = try (TestCertificate{ .name = "root", .is_ca = true, .change = .{ .nid = limits, .value = "critical,excluded;DNS:b.test" ++ comptime repeat(",excluded;DNS:b.test", 599) } }).issue(null);
+        defer ca.deinit();
+        var leaf = try (TestCertificate{ .name = "a.test", .change = .{ .nid = san, .value = "DNS:a.test" ++ comptime repeat(",DNS:a.test", 599) } }).issue(&ca);
+        defer leaf.deinit();
+        try expectLoad(if (build_options.zig_crypto) error.CertNamesTooMany else null, &.{ leaf, ca }, now);
+    }
+
+    // The most intermediates, each with a large RSA key.
+    {
+        var pairs: [18]KeyCertPair = undefined;
+        var made: usize = 0;
+        defer for (pairs[pairs.len - made ..]) |*pair| pair.deinit();
+        while (made < pairs.len) : (made += 1) {
+            const i = pairs.len - 1 - made;
+            const name = [_:0]u8{ 'C', 'A', 'a' + @as(u8, @intCast(i)) };
+            const issuer = if (made == 0) null else &pairs[i + 1];
+            const spec: TestCertificate = if (i == 0) .{ .name = "a.test" } else .{ .name = &name, .is_ca = true, .rsa_bits = 4104, .key_of = issuer };
+            pairs[i] = try spec.issue(issuer);
+        }
+        try expectLoad(null, &pairs, now);
     }
 
     // The last second of the period no longer counts.

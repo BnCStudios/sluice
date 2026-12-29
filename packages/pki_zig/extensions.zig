@@ -6,6 +6,7 @@ const std = @import("std");
 const der = @import("der.zig");
 const names = @import("names.zig");
 
+const serial_len_max = @import("certificate.zig").serial_len_max;
 const Tag = der.Tag;
 
 const count_max = 64;
@@ -102,7 +103,8 @@ pub const Extensions = struct {
     alternative_names: ?struct { list: names.AlternativeNames, critical: bool } = null,
     name_constraints: ?struct { list: names.Constraints, critical: bool } = null,
     subject_key_id: ?struct { bytes: []const u8, critical: bool } = null,
-    /// `issuer` is the contents of GeneralNames and `serial` that of an INTEGER.
+    /// `issuer` is the contents of GeneralNames and `serial` is as in
+    /// `Certificate.serial`.
     authority_key_id: ?struct { bytes: ?[]const u8, issuer: ?[]const u8, serial: ?[]const u8, critical: bool } = null,
 
     /// `encoded` is the whole SEQUENCE OF Extension.
@@ -150,7 +152,7 @@ pub const Extensions = struct {
                     var r: der.Reader = .init(try der.single(ext.value, Tag.sequence));
                     const bytes = try r.optional(Tag.primitive(0));
                     const issuer = try r.optional(Tag.constructed(1));
-                    const serial = try r.optional(Tag.primitive(2));
+                    const serial = if (try r.optional(Tag.primitive(2))) |value| try der.unsignedDigits(value, serial_len_max) else null;
                     try r.finish();
                     if (bytes != null and bytes.?.len == 0) return error.Malformed;
                     self.authority_key_id = .{ .bytes = bytes, .issuer = issuer, .serial = serial, .critical = ext.critical };
@@ -206,6 +208,21 @@ test "extensions are decoded strictly and never twice" {
         .{ authority_info_access, "\x30\x00" },
         .{ authority_info_access, "\x04\x00" },
     }) |case| try testing.expectError(error.Malformed, parse(comptime one(case[0], false, case[1])));
+}
+
+fn authoritySerial(comptime contents: []const u8) []const u8 {
+    return one("\x55\x1d\x23", false, "\x30" ++ [_]u8{contents.len + 2} ++ "\x82" ++ [_]u8{contents.len} ++ contents);
+}
+
+test "the serial number in an authority key identifier is a certificate's" {
+    const long: [serial_len_max]u8 = @splat(1);
+    inline for (.{ .{ "\x05", "\x05" }, .{ "\x00\x80", "\x80" }, .{ &long, &long } }) |case| {
+        const parsed: Extensions = try parse(comptime authoritySerial(case[0]));
+        try testing.expectEqualSlices(u8, case[1], parsed.authority_key_id.?.serial.?);
+    }
+    // Negative, padded, empty and too long.
+    inline for (.{ "\x80", "\x00\x05", "", &long ++ "\x01" }) |serial|
+        try testing.expectError(error.Malformed, parse(comptime authoritySerial(serial)));
 }
 
 test "a critical extension that is not known, or a restriction not applied, is remembered" {

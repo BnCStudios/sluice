@@ -524,9 +524,10 @@ of this package.
 - SHA-1, P-521, RSA-PSS keys, ML-DSA and policy processing are not supported.
 
 `-Dcrypto-backend=zig` uses it for the server certificates and client CAs of
-`--mtls-provisioned-dir`, for certificates from ACME, and for those that a
-program installs for a host name. Files given with `--cert-dir` or `--mtls-dir`
-are loaded by `libcrypto` as before. A server chain that `aws-lc` accepts is
+`--mtls-provisioned-dir`, for certificates newly issued by ACME, and for those
+that a program installs for a host name. Files given with `--cert-dir` or
+`--mtls-dir`, and cached ACME certificates at a restart, are loaded by
+`libcrypto` as before. A server chain that `aws-lc` accepts is
 refused if
 
 - the server certificate has no extended key usage (`CertExtendedKeyUsageMissing`),
@@ -556,7 +557,8 @@ refused if
   (`CertLoadFailed`, `CertChainMalformed`);
 - an issuer is spelled differently from the subject it names, also in case or
   string type (`CertChainBroken`);
-- there are more than 16 intermediates (`CertChainTooLong`).
+- there are more than 16 intermediates (`CertChainTooLong`), or so many names and
+  name constraints that 250,000 comparisons are not enough (`CertNamesTooMany`).
 
 CAs without a subject key identifier, and basic or name constraints that are not
 critical, are accepted and applied in full.
