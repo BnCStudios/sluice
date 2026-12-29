@@ -1,6 +1,7 @@
 # Nothing here tests whichever TLS backend happens to be the default: every
 # command that uses one names it, so a new default cannot change what a job
-# covers. The programs in examples/ have no such option and get the default.
+# covers. The programs in examples/ have no such option and get the default, and
+# one step of profile-matrix leaves it out on purpose, to check what that links.
 name: CI
 
 on:
@@ -36,12 +37,20 @@ jobs:
       - name: Compare deterministic streams with Windows loopback
         run: zig build test-core-io test-sim -Dprofile=core -j2 --summary all
 
+  # The first three rows are required checks of the main branch, by these names.
+  # They cover the default TLS engine; the others cover the fallback.
   profile-matrix:
+    name: profile-matrix (${{ matrix.row }})
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        profile: [core, tls, h2]
+        include:
+          - { row: core, profile: core, tls: zig }
+          - { row: tls, profile: tls, tls: zig }
+          - { row: h2, profile: h2, tls: zig }
+          - { row: "tls, aws-lc", profile: tls, tls: aws-lc }
+          - { row: "h2, aws-lc", profile: h2, tls: aws-lc }
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -94,7 +103,22 @@ jobs:
         run: python3 tests/sim_mutations.py
 
       - name: Run tests (-Dprofile=${{ matrix.profile }})
-        run: zig build test -Dprofile=${{ matrix.profile }} -Dtls-backend=aws-lc --summary all
+        run: zig build test -Dprofile=${{ matrix.profile }} -Dtls-backend=${{ matrix.tls }} --summary all
+
+      # The zig row builds without -Dtls-backend, as a consumer that asks for
+      # nothing does, so a changed default fails here.
+      - name: Check which TLS engine the build links
+        if: matrix.profile == 'tls'
+        run: |
+          flag=
+          if [ "${{ matrix.tls }}" = aws-lc ]; then flag=-Dtls-backend=aws-lc; fi
+          zig build -Dprofile=tls $flag --prefix "$RUNNER_TEMP/engine"
+          nm "$RUNNER_TEMP/engine/bin/sluice-server" > "$RUNNER_TEMP/engine.nm"
+          engine=
+          if grep -q ' [tT] connection\.Connection\.' "$RUNNER_TEMP/engine.nm"; then engine=zig; fi
+          if grep -q ' [tTwW] _ZN4bssl' "$RUNNER_TEMP/engine.nm"; then engine="${engine}aws-lc"; fi
+          echo "linked: $engine"
+          test "$engine" = "${{ matrix.tls }}"
 
       - name: Verify the pure-Zig TLS client against OpenSSL and hostile servers
         if: matrix.profile == 'core'
@@ -107,19 +131,19 @@ jobs:
       - name: Verify both HTTP/1 clients without the full protocol stack
         if: matrix.profile == 'tls' || matrix.profile == 'h2'
         run: |
-          zig build -Dprofile=${{ matrix.profile }} -Dtls-backend=aws-lc
+          zig build -Dprofile=${{ matrix.profile }} -Dtls-backend=${{ matrix.tls }}
           python3 tests/cli_framing.py zig-out/bin/sluice-client zig-out/bin/sluice-load
       - name: Verify static CORS and TLS negotiation in the HTTP/1-only TLS profile
         if: matrix.profile == 'tls'
         run: |
           python3 tests/static_cors.py zig-out/bin/sluice-server --http1-only
           python3 tests/tls_min_version.py zig-out/bin/sluice-server --tls-only
-          zig build tls-stream-test -Dprofile=tls -Dtls-backend=aws-lc
+          zig build tls-stream-test -Dprofile=tls -Dtls-backend=${{ matrix.tls }}
 
       - name: Exercise QUIC with an explicit protocol override
         if: matrix.profile == 'tls' || matrix.profile == 'h2'
         run: |
-          zig build -Dprofile=${{ matrix.profile }} -Dquic=true -Dtls-backend=aws-lc
+          zig build -Dprofile=${{ matrix.profile }} -Dquic=true -Dquic-backend=ngtcp2 -Dtls-backend=${{ matrix.tls }}
           python3 tests/udp_idle_shutdown.py zig-out/bin/sluice-server --rounds 1
 
   test-audit-and-cross-compile:

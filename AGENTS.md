@@ -56,7 +56,7 @@ A `-Dtest-filter` that matches no test fails. `audit` rejects `-Dtest-filter`.
 | HTTP server and connection pumps | `packages/http-server/` |
 | HTTP client and `fetch` | `packages/client/` |
 | TLS contexts and certificate checks | `packages/tls/` |
-| Experimental Zig TLS engine | `packages/tls/zig_tls/` |
+| Zig TLS engine, the default in builds with TLS | `packages/tls/zig_tls/` |
 | Experimental Zig QUIC engine | `packages/quic_zig/` |
 | Reverse proxy | `packages/ingress/` |
 | Command-line programs | `cmd/` |
