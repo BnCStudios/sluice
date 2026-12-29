@@ -105,8 +105,8 @@ const ours = struct {
         const length = c.i2d_PUBKEY(signed.key, &der);
         if (length <= 0) return error.AwsLcFailed;
         defer c.OPENSSL_free(der);
-        var buffer: [4096]u8 = undefined;
-        const leaf = certificate.wrap(der[0..@intCast(length)], &buffer);
+        var encoded: [4096]u8 = undefined;
+        const leaf = certificate.wrap(der[0..@intCast(length)], &encoded);
         for (0..count) |_| try zig_tls.signature.verify(.ecdsa_secp256r1_sha256, leaf, "message", signed.bytes[0..signed.length]);
     }
     fn keygen(count: usize, _: usize) anyerror!void {

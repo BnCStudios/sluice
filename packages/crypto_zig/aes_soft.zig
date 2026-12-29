@@ -52,6 +52,8 @@ pub const Schedule = struct {
     }
 
     fn encryptLanes(schedule: *const Schedule, comptime n: usize, blocks: *[64 * n]u8) void {
+        // The loops over the lanes are unrolled, and AVX2 and AVX-512 have more.
+        @setEvalBranchQuota(1000 + 1000 * n);
         var q = load(n, blocks);
         transpose(n, &q);
         addKey(n, &q, &schedule.keys[0]);
