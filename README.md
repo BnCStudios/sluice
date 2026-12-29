@@ -400,7 +400,8 @@ other, and so does every ticket after a restart.
 
 > **Upgrading:** the default used to be `aws-lc`. Handshakes cost more with
 > `zig`: on the Xeon below, about 9% fewer full and 11% fewer resumed TLS 1.3
-> handshakes per second, with bulk throughput about equal.
+> handshakes per second, with bulk throughput about equal. The largest gap is
+> resuming TLS 1.2 with AES-256-GCM: 27 to 31% fewer per second on an EPYC 9V74.
 
 The Zig engine differs from `libssl` on purpose in these points:
 
