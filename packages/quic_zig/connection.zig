@@ -6,16 +6,7 @@
 //! Every error of `readPacket` and `writePacket` ends the connection. The next
 //! `writePacket` then returns the CONNECTION_CLOSE packet for it.
 //!
-//! What it leaves out:
-//!  - Migration. The path of the handshake is the only one. Packets from
-//!    another path are dropped, which RFC 9000 Section 9 allows because the
-//!    transport parameters say disable_active_migration. PATH_CHALLENGE is
-//!    answered, and a server's preferred address is not used.
-//!  - 0-RTT. Its packets are dropped, and its secrets are ignored.
-//!  - Discovery of a larger path MTU. `Config.max_datagram_size` is fixed.
-//!  - Packets that overtake the handshake messages with their keys are dropped
-//!    and not kept, so the peer sends them again.
-//!  - NEW_TOKEN frames are neither sent nor remembered.
+//! `Connection` lists what is left out.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -322,6 +313,16 @@ const SpaceState = struct {
 
 const StreamKinds = std.EnumArray(Directionality, u64);
 
+/// What it leaves out:
+///  - Migration. The path of the handshake is the only one. Packets from
+///    another path are dropped, which RFC 9000 Section 9 allows because the
+///    transport parameters say disable_active_migration. PATH_CHALLENGE is
+///    answered, and a server's preferred address is not used.
+///  - 0-RTT. Its packets are dropped, and its secrets are ignored.
+///  - Discovery of a larger path MTU. `Config.max_datagram_size` is fixed.
+///  - Packets that overtake the handshake messages with their keys are dropped
+///    and not kept, so the peer sends them again.
+///  - NEW_TOKEN frames are neither sent nor remembered.
 pub const Connection = struct {
     gpa: Allocator,
     role: Role,

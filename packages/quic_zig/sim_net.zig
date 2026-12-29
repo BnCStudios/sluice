@@ -4,13 +4,8 @@
 //! `core_io.SimNet` serves many nodes and ordinary packet faults. Congestion
 //! control needs what it leaves out: links with a rate and a queue, ECN marks,
 //! damaged bytes, and outages with a schedule. The conventions are the same:
-//! Xoshiro256++, a fixed order of draws, delivery by time and then by order of
-//! sending, and counters that must add up.
-//!
-//! Draws for each datagram that enters a link, in this order: loss, damage
-//! (and the position and bits if it happens), reordering, jitter, duplication.
-//! A fault with a rate of zero draws nothing. Datagrams that an outage, the MTU
-//! or a forced fate removes draw nothing.
+//! Xoshiro256++, a fixed order of draws (see `Network.send`), delivery by time
+//! and then by order of sending, and counters that must add up.
 
 const std = @import("std");
 const Instant = @import("types.zig").Instant;
@@ -139,6 +134,11 @@ pub const Network = struct {
     }
 
     /// The error means that the server broke the limit of RFC 9000, section 8.
+    ///
+    /// Draws for each datagram that enters a link, in this order: loss, damage
+    /// (and the position and bits if it happens), reordering, jitter, duplication.
+    /// A fault with a rate of zero draws nothing. Datagrams that an outage, the
+    /// MTU or a forced fate removes draw nothing.
     pub fn send(self: *Network, now: Instant, from: Side, datagram: []const u8, ect0: bool) error{ OutOfMemory, AmplificationLimit }!void {
         assert(datagram.len <= datagram_max);
         if (from == .server) {

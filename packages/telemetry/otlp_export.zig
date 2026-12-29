@@ -1,22 +1,13 @@
 //! Opt-in OTLP/HTTP JSON span push. Request completion copies a `SpanRecord`
 //! into a fixed-capacity export queue; one background worker drains it in
-//! batches and POSTs them to a collector with bounded attempts.
-//!
-//! Overload behavior: the queue drops the newest span when full (counted as
-//! `dropped_queue_full`). A batch that the collector keeps failing is dropped
-//! after `retry_max` retries (counted as `dropped_export_failed`). Producers
-//! never block and never perform name resolution or network I/O.
+//! batches and POSTs them to a collector with bounded attempts. Producers never
+//! block and never perform name resolution or network I/O.
 //!
 //! A collector name is resolved by a supervised helper process (see
 //! `otlp_resolve`), never in this process; IP literals are dialed directly.
 //! Each attempt dials the addresses itself and speaks HTTP/1.1 with
 //! `std.http.Reader` over one plain or verified TLS connection. `https` uses
 //! Sluice's `verified_tls_client`, which applies the shared certificate policy.
-//!
-//! Each attempt reads the complete HTTP response under the attempt deadline.
-//! A 2xx reply counts as delivered only once its body is complete and is a
-//! valid `ExportTraceServiceResponse`; `partialSuccess.rejectedSpans` splits
-//! the batch into exported and collector-rejected spans and is never retried.
 
 const std = @import("std");
 const telemetry = @import("root.zig");
@@ -453,6 +444,10 @@ fn ms(n: u32) std.Io.Timeout {
 
 /// Fixed-capacity export queue plus the state of its single delivery worker.
 /// Keep at a stable address: `run` and `offer` share it across threads.
+///
+/// Overload behavior: the queue drops the newest span when full (counted as
+/// `dropped_queue_full`). A batch that the collector keeps failing is dropped
+/// after `retry_max` retries (counted as `dropped_export_failed`).
 pub fn SpanExporter(comptime queue_capacity: u32, comptime batch_max: u32) type {
     return ExporterFor(.json, queue_capacity, batch_max);
 }
@@ -818,6 +813,11 @@ fn ExporterFor(comptime encoding: Encoding, comptime queue_capacity: u32, compti
 /// Sends one request on a fresh connection and reads the complete response.
 /// Every error is a resolution, transport, TLS or framing failure of this
 /// attempt.
+///
+/// The complete HTTP response is read under the attempt deadline. A 2xx reply
+/// counts as delivered only once its body is complete and is a valid
+/// `ExportTraceServiceResponse`; `partialSuccess.rejectedSpans` splits the batch
+/// into exported and collector-rejected spans and is never retried.
 fn exchange(
     encoding: Encoding,
     io: std.Io,
