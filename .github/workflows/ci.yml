@@ -161,15 +161,15 @@ jobs:
         run: zig build fmt-check
 
       - name: Run all package tests (Debug)
-        run: zig build test -Dprofile=full -Dtls-backend=aws-lc --summary all
+        run: zig build test -Dprofile=full -Dquic-backend=ngtcp2 -Dtls-backend=aws-lc --summary all
 
       - name: Run all package tests (ReleaseSafe)
-        run: zig build test -Dprofile=full -Dtls-backend=aws-lc -Doptimize=ReleaseSafe --summary all
+        run: zig build test -Dprofile=full -Dquic-backend=ngtcp2 -Dtls-backend=aws-lc -Doptimize=ReleaseSafe --summary all
 
       - name: Build binaries and run SimNet demo
         run: |
-          zig build -Dprofile=full -Dtls-backend=aws-lc
-          zig build run -Dprofile=full -Dtls-backend=aws-lc
+          zig build -Dprofile=full -Dquic-backend=ngtcp2 -Dtls-backend=aws-lc
+          zig build run -Dprofile=full -Dquic-backend=ngtcp2 -Dtls-backend=aws-lc
 
       - name: Verify response framing in both TLS clients
         run: python3 tests/cli_framing.py zig-out/bin/sluice-client zig-out/bin/sluice-load --h2
@@ -207,15 +207,15 @@ jobs:
           "$RUNNER_TEMP/route-tests/bin/python" tests/origin_queues.py zig-out/bin/sluice-server --rounds 3 --http2
           "$RUNNER_TEMP/route-tests/bin/python" tests/stream_admission.py zig-out/bin/sluice-server
           "$RUNNER_TEMP/route-tests/bin/python" tests/route_metrics_h3.py zig-out/bin/sluice-server
-          "$RUNNER_TEMP/route-tests/bin/python" tests/h3_abuse.py zig-out/bin/sluice-server
+          "$RUNNER_TEMP/route-tests/bin/python" tests/h3_abuse.py zig-out/bin/sluice-server --quic-backend ngtcp2
           "$RUNNER_TEMP/route-tests/bin/python" tests/otlp_push.py zig-out/bin/sluice-server --http3
           "$RUNNER_TEMP/route-tests/bin/python" tests/udp_idle_shutdown.py zig-out/bin/sluice-server
 
       - name: Verify OTLP export to a loopback HTTPS collector with a private test CA
-        run: zig build otlp-tls-test -Dprofile=full -Dtls-backend=aws-lc
+        run: zig build otlp-tls-test -Dprofile=full -Dquic-backend=ngtcp2 -Dtls-backend=aws-lc
 
       - name: Verify TLS stream greetings, backpressure and shared listener handover
-        run: zig build tls-stream-test -Dprofile=full -Dtls-backend=aws-lc
+        run: zig build tls-stream-test -Dprofile=full -Dquic-backend=ngtcp2 -Dtls-backend=aws-lc
 
       - name: Build standalone server examples
         run: |
@@ -257,11 +257,11 @@ jobs:
         run: python3 tests/cert_directory.py zig-out/bin/sluice-server
 
       - name: Verify operator-provisioned mTLS starts and rotations over TCP and QUIC
-        run: zig build provisioned-mtls -Dprofile=full -Dtls-backend=aws-lc
+        run: zig build provisioned-mtls -Dprofile=full -Dquic-backend=ngtcp2 -Dtls-backend=aws-lc
 
       - name: Live ReleaseFast 8-probe sluice-audit gate + SIGTERM drain
         run: |
-          zig build -Dprofile=full -Dtls-backend=aws-lc -Doptimize=ReleaseFast
+          zig build -Dprofile=full -Dquic-backend=ngtcp2 -Dtls-backend=aws-lc -Doptimize=ReleaseFast
           AUDIT_CERT_DIR="$RUNNER_TEMP/audit-certs"
           rm -rf "$AUDIT_CERT_DIR"
           mkdir -p "$AUDIT_CERT_DIR"
@@ -288,11 +288,11 @@ jobs:
 
       - name: Cross-compile ARM64 Linux and macOS
         run: |
-          zig build -Dprofile=full -Dtls-backend=aws-lc -Dtarget=aarch64-linux-gnu
-          zig build -Dprofile=full -Dtls-backend=aws-lc -Dtarget=aarch64-macos
+          zig build -Dprofile=full -Dquic-backend=ngtcp2 -Dtls-backend=aws-lc -Dtarget=aarch64-linux-gnu
+          zig build -Dprofile=full -Dquic-backend=ngtcp2 -Dtls-backend=aws-lc -Dtarget=aarch64-macos
 
       - name: Run ReleaseFast hot-path benchmarks
-        run: zig build bench -Dprofile=full -Dtls-backend=aws-lc -Doptimize=ReleaseFast
+        run: zig build bench -Dprofile=full -Dquic-backend=ngtcp2 -Dtls-backend=aws-lc -Doptimize=ReleaseFast
 
   zig-tls-backend:
     runs-on: ubuntu-latest
@@ -313,7 +313,7 @@ jobs:
           cache: false
 
       - name: Run all package tests on the Zig TLS backend
-        run: zig build test -Dprofile=full -Dtls-backend=zig --summary all
+        run: zig build test -Dprofile=full -Dquic-backend=ngtcp2 -Dtls-backend=zig --summary all
 
       - name: Check the TLS and socket boundaries between the packages
         run: zig build audit-boundaries
@@ -322,7 +322,7 @@ jobs:
         run: zig build test-zig-tls test-zig-tls-abi -Dprofile=tls -Dtls-backend=zig -Doptimize=ReleaseSafe --summary all
 
       - name: Verify provisioned mTLS and TLS streams on the Zig TLS backend
-        run: zig build provisioned-mtls tls-stream-test -Dprofile=full -Dtls-backend=zig
+        run: zig build provisioned-mtls tls-stream-test -Dprofile=full -Dquic-backend=ngtcp2 -Dtls-backend=zig
 
       - name: Build the conformance programs against both TLS backends
         run: |
@@ -364,7 +364,7 @@ jobs:
           version: 0.17.1
 
       - name: Build binaries on the Zig TLS backend
-        run: zig build -Dprofile=full -Dtls-backend=zig -Doptimize=ReleaseSafe
+        run: zig build -Dprofile=full -Dquic-backend=ngtcp2 -Dtls-backend=zig -Doptimize=ReleaseSafe
 
       - name: Verify HTTP/2 abuse limits and RFC 9113 conformance
         run: |
@@ -377,7 +377,8 @@ jobs:
         run: |
           python3 -m venv "$RUNNER_TEMP/route-tests"
           "$RUNNER_TEMP/route-tests/bin/pip" install h2==4.3.0 aioquic==1.9.2
-          for test in h3_abuse tls_min_version acme_issuance admission stream_admission ipv6_proxy cert_directory \
+          "$RUNNER_TEMP/route-tests/bin/python" tests/h3_abuse.py zig-out/bin/sluice-server --quic-backend ngtcp2
+          for test in tls_min_version acme_issuance admission stream_admission ipv6_proxy cert_directory \
               head_parity ingress_handover upstream_header_policy route_metrics_h3 udp_idle_shutdown; do
             "$RUNNER_TEMP/route-tests/bin/python" "tests/$test.py" zig-out/bin/sluice-server
           done
@@ -387,7 +388,7 @@ jobs:
           "$RUNNER_TEMP/route-tests/bin/python" tests/cli_framing.py zig-out/bin/sluice-client zig-out/bin/sluice-load --h2
 
       - name: Verify OTLP export to a loopback HTTPS collector with a private test CA
-        run: zig build otlp-tls-test -Dprofile=full -Dtls-backend=zig -Doptimize=ReleaseSafe
+        run: zig build otlp-tls-test -Dprofile=full -Dquic-backend=ngtcp2 -Dtls-backend=zig -Doptimize=ReleaseSafe
 
       - name: Live TLS 1.3 H1, H2 and admin smoke test
         run: |
@@ -416,11 +417,11 @@ jobs:
           version: 0.17.1
 
       - name: Run all package tests on the Zig TLS backend (ReleaseSafe)
-        run: zig build test -Dprofile=full -Dtls-backend=zig -Doptimize=ReleaseSafe --summary all
+        run: zig build test -Dprofile=full -Dquic-backend=ngtcp2 -Dtls-backend=zig -Doptimize=ReleaseSafe --summary all
 
       - name: Live ReleaseFast 8-probe sluice-audit gate + SIGTERM drain
         run: |
-          zig build -Dprofile=full -Dtls-backend=zig -Doptimize=ReleaseFast
+          zig build -Dprofile=full -Dquic-backend=ngtcp2 -Dtls-backend=zig -Doptimize=ReleaseFast
           AUDIT_CERT_DIR="$RUNNER_TEMP/audit-certs"
           rm -rf "$AUDIT_CERT_DIR"
           mkdir -p "$AUDIT_CERT_DIR"
@@ -447,9 +448,9 @@ jobs:
 
       - name: Cross-compile static Linux, ARM64 Linux and macOS
         run: |
-          zig build -Dprofile=full -Dtls-backend=zig -Dtarget=x86_64-linux-musl
-          zig build -Dprofile=full -Dtls-backend=zig -Dtarget=aarch64-linux-gnu
-          zig build -Dprofile=full -Dtls-backend=zig -Dtarget=aarch64-macos
+          zig build -Dprofile=full -Dquic-backend=ngtcp2 -Dtls-backend=zig -Dtarget=x86_64-linux-musl
+          zig build -Dprofile=full -Dquic-backend=ngtcp2 -Dtls-backend=zig -Dtarget=aarch64-linux-gnu
+          zig build -Dprofile=full -Dquic-backend=ngtcp2 -Dtls-backend=zig -Dtarget=aarch64-macos
 
   # What takes too long for every push: the scripts of tlsfuzzer, TLS-Anvil, and
   # a comparison of the speed of both backends, which is for reading only.
@@ -533,6 +534,145 @@ jobs:
       - name: Run the smoke profile of the Sinebar audit
         run: zig build audit-sinebar -Dprofile=core -Denable-sinebar=true -Daudit-profile=smoke --summary all
 
+  # The deep profile: every combination of fates for up to 14 datagrams. Too long
+  # for every push.
+  sinebar-deep:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Zig 0.17.1
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+
+      - name: Run the deep profile of the Sinebar audit
+        run: |
+          set -o pipefail
+          zig build audit-sinebar -Dprofile=core -Denable-sinebar=true -Daudit-profile=deep --summary all 2>&1 | tee "$RUNNER_TEMP/deep.log"
+          # Each of the three build modes says how many combinations it ran, so a
+          # run that did none of them cannot pass.
+          for line in 'recovery model, loss: 49152' 'recovery model, four fates: 32768' \
+              'two connections, loss: 65536' 'two connections, four fates: 32768'; do
+            test "$(grep -c "^deep audit, $line cases$" "$RUNNER_TEMP/deep.log")" = 3
+          done
+
+  # The Zig QUIC server as ReleaseFast, on x86-64 and natively on ARM64 Linux and
+  # macOS. build.zig keeps the safety checks of the engine itself in every mode;
+  # the HTTP/3 server around it has none here.
+  zig-quic-release:
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-latest, ubuntu-24.04-arm, macos-15]
+        tls: [aws-lc, zig]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Zig 0.17.1
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+
+      - name: Verify HTTP/3 against the ReleaseFast server
+        run: |
+          zig build -Dprofile=full -Dquic-backend=zig -Dtls-backend=${{ matrix.tls }} -Doptimize=ReleaseFast
+          python3 -m venv "$RUNNER_TEMP/quic-tests"
+          "$RUNNER_TEMP/quic-tests/bin/pip" install aioquic==1.9.2
+          "$RUNNER_TEMP/quic-tests/bin/python" tests/h3_abuse.py zig-out/bin/sluice-server --quic-backend zig
+          "$RUNNER_TEMP/quic-tests/bin/python" tests/route_metrics_h3.py zig-out/bin/sluice-server
+          "$RUNNER_TEMP/quic-tests/bin/python" tests/managed_routes.py zig-out/bin/sluice-server --http3
+          # The shutdown check reads /proc.
+          if [ "$RUNNER_OS" = Linux ]; then
+            "$RUNNER_TEMP/quic-tests/bin/python" tests/udp_idle_shutdown.py zig-out/bin/sluice-server
+          fi
+
+  # The unit tests of the engine and of its ngtcp2 API where no other job runs them.
+  zig-quic-native:
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04-arm, macos-15]
+        tls: [aws-lc, zig]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Zig 0.17.1
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+
+      - name: Run the QUIC and HTTP/3 tests (ReleaseSafe)
+        run: zig build test-quic-zig test-quic-recovery test-quic-abi test-http-wire -Dprofile=full -Dquic-backend=zig -Dtls-backend=${{ matrix.tls }} -Doptimize=ReleaseSafe --summary all
+
+  # Goodput of one 10 MB download on both QUIC backends over the same simulated
+  # networks, for reading only. Time in the simulation is virtual, so the Mbit/s
+  # say nothing about the machine; the processor time of a run does.
+  quic-goodput:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Zig 0.17.1
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+
+      - name: Build quic-goodput on both QUIC backends
+        run: |
+          for mode in ReleaseSafe ReleaseFast; do
+            for backend in zig ngtcp2; do
+              zig build quic-interop -Dprofile=full -Dquic-backend="$backend" -Dtls-backend=aws-lc -Doptimize="$mode" --prefix "$RUNNER_TEMP/$backend-$mode"
+            done
+          done
+
+      - name: Compare both QUIC backends
+        run: |
+          cat > "$RUNNER_TEMP/compare.py" <<'EOF'
+          import re, resource, statistics, subprocess, sys
+
+          def run(mode, backend, *small):
+              before = resource.getrusage(resource.RUSAGE_CHILDREN)
+              out = subprocess.run([f"{sys.argv[1]}/{backend}-{mode}/bin/quic-goodput", "21", *small],
+                                   check=True, capture_output=True, text=True).stderr
+              after = resource.getrusage(resource.RUSAGE_CHILDREN)
+              rows = dict((name, (float(rate), int(datagrams))) for name, rate, datagrams in
+                          re.findall(r"^(.+): median ([\d.]+) Mbit/s, .*, (\d+) datagrams$", out, re.M))
+              assert len(rows) == 6, out
+              return rows, after.ru_utime + after.ru_stime - before.ru_utime - before.ru_stime
+
+          model = next(line for line in open("/proc/cpuinfo") if line.startswith("model name"))
+          aes = "with" if re.search(r"^flags.*\baes\b", open("/proc/cpuinfo").read(), re.M) else "without"
+          print(f"## QUIC goodput\n\nCPU: {model.split(':', 1)[1].strip()}, {aes} AES instructions. 21 seeds per network.")
+          for mode in ("ReleaseSafe", "ReleaseFast"):
+              # Five runs in turns, for the processor time. The rates come from the seeds.
+              runs = [(run(mode, "zig"), run(mode, "ngtcp2"), run(mode, "ngtcp2", "small")) for _ in range(5)]
+              (zig, _), (ng, _), (small, _) = runs[0]
+              print(f"\n### {mode}\n\nMedian Mbit/s (datagrams of the server). The last column keeps ngtcp2 to 1200-octet datagrams, "
+                    "which is all that the Zig engine sends.\n")
+              print("| Network | zig | ngtcp2 | zig / ngtcp2 | ngtcp2, 1200 octets |\n| --- | --- | --- | --- | --- |")
+              for name in zig:
+                  cells = [f"{rows[name][0]:.2f} ({rows[name][1]})" for rows in (zig, ng, small)]
+                  print(f"| {name} | {cells[0]} | {cells[1]} | {zig[name][0] / ng[name][0]:.2f} | {cells[2]} |")
+              times = [statistics.median(result[at][1] for result in runs) for at in range(3)]
+              print(f"\nProcessor time of one run, median of 5: zig {times[0]:.2f} s, ngtcp2 {times[1]:.2f} s, "
+                    f"ngtcp2 with 1200 octets {times[2]:.2f} s.")
+          EOF
+          python3 "$RUNNER_TEMP/compare.py" "$RUNNER_TEMP" | tee "$RUNNER_TEMP/goodput.md"
+          cat "$RUNNER_TEMP/goodput.md" >> "$GITHUB_STEP_SUMMARY"
+
   zig-quic-backend:
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -560,7 +700,7 @@ jobs:
           "$RUNNER_TEMP/quic-tests/bin/pip" install aioquic==1.9.2
           for backend in aws-lc zig; do
             zig build -Dprofile=full -Dquic-backend=zig -Dtls-backend="$backend"
-            "$RUNNER_TEMP/quic-tests/bin/python" tests/h3_abuse.py zig-out/bin/sluice-server
+            "$RUNNER_TEMP/quic-tests/bin/python" tests/h3_abuse.py zig-out/bin/sluice-server --quic-backend zig
             "$RUNNER_TEMP/quic-tests/bin/python" tests/route_metrics_h3.py zig-out/bin/sluice-server
             "$RUNNER_TEMP/quic-tests/bin/python" tests/udp_idle_shutdown.py zig-out/bin/sluice-server
             python3 tests/managed_routes.py zig-out/bin/sluice-server --http3

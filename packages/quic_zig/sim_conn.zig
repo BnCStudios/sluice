@@ -286,8 +286,9 @@ pub fn sweep(gpa: std.mem.Allocator, scenario: Scenario, first: u64, count: u64,
 }
 
 /// Runs all `fates.len ^ length` combinations of fates for the first datagrams
-/// of two connections, on a network without any other fault.
-pub fn exhaust(gpa: std.mem.Allocator, scenario: Scenario, comptime length: usize, fates: []const sim_net.Fate, chain: u32) !void {
+/// of two connections, on a network without any other fault. Returns how many
+/// those were.
+pub fn exhaust(gpa: std.mem.Allocator, scenario: Scenario, comptime length: usize, fates: []const sim_net.Fate, chain: u32) !usize {
     var it: sim.Combinations(length) = .{ .fates = fates };
     while (it.next()) |chosen| {
         const run: sim.Run = .{
@@ -302,12 +303,13 @@ pub fn exhaust(gpa: std.mem.Allocator, scenario: Scenario, comptime length: usiz
         };
         if (scenario == .retry and result.retries == 0) return error.NoRetry;
     }
+    return it.index;
 }
 
 test "two connections complete whichever of their first datagrams are lost" {
     // `sim_audit.zig` goes further.
     for ([_]Scenario{ .clean, .retry }) |scenario| {
-        for ([_]u32{ 1000, 12_000 }) |chain| try exhaust(std.testing.allocator, scenario, 6, &.{ .deliver, .drop }, chain);
+        for ([_]u32{ 1000, 12_000 }) |chain| _ = try exhaust(std.testing.allocator, scenario, 6, &.{ .deliver, .drop }, chain);
     }
 }
 
