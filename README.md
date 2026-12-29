@@ -475,6 +475,8 @@ build.
   verified; P-521 ones are not, and are not offered.
 - `libcrypto` is still linked. It reads and writes certificates and keys, builds
   and checks certificate chains, and issues certificates.
+- The HTTP/3 layer's random callback still uses `RAND_bytes`. The QUIC engine
+  calls it to choose the packet number it skips; no key comes from it.
 - AES-GCM and QUIC header protection pick their code at run time: VAES with
   AVX2, AES-NI, or the ARMv8 instructions. A CPU without them gets bitsliced
   code without secret-dependent branches or lookups, which is 14 times slower
@@ -482,15 +484,15 @@ build.
 - Received text is written to the output buffer before its tag is checked, and
   zeroed if the check fails, as in AWS-LC.
 
-The same benchmark as above on the Zig TLS engine, medians of seven runs:
+The same benchmark as above on the Zig TLS engine, medians of nine runs:
 
 | | `aws-lc` | `zig` |
 | --- | --- | --- |
-| TLS 1.3 full handshakes | 982/s | 404/s |
-| TLS 1.3 resumed handshakes | 1290/s | 623/s |
-| TLS 1.2 full handshakes | 1679/s | 556/s |
-| TLS 1.2 resumed handshakes | 9615/s | 8783/s |
-| 16 KiB writes, AES-128-GCM | 417 MiB/s | 418 MiB/s |
+| TLS 1.3 full handshakes | 984/s | 405/s |
+| TLS 1.3 resumed handshakes | 1291/s | 622/s |
+| TLS 1.2 full handshakes | 1680/s | 561/s |
+| TLS 1.2 resumed handshakes | 9689/s | 9004/s |
+| 16 KiB writes, AES-128-GCM | 418 MiB/s | 418 MiB/s |
 | 16 KiB writes, ChaCha20-Poly1305 | 280 MiB/s | 101 MiB/s |
 
 `zig build test-crypto-vectors -Dcrypto-vectors` checks the code with
