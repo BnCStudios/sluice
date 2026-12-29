@@ -5,6 +5,7 @@ const builtin = @import("builtin");
 const build_options = @import("build_options");
 const core_io = @import("core_io");
 const http_wire = @import("http_wire");
+const pki = @import("pki");
 const windows_socket = @import("windows_socket.zig");
 const budget_mod = @import("budget.zig");
 const root = @import("root.zig");
@@ -115,6 +116,78 @@ test "SsrfPolicy allows opt-in loopback or RFC 1918 while keeping metadata block
     try std.testing.expect(isSsrfBlockedWithPolicy(.{ .v4 = .{ 169, 254, 169, 254 } }, rfc1918_only));
     // IPv6 cloud metadata fd00:ec2::254 remains blocked even when allow_rfc1918 is true!
     try std.testing.expect(isSsrfBlockedWithPolicy(.{ .v6 = .{ 0xFD, 0x00, 0x0E, 0xC2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x02, 0x54 } }, rfc1918_only));
+}
+
+/// Runs one connect path up to the address check. The canceled token ends a
+/// call that passes the check before it opens a socket.
+const AddressCheck = struct {
+    path: enum { http1, tls13, tls_connection },
+    tls_ctx: *const root.TlsClientContext,
+    harness: *const pki.x509.LoopbackMtlsHarness,
+
+    fn expect(self: AddressCheck, expected: anyerror, addr: core_io.Address, policy: SsrfPolicy) !void {
+        var token = CancelToken{};
+        token.cancel();
+        const opts = RequestOptions{ .ssrf_policy = policy, .cancel_token = &token };
+        var scratch: [512]u8 = undefined;
+        var body: [64]u8 = undefined;
+        const io = std.testing.io;
+        switch (self.path) {
+            .http1 => try std.testing.expectError(expected, requestHttp1(io, addr, opts, &scratch, &body)),
+            .tls13 => try std.testing.expectError(expected, requestTls13(io, addr, .{
+                .request = opts,
+                .harness = self.harness,
+            }, &scratch, &body)),
+            .tls_connection => try std.testing.expectError(expected, root.TlsClientConnection.connect(io, self.tls_ctx, addr, .{
+                .ssrf_policy = policy,
+                .cancel_token = &token,
+            })),
+        }
+    }
+
+    fn run(self: AddressCheck) !void {
+        const public_v4 = [4]u8{ 93, 184, 216, 34 };
+        const allow_all = SsrfPolicy{ .allow_loopback = true, .allow_rfc1918 = true };
+
+        // The dial uses ip_v6 when it is set, so a public ip_v4 must not hide it.
+        for ([_][]const u8{ "::1", "fd00:ec2::254", "::ffff:169.254.169.254", "fe80::1", "fd00::1" }) |text| {
+            const ip = try std.Io.net.Ip6Address.parse(text, 443);
+            try self.expect(error.SsrfBlocked, .{ .ip_v4 = public_v4, .ip_v6 = ip.bytes, .port = 443 }, .{});
+            try self.expect(error.SsrfBlocked, .fromPeer(.{ .ip6 = ip }), .{});
+            try self.expect(error.SsrfBlocked, core_io.os_driver.fromIpAddress(.{ .ip6 = ip }), .{});
+        }
+        for ([_][]const u8{ "fd00:ec2::254", "::ffff:169.254.169.254", "fe80::1" }) |text| {
+            const ip = try std.Io.net.Ip6Address.parse(text, 443);
+            try self.expect(error.SsrfBlocked, .{ .ip_v4 = public_v4, .ip_v6 = ip.bytes, .port = 443 }, allow_all);
+        }
+
+        // Permitted addresses pass, whatever ip_v4 holds for them.
+        const public_v6 = try std.Io.net.Ip6Address.parse("2606:2800:220:1::1", 443);
+        try self.expect(error.Canceled, .fromPeer(.{ .ip6 = public_v6 }), .{});
+        try self.expect(error.Canceled, core_io.os_driver.fromIpAddress(.{ .ip6 = .loopback(443) }), .{ .allow_loopback = true });
+        try self.expect(error.Canceled, .{ .ip_v4 = public_v4, .port = 443 }, .{});
+        try self.expect(error.SsrfBlocked, .{ .ip_v4 = .{ 169, 254, 169, 254 }, .port = 443 }, allow_all);
+    }
+};
+
+test "requestHttp1 checks the IPv6 address it dials against SsrfPolicy" {
+    try (AddressCheck{ .path = .http1, .tls_ctx = undefined, .harness = undefined }).run();
+}
+
+test "requestTls13 checks the IPv6 address it dials against SsrfPolicy" {
+    if (comptime !build_options.enable_tls) return error.SkipZigTest;
+    var harness = try pki.x509.LoopbackMtlsHarness.init("localhost", "DNS:localhost", "worker-1", "URI:spiffe://sluice/worker-1");
+    defer harness.deinit();
+    try (AddressCheck{ .path = .tls13, .tls_ctx = undefined, .harness = &harness }).run();
+}
+
+test "TlsClientConnection checks the IPv6 address it dials against SsrfPolicy" {
+    if (comptime !build_options.enable_tls) return error.SkipZigTest;
+    var harness = try pki.x509.LoopbackMtlsHarness.init("localhost", "DNS:localhost", "worker-1", "URI:spiffe://sluice/worker-1");
+    defer harness.deinit();
+    var ctx = try root.TlsClientContext.init(std.testing.io, .{ .harness = &harness });
+    defer ctx.deinit();
+    try (AddressCheck{ .path = .tls_connection, .tls_ctx = &ctx, .harness = &harness }).run();
 }
 
 test "executeOnTransport skips 1xx interim responses, decodes chunked/exact-fit bodies, and wipes wire_scratch" {

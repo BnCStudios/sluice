@@ -422,7 +422,7 @@ pub fn requestTls13(
         return error.SslSetHostFailed;
     }
     if (tls_opts.request.enforce_ssrf and
-        isSsrfBlockedWithPolicy(.{ .v4 = addr.ip_v4 }, tls_opts.request.ssrf_policy))
+        isSsrfBlockedWithPolicy(.fromAddress(addr), tls_opts.request.ssrf_policy))
     {
         return error.SsrfBlocked;
     }
