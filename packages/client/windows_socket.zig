@@ -39,7 +39,8 @@ pub fn writeWithCancel(io: std.Io, socket: windows.HANDLE, data: []const u8, dea
     return send(io, socket, data, deadline_ns, null, null, cancel);
 }
 
-/// While a send is blocked, the probe drains readable response bytes.
+/// While a send is blocked, the probe drains readable response bytes for as long
+/// as it `wantsInput`.
 pub fn writeWatching(io: std.Io, socket: windows.HANDLE, data: []const u8, deadline_ns: ?i96, probe: ResponseProbe) !usize {
     return send(io, socket, data, deadline_ns, null, probe, null);
 }
@@ -169,10 +170,15 @@ fn waitForSend(
         .TdiFlags = .{ .NORMAL = true, .PEEK = true },
     };
     while (!(try isSignaled(send_event))) {
+        const cur_dl = resolveDeadline(base_deadline_ns, dynamic_deadline);
+        if (!probe.wantsInput()) {
+            // Input that the probe leaves unread would complete every peek at once.
+            _ = try waitForEvent(io, &.{send_event}, cur_dl, cancel);
+            return;
+        }
         const read_event = try createEvent();
         defer _ = nt.NtClose(read_event);
         var iosb: windows.IO_STATUS_BLOCK = undefined;
-        const cur_dl = resolveDeadline(base_deadline_ns, dynamic_deadline);
         switch (nt.NtDeviceIoControlFile(socket, read_event, null, null, &iosb, windows.IOCTL.AFD.RECEIVE, &peek, @sizeOf(@TypeOf(peek)), null, 0)) {
             .SUCCESS => {},
             .PENDING => {
@@ -432,4 +438,40 @@ test "Windows accounts for a send completed while inspecting an interim response
     try std.testing.expectEqual(1, try write(io, peer.socket.handle, "H", deadline));
     try waitForSend(io, stream.socket.handle, event, deadline, null, .{ .ctx = &probe, .checkFn = Probe.check }, null);
     try std.testing.expect(probe.checked);
+}
+
+test "a blocked Windows send sleeps while the probe leaves input unread" {
+    if (comptime @import("builtin").os.tag != .windows) return error.SkipZigTest;
+    const io = std.testing.io;
+    const address: std.Io.net.IpAddress = .{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = 0 } };
+    var listener = try address.listen(io, .{});
+    defer listener.deinit(io);
+    const stream = try listener.socket.address.connect(io, .{ .mode = .stream });
+    defer stream.close(io);
+    const peer = try listener.accept(io);
+    defer peer.close(io);
+
+    // Stands for a send that does not complete.
+    const event = try createEvent();
+    defer _ = nt.NtClose(event);
+    const Probe = struct {
+        checks: usize = 0,
+        satisfied: bool = false,
+
+        /// Takes nothing, as after an accepted response.
+        fn check(ctx: *anyopaque) !void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.checks += 1;
+            self.satisfied = true;
+        }
+    };
+    var probe: Probe = .{};
+    try std.testing.expectEqual(6, try write(io, peer.socket.handle, "unread", std.Io.Clock.awake.now(io).nanoseconds + 2 * std.time.ns_per_s));
+    const deadline = std.Io.Clock.awake.now(io).nanoseconds + 200 * std.time.ns_per_ms;
+    try std.testing.expectError(error.ReadTimeout, waitForSend(io, stream.socket.handle, event, deadline, null, .{
+        .ctx = &probe,
+        .checkFn = Probe.check,
+        .satisfied = &probe.satisfied,
+    }, null));
+    try std.testing.expectEqual(1, probe.checks);
 }

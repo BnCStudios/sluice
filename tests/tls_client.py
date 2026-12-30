@@ -443,6 +443,17 @@ def main():
                 server.say(body)
                 expect(f"key updates during an upload over {suite}", finish(process), "ok status=200", f"{body}\n{body}\n")
 
+        # A kept connection serves the next calls without a second handshake.
+        for version in ("-tls1_2", "-tls1_3"):
+            with SServer(work, "p256", version, interactive=True) as server, \
+                    start("fetch", server.port, "--repeat", "3") as process:
+                for n in range(3):
+                    server.wait(rb"GET / HTTP/1\.1", n + 1)
+                    server.say(f"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{n}")
+                got = finish(process)
+                expect(f"three calls on one connection, {version}", got, "ok status=200", "0\nok status=200\n1\nok status=200\n2\n")
+                assert len(server.wait(connected)) == 1, server.summary()[-2000:]
+
         # Version floor.
         with SServer(work, "p256", "-tls1_2") as server:
             expect("TLS 1.2 server below the floor", client("fetch", server.port, "--tls13"), "error TlsAlert")
