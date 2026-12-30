@@ -1857,7 +1857,8 @@ test "cancellation and the time limit interrupt decoding" {
             .total_timeout_ms = if (cancels) 0 else 2_000,
         });
         _ = try exchange.receiveHead();
-        var task = try io.concurrent(Read.run, .{ exchange, if (cancels) 60_000 else 2_000 });
+        // Windows ends a sleep up to one clock tick early, so sleep past the limit.
+        var task = try io.concurrent(Read.run, .{ exchange, if (cancels) 60_000 else 2_200 });
         const result = if (cancels) blk: {
             pause(50) catch {};
             break :blk task.cancel(io);
