@@ -2,8 +2,9 @@
 //!
 //! An `https` server is offered HTTP/2 and HTTP/1.1. HTTP/2 is spoken only when
 //! the server chose it by ALPN; otherwise the same connection carries HTTP/1.1,
-//! one request after the other. Address checks, trust, pins and TLS versions are
-//! those of `fetch`.
+//! one request after the other. Trust, pins and TLS versions are those of
+//! `fetch`. Every address is checked against `ssrf_policy`; the caller's own
+//! `address_check` exists for `fetch` and `Connection`, not here.
 //!
 //! Two tasks belong to a connection. One reads and one writes, and neither holds
 //! `mutex` while it waits for the network. The mutex guards everything else: the
@@ -874,7 +875,7 @@ pub const HttpConnection = struct {
         const transport: root.Transport = .{ .ctx = self, .writeAllFn = refuseWrite, .readFn = readTransport };
         var len: usize = 0;
         const parsed = while (true) {
-            const parsed = http_wire.parseHttp1ResponseHead(head_buffer[0..len]) catch |err| switch (err) {
+            const parsed = root.parseHttp1ResponseHead(head_buffer[0..len]) catch |err| switch (err) {
                 error.Incomplete => {
                     if (len == head_buffer.len) return error.HeadersTooLarge;
                     const n = try readTransport(self, head_buffer[len..]);
@@ -908,6 +909,8 @@ pub const HttpConnection = struct {
             .parsed = parsed,
             .initial_body = head_buffer[parsed.body_offset..len],
             .method = if (is_head_request) .HEAD else .GET,
+            // Not read here: the checks below decide.
+            .connection = .spent,
         };
         const framed = head.isBodyless() or parsed.chunked or parsed.content_length != null;
         var blocks: root.BodyBlocks = try .init(&head, transport, scratch, std.math.maxInt(u64));

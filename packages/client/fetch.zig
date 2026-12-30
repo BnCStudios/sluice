@@ -233,15 +233,19 @@ pub const FetchOptions = struct {
     /// explicit opt-in here or `enforce_ssrf = false`.
     ssrf_policy: policy.SsrfPolicy = .{},
     enforce_ssrf: bool = true,
+    /// Refuses the whole call when it refuses one address of a name, whereas
+    /// `ssrf_policy` skips the addresses that it blocks.
     address_check: ?policy.AddressCheck = null,
-    /// `.browser` accepts responses with sloppy framing, as browsers do.
-    framing: http_wire.FramingRules = .strict,
-    /// Keeps the connection open after a complete response, and uses a kept one
-    /// for a `GET`, `HEAD` or `OPTIONS` without a body. The caller's trust,
-    /// TLS version and address rules hold for a kept connection as for a new
-    /// one. When a kept connection turns out to be closed before any response
-    /// byte, the request is sent again on a new one. Calls with `spki_pins`
-    /// always use their own connection.
+    head_repair: ?root.HeadRepair = null,
+    surplus: root.Surplus = .reject,
+    early_success: root.EarlySuccess = .fail,
+    /// Lends a kept connection to a `GET`, `HEAD` or `OPTIONS` without a body,
+    /// and keeps the connection open after its complete response. Every other
+    /// request opens and closes its own connection; see `IdleConnections`. The
+    /// caller's trust, TLS version and address rules hold for a kept connection
+    /// as for a new one. When a kept connection turns out to be closed before
+    /// any response byte, the request is sent again on a new one. Calls with
+    /// `spki_pins` always use their own connection.
     connections: ?*IdleConnections = null,
     /// Bounds name resolution, TCP connect and TLS handshake together. Zero
     /// disables a timeout, here and below.
@@ -263,7 +267,8 @@ pub const FetchOptions = struct {
 ///
 /// A server may answer before it has the whole request body. An early rejection
 /// is returned with `early_upload_response` set and the rest of the body unsent;
-/// an early success fails with `IncompleteUpload`, unless `framing` is `.browser`.
+/// an early success fails with `IncompleteUpload`, unless `early_success` says
+/// otherwise.
 ///
 /// Fails with `InvalidUrl`, `UnsupportedScheme` or `UrlTooLong` for a refused
 /// URL, `SsrfBlocked` when no resolved address is permitted, `ConnectTimeout`,
@@ -374,6 +379,17 @@ const Limits = struct {
     }
 };
 
+/// How an exchange leaves its connection.
+pub const Outcome = union(enum) {
+    /// A request without a body, a response that followed the rules, and nothing
+    /// left on either side. Only this has a connection for `IdleConnections`.
+    clean: Clean,
+    /// Everything else. The connection is closed.
+    spent: root.ClientResponse,
+
+    pub const Clean = struct { response: root.ClientResponse, conn: *Connection };
+};
+
 /// State of one call. The TLS client and the socket reader and writer point
 /// into it, so it stays at one address.
 const Exchange = struct {
@@ -397,8 +413,7 @@ const Exchange = struct {
 
     fn run(self: *Exchange) anyerror!root.ClientResponse {
         defer self.limits.enter(self.io, .finished);
-        const connections = if (self.options.spki_pins == null) self.options.connections else null;
-        const store = connections orelse {
+        const store = self.sharedConnections() orelse {
             const own = try self.gpa.create(Connection);
             self.conn = own;
             defer {
@@ -412,23 +427,21 @@ const Exchange = struct {
             return response;
         };
 
-        if (self.options.upload == null and self.options.body.len == 0 and self.options.method.isIdempotent()) {
-            if (store.take(self.io, self.key())) |kept| {
-                self.conn = kept;
-                const usable = self.permitted(kept.peer) catch |err| {
-                    kept.close();
-                    store.free(kept);
-                    return err;
-                };
-                if (usable) {
-                    if (self.requestKeeping(store)) |response| return response else |err| {
-                        if (self.answered or err == error.Canceled or err == error.TotalTimeout) return err;
-                    }
-                    self.limits.reconnect(self.io);
-                } else {
-                    kept.close();
-                    store.free(kept);
+        if (store.take(self.io, self.key())) |kept| {
+            self.conn = kept;
+            const usable = self.permitted(kept.peer) catch |err| {
+                kept.close();
+                store.free(kept);
+                return err;
+            };
+            if (usable) {
+                if (self.requestKeeping(store)) |response| return response else |err| {
+                    if (self.answered or err == error.Canceled or err == error.TotalTimeout) return err;
                 }
+                self.limits.reconnect(self.io);
+            } else {
+                kept.close();
+                store.free(kept);
             }
         }
         self.conn = try store.create();
@@ -437,6 +450,17 @@ const Exchange = struct {
             return err;
         };
         return self.requestKeeping(store);
+    }
+
+    /// The store to take a connection from and to leave one in. Null for a
+    /// request with a body: see `IdleConnections`.
+    fn sharedConnections(self: *const Exchange) ?*IdleConnections {
+        const options = self.options;
+        if (options.spki_pins != null or options.upload != null or options.body.len != 0) return null;
+        return switch (options.method) {
+            .GET, .HEAD, .OPTIONS => options.connections,
+            else => null,
+        };
     }
 
     fn key(self: *const Exchange) IdleConnections.Key {
@@ -471,21 +495,27 @@ const Exchange = struct {
     /// Runs the request on a connection that belongs to `store`, then keeps or
     /// closes it.
     fn requestKeeping(self: *Exchange, store: *IdleConnections) anyerror!root.ClientResponse {
+        switch (try self.settle(store)) {
+            .clean => |clean| {
+                store.keep(self.io, self.key(), clean);
+                return clean.response;
+            },
+            .spent => |response| return response,
+        }
+    }
+
+    fn settle(self: *Exchange, store: *IdleConnections) anyerror!Outcome {
         const response = self.request() catch |err| {
             self.conn.close();
             store.free(self.conn);
             return err;
         };
-        const reusable = root.responseAllowsKeepAlive(.{ .method = self.options.method, .keep_alive = true }, response) and
-            self.conn.isIdle();
-        if (reusable) {
-            store.keep(self.io, self.key(), self.conn);
-        } else {
-            if (!response.early_upload_response) self.end();
-            self.conn.close();
-            store.free(self.conn);
-        }
-        return response;
+        if (response.connection == .reusable and self.conn.isIdle())
+            return .{ .clean = .{ .response = response, .conn = self.conn } };
+        self.end();
+        self.conn.close();
+        store.free(self.conn);
+        return .{ .spent = response };
     }
 
     fn open(self: *Exchange) !void {
@@ -528,8 +558,10 @@ const Exchange = struct {
             .response_sink = self.options.response_sink,
             .max_body_bytes = self.options.max_body_bytes,
             .content_decoding = if (self.options.content_decoding) |options| .{ .gpa = self.gpa, .options = options } else null,
-            .framing = self.options.framing,
-            .keep_alive = self.options.connections != null and self.options.spki_pins == null,
+            .head_repair = self.options.head_repair,
+            .surplus = self.options.surplus,
+            .early_success = self.options.early_success,
+            .keep_alive = self.sharedConnections() != null,
         }, &self.scratch, self.response_buf);
         response.peer = self.conn.peer;
         return response;

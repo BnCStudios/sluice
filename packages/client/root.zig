@@ -17,10 +17,15 @@ pub const ChunkedDecoder = http_wire.ChunkedDecoder;
 pub const SseDecoder = http_wire.SseDecoder;
 pub const SseEvent = http_wire.SseEvent;
 pub const OutboundRequest = http_wire.OutboundRequest;
-pub const ParsedResponse = http_wire.ParsedResponse;
+/// Most fields in a response to this client. Proxies keep `http_wire.headers_max`.
+pub const response_headers_max = 128;
+pub const ParsedResponse = http_wire.ParsedResponseWithLimit(response_headers_max);
+pub const ResponseParseError = http_wire.ResponseParseError;
 pub const encodeHttp1Request = http_wire.encodeHttp1Request;
-pub const parseHttp1ResponseHead = http_wire.parseHttp1ResponseHead;
-pub const FramingRules = http_wire.FramingRules;
+
+pub fn parseHttp1ResponseHead(raw: []const u8) ResponseParseError!ParsedResponse {
+    return http_wire.parseHttp1ResponseHeadWithLimit(raw, response_headers_max);
+}
 
 pub const pool_capacity_max = policy.pool_capacity_max;
 pub const happy_eyeballs_delay_ms = policy.happy_eyeballs_delay_ms;
@@ -45,7 +50,7 @@ pub const TlsClientContext = tls_conn.TlsClientContext;
 pub const TlsConnectOptions = tls_conn.TlsConnectOptions;
 pub const ExchangeOutcome = tls_conn.ExchangeOutcome;
 pub const TlsClientConnection = tls_conn.TlsClientConnection;
-/// HTTP framing permits reuse only after the entire exchange has succeeded.
+/// Whether an exchange that has succeeded lets the connection carry another one.
 /// This does not check the underlying transport's health.
 pub const responseAllowsKeepAlive = tls_conn.responseAllowsKeepAlive;
 
@@ -127,6 +132,46 @@ pub const ResponseSink = struct {
     selectWriter: *const fn (*anyopaque, *const ResponseHead) anyerror!*std.Io.Writer,
 };
 
+/// Lets the caller accept a response head that breaks the rules, such as one
+/// with the same `Content-Length` twice. The parser stays strict: `repair` runs
+/// only for a complete head that it has refused, once for each, and the parser
+/// then judges the result. The connection carries no further request.
+///
+/// A proxy must not use this. The next recipient could read the original
+/// message in another way.
+pub const HeadRepair = struct {
+    ctx: ?*anyopaque = null,
+    /// Deletes bytes from a refused head and returns its new length,
+    /// or null to let the refusal stand.
+    ///
+    /// `head` runs from the status line through the empty line, and so must the
+    /// result. The callback has to correct every fault of the head at once.
+    repair: *const fn (ctx: ?*anyopaque, refused: ResponseParseError, head: []u8) ?usize,
+};
+
+/// What to do with bytes that arrive together with a response, but after its end.
+pub const Surplus = enum {
+    /// Fail with `UnexpectedResponseBytes`.
+    reject,
+    /// Drop them and close the connection after the response. A `Content-Length`
+    /// that is too small then cuts the body short without an error.
+    discard,
+};
+
+/// What to do when a server answers with success before it has the whole upload.
+pub const EarlySuccess = enum {
+    /// Fail with `IncompleteUpload`.
+    fail,
+    /// Send the rest, then read the response, and close the connection. The
+    /// response stays unread until then: a server that reads no more before
+    /// somebody takes its response stalls the upload into a timeout.
+    /// `early_upload_response` is set when the connection broke before the end.
+    finish_upload,
+};
+
+/// Whether a connection can carry another request after an exchange.
+pub const ConnectionState = enum { spent, reusable };
+
 pub const RequestOptions = struct {
     method: http_wire.Method = .GET,
     path: []const u8 = "/",
@@ -166,10 +211,9 @@ pub const RequestOptions = struct {
     /// Off by default: the body arrives as sent. `readResponseHead` callers
     /// decode with `ResponseHead.writeDecodedBodyTo`.
     content_decoding: ?ContentDecoding = null,
-    /// `.browser` also ignores bytes after the end of the response, as after a
-    /// `Content-Length` that is too small, instead of failing with
-    /// `UnexpectedResponseBytes`.
-    framing: FramingRules = .strict,
+    head_repair: ?HeadRepair = null,
+    surplus: Surplus = .reject,
+    early_success: EarlySuccess = .fail,
 };
 
 pub const ClientResponse = struct {
@@ -182,8 +226,11 @@ pub const ClientResponse = struct {
     early_upload_response: bool = false,
     /// Set when content codings were removed from the body.
     decoded: ?DecodedBody = null,
-    /// `FramingRules.browser` ignored bytes after the end of the response.
-    surplus_bytes: bool = false,
+    /// `reusable` after an exchange that followed the rules to its end, with
+    /// `RequestOptions.keep_alive`. It has no default, so that no response can
+    /// leave out the reason why a connection is spent. A server that ignored a
+    /// request body can still take it for the next request.
+    connection: ConnectionState,
     /// The server's address, set by `fetch`. A name can have several.
     peer: ?std.Io.net.IpAddress = null,
 
@@ -203,9 +250,9 @@ pub const ResponseHead = struct {
     /// Codings that a complete exchange removes from the body. Set before a
     /// `ResponseSink` is asked for its writer.
     decodes: ?content_coding.Codings = null,
-    framing: FramingRules = .strict,
-    /// See `ClientResponse.surplus_bytes`.
-    surplus_bytes: bool = false,
+    surplus: Surplus = .reject,
+    /// `ClientResponse.connection`, provided that the body is read to its end.
+    connection: ConnectionState,
 
     pub fn getHeader(self: *const ResponseHead, name: []const u8) ?[]const u8 {
         return self.parsed.getHeader(name);
@@ -224,8 +271,27 @@ pub const ResponseHead = struct {
     }
 
     fn foundSurplus(self: *ResponseHead) error{UnexpectedResponseBytes}!void {
-        if (self.framing == .strict) return error.UnexpectedResponseBytes;
-        self.surplus_bytes = true;
+        if (self.surplus == .reject) return error.UnexpectedResponseBytes;
+        self.connection = .spent;
+    }
+
+    /// This head as the answer to an upload that ends here.
+    fn endingUpload(self: ResponseHead) ResponseHead {
+        var head = self;
+        head.early_upload_response = true;
+        head.connection = .spent;
+        return head;
+    }
+
+    /// The response after its body was read to the end.
+    fn complete(self: *const ResponseHead, body: []const u8) ClientResponse {
+        return .{
+            .status = self.status,
+            .parsed = self.parsed,
+            .body = body,
+            .early_upload_response = self.early_upload_response,
+            .connection = self.connection,
+        };
     }
 
     /// Copies this response body once, starting with the bytes borrowed from head_buf.
@@ -524,14 +590,22 @@ const HeadReader = struct {
     interim_count: u32 = 0,
     interim_bytes_total: usize = 0,
     read_calls: u32 = 0,
+    /// The verdict on a head that cannot be used. It stays the same.
+    refused: ?ResponseParseError = null,
+    /// `HeadRepair` has changed this or an earlier, interim head.
+    repaired: bool = false,
 
     fn readHead(self: *HeadReader, transport: Transport, opts: RequestOptions, available_only: bool) !?ResponseHead {
+        if (self.refused) |err| return err;
         while (true) {
             while (self.total > 0) {
                 const check_slice = self.head_buf[0..@min(self.total, http_wire.header_bytes_max)];
-                const parsed = http_wire.parseHttp1ResponseHeadWith(check_slice, opts.framing) catch |err| switch (err) {
+                const parsed = parseHttp1ResponseHead(check_slice) catch |err| switch (err) {
                     error.Incomplete => break,
-                    else => return err,
+                    else => self.repairHead(opts.head_repair, err) catch |verdict| {
+                        self.refused = verdict;
+                        return verdict;
+                    },
                 };
                 // Skip 1xx interim responses (100 Continue, 102 Processing, 103 Early Hints),
                 // except 101 Switching Protocols, bounded by count and cumulative header bytes.
@@ -554,7 +628,8 @@ const HeadReader = struct {
                     .initial_body = self.head_buf[parsed.body_offset..self.total],
                     .method = opts.method,
                     .max_read_calls = opts.max_read_calls,
-                    .framing = opts.framing,
+                    .surplus = opts.surplus,
+                    .connection = if (self.repaired or !framingAllowsReuse(&opts, &parsed)) .spent else .reusable,
                 };
             }
 
@@ -570,7 +645,34 @@ const HeadReader = struct {
             self.total += n;
         }
     }
+
+    /// Offers the refused head at the start of the buffer to `repair` and returns
+    /// what the strict parser makes of the result.
+    fn repairHead(self: *HeadReader, head_repair: ?HeadRepair, refused: ResponseParseError) ResponseParseError!ParsedResponse {
+        const by = head_repair orelse return refused;
+        const received = self.head_buf[0..self.total];
+        const searched = received[0..@min(received.len, http_wire.header_bytes_max)];
+        const end = (std.mem.indexOf(u8, searched, "\r\n\r\n") orelse return refused) + 4;
+        self.repaired = true;
+        const len = by.repair(by.ctx, refused, received[0..end]) orelse return refused;
+        if (len > end) return refused;
+        // The parser sees the head alone and has to use all of it. Otherwise a
+        // bad repair could move the border between the head and the body.
+        const parsed = parseHttp1ResponseHead(received[0..len]) catch |err| return if (err == error.Incomplete) refused else err;
+        if (parsed.body_offset != len) return refused;
+        const body = received[end..];
+        std.mem.copyForwards(u8, received[len..][0..body.len], body);
+        self.total = len + body.len;
+        return parsed;
+    }
 };
+
+fn framingAllowsReuse(opts: *const RequestOptions, parsed: *const ParsedResponse) bool {
+    if (!opts.keep_alive or parsed.status == 101) return false;
+    const bodyless = opts.method == .HEAD or parsed.status < 200 or parsed.status == 204 or parsed.status == 304;
+    if (!bodyless and parsed.content_length == null and !parsed.chunked) return false;
+    return http_wire.connectionPersists(parsed.http_minor, parsed.headers[0..parsed.header_count]);
+}
 
 const UploadResponse = struct {
     receiver: *HeadReader,
@@ -588,8 +690,9 @@ const UploadResponse = struct {
         if (self.transport.readAvailableFn == null or self.accepted != null) return null;
         const head = (try self.receiver.readHead(self.transport, self.opts.*, true)) orelse return null;
         if (head.status >= 300) return head;
-        if (self.opts.framing == .strict) return error.IncompleteUpload;
+        if (self.opts.early_success == .fail) return error.IncompleteUpload;
         self.accepted = head;
+        self.accepted.?.connection = .spent;
         self.satisfied = true;
         return null;
     }
@@ -633,11 +736,7 @@ fn sendRequest(transport: Transport, opts: RequestOptions, wire_scratch: []u8, r
         var remaining = upload.length;
         while (remaining != 0) {
             try transport.checkActive();
-            if (try response.readAvailable()) |early| {
-                var early_resp = early;
-                early_resp.early_upload_response = true;
-                return early_resp;
-            }
+            if (try response.readAvailable()) |early| return early.endingUpload();
             const n: usize = @intCast(@min(remaining, wire_scratch.len));
             const block = wire_scratch[0..n];
             try upload.reader.readSliceAll(block);
@@ -650,20 +749,12 @@ fn sendRequest(transport: Transport, opts: RequestOptions, wire_scratch: []u8, r
                 // A server may close once it has answered, but one that takes no
                 // more of the upload has not accepted it.
                 const accepted = if (isTimeout(write_err)) null else response.accepted;
-                if (response.early orelse accepted) |early| {
-                    var early_resp = early;
-                    early_resp.early_upload_response = true;
-                    return early_resp;
-                }
+                if (response.early orelse accepted) |early| return early.endingUpload();
                 if (write_err == error.IncompleteUpload) return write_err;
                 if (response.readAvailable() catch |read_err| {
                     if (read_err == error.Canceled) return read_err;
                     return write_err;
-                }) |early| {
-                    var early_resp = early;
-                    early_resp.early_upload_response = true;
-                    return early_resp;
-                }
+                }) |early| return early.endingUpload();
                 return write_err;
             };
             remaining -= n;
@@ -708,13 +799,14 @@ fn executeOnTransportInner(
         const writer = try sink.selectWriter(sink.ctx, &head);
         defer std.crypto.secureZero(u8, wire_scratch);
         const body = try head.writeBodyDecoding(transport, writer, wire_scratch, opts.max_body_bytes, opts.max_body_bytes, opts.content_decoding);
-        return .{ .status = head.status, .parsed = head.parsed, .body = "", .streamed_bytes = body.written, .early_upload_response = head.early_upload_response, .surplus_bytes = head.surplus_bytes, .decoded = body.decoded };
+        var response = head.complete("");
+        response.streamed_bytes = body.written;
+        response.decoded = body.decoded;
+        return response;
     }
     const body_offset: usize = head.parsed.body_offset;
     var total = body_offset + head.initial_body.len;
-    if (head.isBodyless()) {
-        return .{ .status = head.status, .parsed = head.parsed, .body = resp_buf[body_offset..body_offset], .early_upload_response = head.early_upload_response, .surplus_bytes = head.surplus_bytes };
-    }
+    if (head.isBodyless()) return head.complete(resp_buf[body_offset..body_offset]);
     if (head.decodes != null) {
         const gpa = opts.content_decoding.?.gpa;
         // The decoded body replaces these bytes and can be longer.
@@ -725,14 +817,16 @@ fn executeOnTransportInner(
         var writer: std.Io.Writer = .fixed(body_buf);
         var scratch: [2 * 4096]u8 = undefined;
         const body = try head.writeBodyDecoding(transport, &writer, &scratch, opts.max_body_bytes, @min(body_buf.len, opts.max_body_bytes), opts.content_decoding);
-        return .{ .status = head.status, .parsed = head.parsed, .body = writer.buffered(), .early_upload_response = head.early_upload_response, .surplus_bytes = head.surplus_bytes, .decoded = body.decoded };
+        var response = head.complete(writer.buffered());
+        response.decoded = body.decoded;
+        return response;
     }
     if (head.parsed.chunked) {
         const body_buf = resp_buf[body_offset..];
         var writer: std.Io.Writer = .fixed(body_buf);
         var scratch: [2 * 4096]u8 = undefined;
         _ = try head.writeBodyTo(transport, &writer, &scratch, @min(body_buf.len, opts.max_body_bytes));
-        return .{ .status = head.status, .parsed = head.parsed, .body = writer.buffered(), .early_upload_response = head.early_upload_response, .surplus_bytes = head.surplus_bytes };
+        return head.complete(writer.buffered());
     }
 
     if (head.parsed.content_length) |cl| {
@@ -748,13 +842,7 @@ fn executeOnTransportInner(
             if (n == 0) return error.Incomplete;
             total += n;
         }
-        return .{
-            .status = head.status,
-            .parsed = head.parsed,
-            .body = resp_buf[body_offset..target_total],
-            .early_upload_response = head.early_upload_response,
-            .surplus_bytes = head.surplus_bytes,
-        };
+        return head.complete(resp_buf[body_offset..target_total]);
     }
 
     // Read until EOF when neither Content-Length nor chunked is present.
@@ -775,13 +863,7 @@ fn executeOnTransportInner(
         if (n == 0) break;
         total += n;
     }
-    return .{
-        .status = head.status,
-        .parsed = head.parsed,
-        .body = resp_buf[body_offset..total],
-        .early_upload_response = head.early_upload_response,
-        .surplus_bytes = head.surplus_bytes,
-    };
+    return head.complete(resp_buf[body_offset..total]);
 }
 
 /// Budget-backed TCP `Transport` enforcing `total_timeout_ms`, `idle_timeout_ms`,

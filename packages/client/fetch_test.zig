@@ -258,7 +258,7 @@ test "fetch sends a body larger than its buffers and bounds the response" {
 /// More than the socket buffers of both ends hold, so an unread upload stalls.
 const unread_body_bytes = 32 * 1024 * 1024;
 
-test "a browser's upload goes on after an early success" {
+test "an upload can go on after an early success, but its connection is not kept" {
     const serve = struct {
         fn serve(io: Io, stream: net.Stream) anyerror!void {
             var in: [2048]u8 = undefined;
@@ -286,15 +286,20 @@ test "a browser's upload goes on after an early success" {
         defer peer.stop();
         try testing.expectError(error.IncompleteUpload, root.fetch(testing.io, testing.allocator, peer.url(&url_buf, "http", "/"), options, &response));
     }
-    options.framing = .browser;
+    var connections: root.IdleConnections = .{ .gpa = testing.allocator };
+    defer connections.deinit(testing.io);
+    options.connections = &connections;
+    options.early_success = .finish_upload;
     try peer.start(serve);
     const reply = try root.fetch(testing.io, testing.allocator, peer.url(&url_buf, "http", "/"), options, &response);
     try testing.expectEqualStrings("data", reply.body);
     try testing.expect(!reply.early_upload_response);
+    try testing.expectEqual(.spent, reply.connection);
+    try testing.expectEqual(0, connections.len);
     try peer.finish();
 }
 
-test "a browser's upload times out when the server waits for its early response to be read" {
+test "an accepted upload times out when the server waits for its early response to be read" {
     const Server = struct {
         const block: [16 * 1024]u8 = @splat('d');
 
@@ -318,7 +323,7 @@ test "a browser's upload times out when the server waits for its early response 
         var options = local;
         options.method = .POST;
         options.body = body;
-        options.framing = .browser;
+        options.early_success = .finish_upload;
         if (expected == error.WriteTimeout) options.read_timeout_ms = 500 else options.total_timeout_ms = 500;
         var discarded: Io.Writer.Discarding = .init(&.{});
         options.response_sink = .{ .ctx = &discarded, .selectWriter = struct {
@@ -520,16 +525,61 @@ test "calls that share their connections use one again only for the same host an
     try testing.expectEqualStrings("ok", try origin.get("LOCALHOST", options));
     try origin.expectCounts(5, 2);
 
-    // Sending it twice could do something twice, so it gets a new connection.
+    // Sending it twice could do something twice, so it gets its own connection.
     options.method = .POST;
     try testing.expectEqualStrings("ok", try origin.get("127.0.0.1", options));
     try origin.expectCounts(6, 3);
-    try testing.expectEqual(3, connections.len);
+    try testing.expectEqual(2, connections.len);
 
     options.method = .GET;
     connections.idle_ms = 0;
     try testing.expectEqualStrings("ok", try origin.get("127.0.0.1", options));
     try origin.expectCounts(7, 4);
+}
+
+test "a request with a body neither takes a shared connection nor leaves one" {
+    // The server never looks at the body: it takes it for the next request.
+    const smuggled = "GET /admin HTTP/1.1\r\nX-Ignore: ";
+    const Case = struct { method: http_wire.Method, kind: enum { none, bytes, upload }, early_success: root.EarlySuccess = .fail };
+    for ([_]Case{
+        .{ .method = .POST, .kind = .bytes },
+        .{ .method = .POST, .kind = .bytes, .early_success = .finish_upload },
+        .{ .method = .POST, .kind = .upload, .early_success = .finish_upload },
+        .{ .method = .GET, .kind = .bytes },
+        .{ .method = .OPTIONS, .kind = .upload },
+        .{ .method = .POST, .kind = .none },
+        .{ .method = .DELETE, .kind = .none },
+    }) |case| {
+        errdefer std.debug.print("case: {}\n", .{case});
+        var origin: Origin = undefined;
+        // One more than expected, for a server that did get the smuggled request.
+        try origin.start(&@as([5]Origin.Step, @splat(Origin.ok)));
+        defer origin.stop();
+        var connections: root.IdleConnections = .{ .gpa = testing.allocator };
+        defer connections.deinit(testing.io);
+        const bodyless = sharing(&connections);
+        var reader: Io.Reader = .fixed(smuggled);
+        var options = bodyless;
+        options.method = case.method;
+        options.early_success = case.early_success;
+        switch (case.kind) {
+            .none => {},
+            .bytes => options.body = smuggled,
+            .upload => options.upload = .{ .reader = &reader, .length = smuggled.len },
+        }
+        // An early answer can also be seen before the body is out.
+        const early = if (origin.get("127.0.0.1", options)) |_| false else |err| err == error.IncompleteUpload;
+        try testing.expect(!early or case.early_success == .fail);
+        try testing.expectEqual(0, connections.len);
+        for (0..2) |_| try testing.expectEqualStrings("ok", try origin.get("127.0.0.1", bodyless));
+        try origin.expectCounts(3, 2);
+        try testing.expectEqual(1, connections.len);
+        // Nor does it take the one that is there now.
+        reader = .fixed(smuggled);
+        _ = origin.get("127.0.0.1", options) catch |err| try testing.expectEqual(error.IncompleteUpload, err);
+        try origin.expectCounts(4, 3);
+        try testing.expectEqual(1, connections.len);
+    }
 }
 
 test "a kept connection that the server closed is replaced, once and only before an answer" {
@@ -581,7 +631,16 @@ test "a connection is not kept after a response that leaves its state in doubt" 
         var connections: root.IdleConnections = .{ .gpa = testing.allocator };
         defer connections.deinit(testing.io);
         var options = sharing(&connections);
-        options.framing = .browser;
+        options.surplus = .discard;
+        options.head_repair = .{ .repair = struct {
+            fn dropLength(_: ?*anyopaque, refused: root.ResponseParseError, head: []u8) ?usize {
+                if (refused != error.AmbiguousFraming) return null;
+                const line = "Content-Length: 9\r\n";
+                const start = std.mem.indexOf(u8, head, line) orelse return null;
+                @memmove(head[start .. head.len - line.len], head[start + line.len ..]);
+                return head.len - line.len;
+            }
+        }.dropLength };
         for (0..2) |_| try testing.expectEqualStrings("ok", try origin.get("127.0.0.1", options));
         try origin.expectCounts(2, 2);
     }
@@ -590,16 +649,25 @@ test "a connection is not kept after a response that leaves its state in doubt" 
 test "the store closes the connection that was idle for longest when it is full" {
     const count = root.IdleConnections.capacity + 1;
     var origin: Origin = undefined;
-    try origin.start(&@as([count + 1]Origin.Step, @splat(Origin.ok)));
+    try origin.start(&@as([count + 2]Origin.Step, @splat(Origin.ok)));
     defer origin.stop();
     var connections: root.IdleConnections = .{ .gpa = testing.allocator };
     defer connections.deinit(testing.io);
-    // A POST always opens a connection.
+    // Calls with different root stores do not share a connection.
+    var stores: [count]root.FetchRoots = @splat(testRoots());
     var options = sharing(&connections);
-    options.method = .POST;
-    for (0..count) |_| _ = try origin.get("127.0.0.1", options);
+    for (&stores) |*roots| {
+        options.trust = .{ .roots = roots };
+        _ = try origin.get("127.0.0.1", options);
+    }
     try testing.expectEqual(root.IdleConnections.capacity, connections.len);
     try origin.expectCounts(count, count);
+    options.trust = .{ .roots = &stores[1] };
+    _ = try origin.get("127.0.0.1", options);
+    try origin.expectCounts(count + 1, count);
+    options.trust = .{ .roots = &stores[0] };
+    _ = try origin.get("127.0.0.1", options);
+    try origin.expectCounts(count + 2, count + 1);
 }
 
 /// `local` with a store.

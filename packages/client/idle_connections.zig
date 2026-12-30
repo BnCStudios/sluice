@@ -3,6 +3,11 @@
 //! A new HTTPS connection costs a TCP and a TLS handshake: at least two round
 //! trips and the public-key work. Pass one `IdleConnections` to many calls of
 //! `fetch` and later calls to the same server skip both.
+//!
+//! Only a `GET`, `HEAD` or `OPTIONS` without a body takes a connection from here
+//! or leaves one. A server can answer without reading the request body. It would
+//! then take the rest of that body for the start of the next request, so one
+//! caller's data would steer another caller's request.
 
 const std = @import("std");
 const core_io = @import("core_io");
@@ -91,8 +96,9 @@ pub const IdleConnections = struct {
         return null;
     }
 
-    /// Keeps an open connection whose last response is complete.
-    pub fn keep(self: *IdleConnections, io: Io, key: Key, conn: *Connection) void {
+    /// Keeps the open connection of an exchange that left nothing behind.
+    pub fn keep(self: *IdleConnections, io: Io, key: Key, clean: fetch.Outcome.Clean) void {
+        const conn = clean.conn;
         const idle: *Idle = @alignCast(@fieldParentPtr("conn", conn));
         conn.wipe();
         idle.key = key;

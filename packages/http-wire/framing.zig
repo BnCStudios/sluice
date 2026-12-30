@@ -22,8 +22,6 @@ const assert = std.debug.assert;
 
 pub const headers_max: u32 = 64;
 pub const header_bytes_max: u32 = 16 * 1024;
-/// Most response fields that `FramingRules.browser` accepts.
-pub const browser_response_headers_max: u32 = 128;
 
 pub const method_token_bytes_max: usize = 64;
 
@@ -293,11 +291,13 @@ pub fn isFieldValue(s: []const u8) bool {
     return true;
 }
 
-/// Longest request target, as long as the longest URL of the client.
+/// Longest request target to encode: that of the longest URL which the client
+/// accepts. Received targets are bounded by `header_bytes_max` instead.
 const target_bytes_max = 8192;
+const host_bytes_max = 4096;
 
-fn isCleanTargetOrHost(s: []const u8) bool {
-    if (s.len == 0 or s.len > target_bytes_max) return false;
+fn isCleanText(s: []const u8, bytes_max: usize) bool {
+    if (s.len == 0 or s.len > bytes_max) return false;
     for (s) |c| {
         if (c <= 0x20 or c >= 0x7F) return false;
     }
@@ -470,10 +470,10 @@ pub fn encodeHttp1Request(req: OutboundRequest, out: []u8) EncodeError![]const u
 /// Encodes just the request line and headers. A supplied length, including zero,
 /// emits one Content-Length field. The caller supplies the body separately.
 pub fn encodeHttp1RequestHead(req: OutboundRequest, content_length: ?u64, out: []u8) EncodeError![]const u8 {
-    if (!isCleanTargetOrHost(req.path) or (req.path[0] != '/' and !std.mem.eql(u8, req.path, "*"))) {
+    if (!isCleanText(req.path, target_bytes_max) or (req.path[0] != '/' and !std.mem.eql(u8, req.path, "*"))) {
         return error.InvalidRequestTarget;
     }
-    if (!isCleanTargetOrHost(req.host)) return error.InvalidHost;
+    if (!isCleanText(req.host, host_bytes_max)) return error.InvalidHost;
 
     const method_text = if (req.method_token) |tok| blk: {
         if (!isValidMethodToken(tok)) return error.InvalidMethod;
@@ -652,40 +652,30 @@ fn writeResponseHead(w: *std.Io.Writer, resp: OutboundResponse, reason: []const 
     try w.writeAll("\r\n");
 }
 
-pub const ParsedResponse = struct {
-    status: u16,
-    http_minor: u8 = 1,
-    headers: [browser_response_headers_max]Header = undefined,
-    header_count: u32 = 0,
-    content_length: ?u64 = null,
-    chunked: bool = false,
-    /// `FramingRules.browser` ignored a `Content-Length` next to
-    /// `Transfer-Encoding: chunked`. Close the connection after the response.
-    ignored_content_length: bool = false,
-    body_offset: u32 = 0,
+pub const ParsedResponse = ParsedResponseWithLimit(headers_max);
 
-    pub fn getHeader(self: *const ParsedResponse, target_name: []const u8) ?[]const u8 {
-        assert(self.header_count <= browser_response_headers_max);
-        for (self.headers[0..self.header_count]) |hdr| {
-            if (std.ascii.eqlIgnoreCase(hdr.name, target_name)) {
-                return hdr.value;
+/// Same syntax and borrowed fields with another room for fields.
+pub fn ParsedResponseWithLimit(comptime field_limit: usize) type {
+    return struct {
+        status: u16,
+        http_minor: u8 = 1,
+        headers: [field_limit]Header = undefined,
+        header_count: u32 = 0,
+        content_length: ?u64 = null,
+        chunked: bool = false,
+        body_offset: u32 = 0,
+
+        pub fn getHeader(self: *const @This(), target_name: []const u8) ?[]const u8 {
+            assert(self.header_count <= field_limit);
+            for (self.headers[0..self.header_count]) |hdr| {
+                if (std.ascii.eqlIgnoreCase(hdr.name, target_name)) {
+                    return hdr.value;
+                }
             }
+            return null;
         }
-        return null;
-    }
-};
-
-/// How to treat responses that break the rules for the length of a message.
-pub const FramingRules = enum {
-    /// Refuse them. Right for a proxy, and for a client of known servers.
-    strict,
-    /// Accept what browsers accept from the web, where RFC 9112 Section 6.3
-    /// lets a client recover: `Content-Length` repeated with one value,
-    /// `Transfer-Encoding: chunked` with a `Content-Length`, which is then
-    /// ignored, and up to `browser_response_headers_max` fields instead of
-    /// `headers_max`. An upload also goes on after an early success.
-    browser,
-};
+    };
+}
 
 pub const ResponseParseError = error{
     Incomplete,
@@ -702,10 +692,12 @@ pub const ResponseParseError = error{
 
 /// Zero-allocation sans-IO HTTP/1.1 response head parser with smuggling defense.
 pub fn parseHttp1ResponseHead(raw: []const u8) ResponseParseError!ParsedResponse {
-    return parseHttp1ResponseHeadWith(raw, .strict);
+    return parseHttp1ResponseHeadWithLimit(raw, headers_max);
 }
 
-pub fn parseHttp1ResponseHeadWith(raw: []const u8, framing: FramingRules) ResponseParseError!ParsedResponse {
+/// The limit is a part of the result's type, so that a head with more fields
+/// cannot reach code with room for `headers_max`, such as the proxy's.
+pub fn parseHttp1ResponseHeadWithLimit(raw: []const u8, comptime field_limit: usize) ResponseParseError!ParsedResponseWithLimit(field_limit) {
     const search_slice = raw[0..@min(raw.len, header_bytes_max)];
     const head_end = std.mem.indexOf(u8, search_slice, "\r\n\r\n") orelse {
         if (raw.len >= header_bytes_max) return error.HeadersTooLarge;
@@ -728,7 +720,7 @@ pub fn parseHttp1ResponseHeadWith(raw: []const u8, framing: FramingRules) Respon
     const status_code = std.fmt.parseInt(u16, status_str, 10) catch return error.InvalidStatusCode;
     if (status_code < 100 or status_code > 599) return error.InvalidStatusCode;
 
-    var resp = ParsedResponse{
+    var resp = ParsedResponseWithLimit(field_limit){
         .status = status_code,
         .http_minor = if (is_http10) 0 else 1,
         .body_offset = @intCast(head_end + 4),
@@ -739,7 +731,7 @@ pub fn parseHttp1ResponseHeadWith(raw: []const u8, framing: FramingRules) Respon
     while (lines.next()) |line| {
         if (line.len == 0) continue;
         if (line[0] == ' ' or line[0] == '\t') return error.ObsoleteLineFolding;
-        if (resp.header_count >= @as(u32, if (framing == .browser) browser_response_headers_max else headers_max)) return error.TooManyHeaders;
+        if (resp.header_count >= field_limit) return error.TooManyHeaders;
 
         const colon = std.mem.indexOfScalar(u8, line, ':') orelse return error.InvalidHeader;
         if (colon == 0) return error.InvalidHeader;
@@ -751,18 +743,13 @@ pub fn parseHttp1ResponseHeadWith(raw: []const u8, framing: FramingRules) Respon
         const value = std.mem.trim(u8, raw_val, " \t");
 
         if (std.ascii.eqlIgnoreCase(name, "Content-Length")) {
-            var lengths = std.mem.splitScalar(u8, value, ',');
-            while (lengths.next()) |raw_length| {
-                const length = if (framing == .browser) std.mem.trim(u8, raw_length, " \t") else value;
-                if (length.len == 0) return error.InvalidContentLength;
-                for (length) |ch| {
-                    if (ch < '0' or ch > '9') return error.InvalidContentLength;
-                }
-                const size = std.fmt.parseInt(u64, length, 10) catch return error.InvalidContentLength;
-                if (has_content_length and (framing == .strict or size != resp.content_length.?)) return error.DuplicateContentLength;
-                has_content_length = true;
-                resp.content_length = size;
+            if (has_content_length) return error.DuplicateContentLength;
+            has_content_length = true;
+            if (value.len == 0) return error.InvalidContentLength;
+            for (value) |ch| {
+                if (ch < '0' or ch > '9') return error.InvalidContentLength;
             }
+            resp.content_length = std.fmt.parseInt(u64, value, 10) catch return error.InvalidContentLength;
         } else if (std.ascii.eqlIgnoreCase(name, "Transfer-Encoding")) {
             has_transfer_encoding = true;
             try parseTransferEncodingValue(value, &resp.chunked);
@@ -772,11 +759,7 @@ pub fn parseHttp1ResponseHeadWith(raw: []const u8, framing: FramingRules) Respon
         resp.header_count += 1;
     }
 
-    if (has_content_length and has_transfer_encoding) {
-        if (framing == .strict) return error.AmbiguousFraming;
-        resp.content_length = null;
-        resp.ignored_content_length = true;
-    }
+    if (has_content_length and has_transfer_encoding) return error.AmbiguousFraming;
     return resp;
 }
 
@@ -1340,40 +1323,22 @@ test "request and response field grammar preserves valid octets and rejects sepa
     try std.testing.expectError(error.InvalidRequestLine, parseHttp1Head("GET * HTTP/1.1\r\nHost: example.test\r\n\r\n"));
 }
 
-fn repeated(comptime text: []const u8, comptime count: usize) []const u8 {
-    const all: [count][text.len]u8 = comptime @splat(text[0..text.len].*);
-    return std.mem.sliceAsBytes(&all);
-}
+test "the response field limit and the outbound target limit hold at their bounds" {
+    const field = "X: y\r\n";
+    inline for (.{ headers_max, 2 * headers_max }) |limit| {
+        const fields: [limit + 1][field.len]u8 = @splat(field.*);
+        const status = "HTTP/1.1 200 OK\r\n";
+        const most = status ++ comptime std.mem.sliceAsBytes(fields[0..limit]) ++ "\r\n";
+        const more = status ++ comptime std.mem.sliceAsBytes(&fields) ++ "\r\n";
+        try std.testing.expectEqual(limit, (try parseHttp1ResponseHeadWithLimit(most, limit)).header_count);
+        try std.testing.expectError(error.TooManyHeaders, parseHttp1ResponseHeadWithLimit(more, limit));
+        if (limit > headers_max) try std.testing.expectError(error.TooManyHeaders, parseHttp1ResponseHead(most));
+    }
 
-test "browser response framing recovers where strict framing refuses" {
-    const Case = struct { head: []const u8, strict: ResponseParseError, length: ?u64 = null, chunked: bool = false };
-    for ([_]Case{
-        .{ .head = "Content-Length: 5\r\nContent-Length: 5\r\n", .strict = error.DuplicateContentLength, .length = 5 },
-        .{ .head = "Content-Length: 5, 5\r\n", .strict = error.InvalidContentLength, .length = 5 },
-        .{ .head = "Transfer-Encoding: chunked\r\nContent-Length: 5\r\n", .strict = error.AmbiguousFraming, .chunked = true },
-        .{ .head = repeated("X: y\r\n", 128), .strict = error.TooManyHeaders },
-    }) |case| {
-        var raw: [1024]u8 = undefined;
-        const bytes = try std.fmt.bufPrint(&raw, "HTTP/1.1 200 OK\r\n{s}\r\n", .{case.head});
-        try std.testing.expectError(case.strict, parseHttp1ResponseHead(bytes));
-        const got = try parseHttp1ResponseHeadWith(bytes, .browser);
-        try std.testing.expectEqual(case.length, got.content_length);
-        try std.testing.expectEqual(case.chunked, got.chunked);
-        try std.testing.expectEqual(case.chunked, got.ignored_content_length);
-    }
-    const Refused = struct { []const u8, ResponseParseError };
-    for ([_]Refused{
-        .{ "Content-Length: 5\r\nContent-Length: 6\r\n", error.DuplicateContentLength },
-        .{ "Content-Length: 5, 6\r\n", error.DuplicateContentLength },
-        .{ "Content-Length: 5,\r\n", error.InvalidContentLength },
-        .{ "Content-Length: +5\r\n", error.InvalidContentLength },
-        .{ "Transfer-Encoding: gzip, chunked\r\n", error.AmbiguousFraming },
-        .{ "Transfer-Encoding: chunked, chunked\r\n", error.AmbiguousFraming },
-        .{ " folded\r\n", error.ObsoleteLineFolding },
-        .{ repeated("X: y\r\n", 129), error.TooManyHeaders },
-    }) |case| {
-        var raw: [1024]u8 = undefined;
-        const bytes = try std.fmt.bufPrint(&raw, "HTTP/1.1 200 OK\r\n{s}\r\n", .{case[0]});
-        try std.testing.expectError(case[1], parseHttp1ResponseHeadWith(bytes, .browser));
-    }
+    var wire: [target_bytes_max + 128]u8 = undefined;
+    const target = "/" ++ @as([target_bytes_max]u8, @splat('a'));
+    _ = try encodeHttp1Request(.{ .host = "example.test", .path = target[0..target_bytes_max] }, &wire);
+    try std.testing.expectError(error.InvalidRequestTarget, encodeHttp1Request(.{ .host = "example.test", .path = target }, &wire));
+    const host: [host_bytes_max + 1]u8 = @splat('a');
+    try std.testing.expectError(error.InvalidHost, encodeHttp1Request(.{ .host = &host }, &wire));
 }

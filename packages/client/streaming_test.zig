@@ -366,12 +366,14 @@ test "an accepted upload that fails ends with its response, but not after a time
         const result = client.executeOnTransport(.{ .ctx = &peer, .writeAllFn = Peer.send, .readFn = Peer.receive, .readAvailableFn = Peer.available }, .{
             .method = .PUT,
             .upload = .{ .reader = &reader, .length = body.len },
-            .framing = .browser,
+            .early_success = .finish_upload,
+            .keep_alive = true,
         }, &wire, &buf);
         if (i < 2) {
             const response = try result;
             try expectEqualStrings("ok", response.body);
             try expect(response.early_upload_response);
+            try expectEqual(.spent, response.connection);
         } else try expectError(failure, result);
         try expectEqual(3, peer.writes);
     }
@@ -436,15 +438,158 @@ test "streaming rejects overlapping exchange buffers before sending" {
     try expectEqualStrings("ok", response.body);
 }
 
-test "browser framing ignores prefetched bytes beyond the message and keeps the connection from reuse" {
-    const Case = struct { []const u8, []const u8, bool };
+const Repair = struct {
+    calls: usize = 0,
+    refused: ?client.ResponseParseError = null,
+
+    fn hook(self: *Repair) client.HeadRepair {
+        return .{ .ctx = self, .repair = repair };
+    }
+
+    /// Deletes a `Content-Length` that says the same as the first one or stands
+    /// next to `Transfer-Encoding`.
+    fn repair(ctx: ?*anyopaque, refused: client.ResponseParseError, head: []u8) ?usize {
+        const self: *Repair = @ptrCast(@alignCast(ctx.?));
+        self.calls += 1;
+        self.refused = refused;
+        if (refused != error.DuplicateContentLength and refused != error.AmbiguousFraming) return null;
+        const chunked = std.mem.indexOf(u8, head, "\r\nTransfer-Encoding:") != null;
+        var first: ?[]const u8 = null;
+        var lines = std.mem.splitSequence(u8, head, "\r\n");
+        var len: usize = 0;
+        while (lines.next()) |line| {
+            if (std.ascii.startsWithIgnoreCase(line, "Content-Length:")) {
+                if (chunked) continue;
+                if (first) |value| if (std.mem.eql(u8, value, line)) continue;
+                first = first orelse line;
+            }
+            std.mem.copyForwards(u8, head[len..][0..line.len], line);
+            len += line.len;
+            if (lines.peek() == null) break;
+            head[len..][0..2].* = "\r\n".*;
+            len += 2;
+        }
+        return len;
+    }
+};
+
+test "a head repair is asked only about refused heads and spends the connection" {
+    const Case = struct { bytes: []const u8, body: anyerror![]const u8, calls: usize, connection: client.ConnectionState = .spent };
     for ([_]Case{
-        .{ "Content-Length: 0\r\n\r\nextra", "", true },
-        .{ "Content-Length: 2\r\n\r\nokextra", "ok", true },
-        .{ "Transfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n\r\nextra", "ok", true },
-        .{ "Transfer-Encoding: chunked\r\nContent-Length: 9\r\n\r\n2\r\nok\r\n0\r\n\r\n", "ok", false },
-        .{ "Content-Length: 2, 2\r\nContent-Length: 2\r\n\r\nok", "ok", false },
-        .{ "Content-Length: 2\r\n\r\nok", "ok", false },
+        .{ .bytes = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok", .body = "ok", .calls = 0, .connection = .reusable },
+        .{ .bytes = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nX: y\r\nContent-Length: 2\r\n\r\nok", .body = "ok", .calls = 1 },
+        .{ .bytes = "HTTP/1.1 200 OK\r\nContent-Length: 9\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n", .body = "ok", .calls = 1 },
+        // An interim head spends the connection as well.
+        .{ .bytes = "HTTP/1.1 103 Early Hints\r\nContent-Length: 0\r\nContent-Length: 0\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok", .body = "ok", .calls = 1 },
+        // The strict parser has the last word, and the callback can decline.
+        .{ .bytes = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Length: 3\r\n\r\nok", .body = error.DuplicateContentLength, .calls = 1 },
+        .{ .bytes = "HTTP/1.1 200 OK\r\nContent-Length: +2\r\n\r\nok", .body = error.InvalidContentLength, .calls = 1 },
+    }, 0..) |case, index| {
+        for ([_]usize{ 1, 7, 256 }) |step| {
+            errdefer std.debug.print("case {d}, {d} bytes at a time\n", .{ index, step });
+            var wire: [256]u8 = undefined;
+            var response: [256]u8 = undefined;
+            var trickle: Trickle = .{ .response = case.bytes, .step = step };
+            var repair: Repair = .{};
+            const options: client.RequestOptions = .{ .keep_alive = true, .head_repair = repair.hook() };
+            const got = client.executeOnTransport(trickle.transport(), options, &wire, &response);
+            if (case.body) |body| {
+                const reply = try got;
+                try expectEqualStrings(body, reply.body);
+                try expectEqual(case.connection, reply.connection);
+                try expectEqual(case.connection == .reusable, client.responseAllowsKeepAlive(options, reply));
+            } else |err| {
+                try expectError(err, got);
+                try expectEqual(err, repair.refused.?);
+            }
+            try expectEqual(case.calls, repair.calls);
+        }
+    }
+}
+
+test "a head repair cannot move the end of the head" {
+    const bytes = "HTTP/1.1 200 OK\r\nContent-Length: 6\r\nContent-Length: 6\r\n\r\nX: y\r\n\r\n";
+    const end = comptime std.mem.indexOf(u8, bytes, "\r\n\r\n").? + 4;
+    const Broken = struct {
+        const head_len = end;
+
+        fn by(comptime len: usize) client.HeadRepair {
+            return .{
+                .repair = struct {
+                    fn repair(_: ?*anyopaque, _: client.ResponseParseError, head: []u8) ?usize {
+                        std.debug.assert(head.len == head_len);
+                        if (len == 1) {
+                            // Ends the head early.
+                            const inner = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+                            head[0..inner.len].* = inner.*;
+                            return inner.len + 5;
+                        }
+                        return len;
+                    }
+                }.repair,
+            };
+        }
+    };
+    for ([_]client.HeadRepair{
+        Broken.by(0),
+        Broken.by(1),
+        // Without the empty line, the body would supply one.
+        Broken.by("HTTP/1.1 200 OK\r\nContent-Length: 6\r\n".len),
+        Broken.by(end + 1),
+        // Changes nothing.
+        Broken.by(end),
+    }) |repair| {
+        var wire: [256]u8 = undefined;
+        var response: [256]u8 = undefined;
+        var trickle: Trickle = .{ .response = bytes, .step = 256 };
+        try expectError(error.DuplicateContentLength, client.executeOnTransport(trickle.transport(), .{ .head_repair = repair }, &wire, &response));
+    }
+}
+
+/// Answers with at most `step` bytes for each read.
+const Trickle = struct {
+    response: []const u8,
+    step: usize,
+
+    fn transport(self: *Trickle) client.Transport {
+        return .{ .ctx = self, .writeAllFn = send, .readFn = receive };
+    }
+
+    fn send(_: *anyopaque, _: []const u8) !void {}
+
+    fn receive(ctx: *anyopaque, dest: []u8) !usize {
+        const self: *Trickle = @ptrCast(@alignCast(ctx));
+        const n = @min(self.step, self.response.len, dest.len);
+        @memcpy(dest[0..n], self.response[0..n]);
+        self.response = self.response[n..];
+        return n;
+    }
+};
+
+test "the client reads 128 response fields and refuses 129" {
+    const field = "X: y\r\n";
+    const fields: [client.response_headers_max + 1][field.len]u8 = @splat(field.*);
+    for ([_]usize{ fields.len - 1, fields.len }) |count| {
+        var raw: [1024]u8 = undefined;
+        const bytes = try std.fmt.bufPrint(&raw, "HTTP/1.1 204 No Content\r\n{s}\r\n", .{std.mem.sliceAsBytes(fields[0..count])});
+        var wire: [256]u8 = undefined;
+        var response: [1024]u8 = undefined;
+        var trickle: Trickle = .{ .response = bytes, .step = 1024 };
+        const got = client.executeOnTransport(trickle.transport(), .{}, &wire, &response);
+        if (count == client.response_headers_max)
+            try expectEqual(count, (try got).parsed.header_count)
+        else
+            try expectError(error.TooManyHeaders, got);
+    }
+}
+
+test "discarded surplus spends the connection" {
+    const Case = struct { []const u8, []const u8, client.ConnectionState };
+    for ([_]Case{
+        .{ "Content-Length: 0\r\n\r\nextra", "", .spent },
+        .{ "Content-Length: 2\r\n\r\nokextra", "ok", .spent },
+        .{ "Transfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n\r\nextra", "ok", .spent },
+        .{ "Content-Length: 2\r\n\r\nok", "ok", .reusable },
     }, 0..) |case, index| {
         var raw: [160]u8 = undefined;
         const bytes = try std.fmt.bufPrint(&raw, "HTTP/1.1 200 OK\r\n{s}", .{case[0]});
@@ -455,12 +600,11 @@ test "browser framing ignores prefetched bytes beyond the message and keeps the 
             var head_buf: [160]u8 = undefined;
             var body_buf: [16]u8 = undefined;
             var writer: std.Io.Writer = .fixed(&body_buf);
-            const options: client.RequestOptions = .{ .framing = .browser, .keep_alive = true };
+            const options: client.RequestOptions = .{ .surplus = .discard, .keep_alive = true };
             var exchange: Exchange = .{ .request = .fixed(&request), .response = bytes };
             const buffered = try client.executeOnTransport(exchange.transport(), options, &wire, &head_buf);
             try expectEqualStrings(case[1], buffered.body);
-            try expectEqual(case[2], buffered.surplus_bytes);
-            try expectEqual(!case[2] and !buffered.parsed.ignored_content_length, client.responseAllowsKeepAlive(options, buffered));
+            try expectEqual(case[2], buffered.connection);
 
             var with_sink = options;
             with_sink.response_sink = .{ .ctx = &writer, .selectWriter = struct {
@@ -476,7 +620,7 @@ test "browser framing ignores prefetched bytes beyond the message and keeps the 
             };
             try expectEqualStrings(case[1], writer.buffered());
             // Bytes that were never read are for the caller to notice.
-            if (room == head_buf.len) try expectEqual(case[2], streamed.surplus_bytes);
+            if (room == head_buf.len) try expectEqual(case[2], streamed.connection);
         }
     }
 }

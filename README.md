@@ -149,11 +149,20 @@ const reply = try sluice.fetch(io, gpa, "https://example.com/items?limit=2", .{
   `SsrfBlocked` unless `ssrf_policy` allows them.
 - `address_check` adds a rule of the caller: a function that sees each address
   before it is dialed. Its error refuses the whole call, also when other
-  addresses of the name are fine.
-- `.framing = .browser` accepts responses that browsers accept and that the
-  default refuses: `Content-Length` repeated with one value or sent next to
-  `Transfer-Encoding: chunked`, bytes after the end of the response, and 128
-  fields instead of 64.
+  addresses of the name are fine, whereas `ssrf_policy` skips a blocked address
+  and dials the others.
+- A response can have 128 header fields. A malformed one fails, because the
+  parser is strict. Three options, off by default, serve callers that have to
+  live with misconfigured servers. A connection on which one of them took effect
+  is closed:
+  - `head_repair` is a function that sees a refused response head and can delete
+    bytes from it, such as a second `Content-Length`. The strict parser then
+    judges the result. It is for a client that consumes the response, never for
+    a proxy that passes it on.
+  - `.surplus = .discard` drops bytes after the end of a response instead of
+    failing with `UnexpectedResponseBytes`. A `Content-Length` that is too small
+    then cuts the body short without an error.
+  - `.early_success = .finish_upload` concerns uploads; see below.
 - `connect_timeout_ms` (10 s) covers name resolution, connect and TLS handshake.
   `read_timeout_ms` (30 s) bounds each wait for the peer and `total_timeout_ms`
   (60 s) bounds the call. They fail with `ConnectTimeout`, `ReadTimeout` or
@@ -163,7 +172,8 @@ const reply = try sluice.fetch(io, gpa, "https://example.com/items?limit=2", .{
 - A server can refuse an upload early, for example with `413`. The call then
   returns that response with `early_upload_response` set and leaves the rest of
   the body unsent. A success before the whole body was sent fails with
-  `IncompleteUpload`; with `.framing = .browser` the upload goes on instead.
+  `IncompleteUpload`; with `.early_success = .finish_upload` the upload goes on
+  and the response is read after it.
 - `.content_decoding = .{}` decodes compressed responses; see
   [Compressed responses](#compressed-responses). Without it a body arrives as
   sent.
@@ -177,11 +187,12 @@ const reply = try sluice.fetch(io, gpa, "https://example.com/items?limit=2", .{
   // .{ .connections = &connections } in the options of each call
   ```
 
-  Only `GET`, `HEAD` and `OPTIONS` without a body go out on a kept connection.
-  If it turns out to be closed before any byte of the response, the request is
-  sent again on a new one. Trust, TLS version and address rules apply to a kept
-  connection too, and a connection is closed instead of kept after a response
-  with doubtful framing.
+  Only `GET`, `HEAD` and `OPTIONS` without a body go out on a kept connection,
+  and only they leave one. A server that answers without reading a request body
+  could take the rest of it for the next request, so all other requests open
+  their own connection and close it. If a kept connection turns out to be closed
+  before any byte of the response, the request is sent again on a new one. Trust,
+  TLS version and address rules apply to a kept connection too.
 - `io` must support concurrency, as `std.Io.Threaded` does.
 
 `sluice.Connection` opens the same authenticated stream for another protocol.
@@ -204,8 +215,10 @@ A `Connection` has no time limits. Run its use in a task and cancel that task.
 
 `sluice.HttpConnection` keeps one connection to an origin and runs many requests
 on it, over HTTP/2 when the server chooses it by ALPN and one after the other
-over HTTP/1.1 otherwise. It is pure Zig in every profile. Trust, pins, minimum
-TLS version and address checks are those of `fetch`.
+over HTTP/1.1 otherwise. It is pure Zig in every profile. Trust, pins and minimum
+TLS version are those of `fetch`. Every address is checked against `ssrf_policy`,
+but there is no `address_check`: that option belongs to `fetch` and
+`sluice.Connection`.
 
 ```zig
 const conn = try sluice.HttpConnection.open(io, gpa, "https://example.com/", .{});
