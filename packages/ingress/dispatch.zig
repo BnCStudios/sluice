@@ -17,8 +17,19 @@ fn routing(table: *const state.Routing) state.admin_policy.Routing {
     return .application;
 }
 
+/// Who answers a request on the public listener. With an isolated operator
+/// listener, a proxy table owns `/admin/*` here like any other path.
+fn publicOperation(table: *const state.Routing, target: []const u8) state.admin_policy.Operation {
+    const mode = routing(table);
+    const operation = state.admin_policy.resolve(target, mode);
+    return switch (operation) {
+        .admin, .route_control, .sni_control => if (table.has_admin_listener and mode != .application) .upstream else operation,
+        .application, .upstream, .metrics => operation,
+    };
+}
+
 pub fn streamH2AtHeaders(table: *const state.Routing, host: []const u8, path: []const u8) bool {
-    if (state.admin_policy.resolve(path, routing(table)) != .upstream) return false;
+    if (publicOperation(table, path) != .upstream) return false;
     if (table.managed_routes) |*control| {
         const route = control.match(host, path) orelse return false;
         return route.upstream_h2c;
@@ -163,7 +174,7 @@ pub fn dispatchPumpRequestWithOptions(
 
     observation.method = parsed_head.method;
     const request_path = http_server.route_preview.pathWithoutQuery(parsed_head.path);
-    const operation = state.admin_policy.resolve(parsed_head.path, routing(table));
+    const operation = publicOperation(table, parsed_head.path);
     if (opts.control.admin_isolated.load(.acquire) and (operation == .admin or operation == .route_control or operation == .sni_control)) {
         if (ev.body_streaming) pump.abortRequestBody(ev.conn_id, ev.stream_id);
         observation.respond(pump, ev, &.{ .status = 404, .body = .{ .slice = "not found" } }) catch {};
@@ -198,7 +209,8 @@ pub fn dispatchPumpRequestWithOptions(
             observation.respond(pump, ev, &resp) catch {};
             return;
         }
-        if (decision.is_preflight) {
+        // A preflight never carries credentials; one with the operator's gets the 403 below.
+        if (decision.is_preflight and !proxy_operator_credential) {
             if (ev.body_streaming) pump.abortRequestBody(ev.conn_id, ev.stream_id);
             var resp = http_server.Response{ .status = 204 };
             endpoints.addCorsResponseHeaders(&resp, decision.allow_origin, vary_static_origin);

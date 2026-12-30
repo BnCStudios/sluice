@@ -109,10 +109,12 @@ pub const Config = struct {
     admin_token_path: ?[]const u8 = null,
     /// Optional loopback-only TCP address (`127.0.0.1:port`, `localhost:port`,
     /// or `[::1]:port`) for an isolated HTTP/1.1 admin listener. When set,
-    /// `/admin/*` returns 404 on the public TLS listener.
+    /// the public listener routes `/admin/*` to upstreams like any other path,
+    /// or returns 404 when it has no proxy routes.
     admin_listen: ?[]const u8 = null,
     /// Optional POSIX Unix domain socket path (`chmod 0600`) for an isolated
-    /// HTTP/1.1 admin listener. Mutually exclusive with `admin_listen`.
+    /// HTTP/1.1 admin listener, with the same effect on the public listener.
+    /// Mutually exclusive with `admin_listen`.
     admin_unix: ?[]const u8 = null,
     /// Optional atomic cell populated with the bound TCP port of `admin_listen`
     /// once listening (useful when `admin_listen` specifies port `0`).
@@ -218,7 +220,8 @@ const SavedShutdownSignals = struct {
     }
 };
 
-fn detectInheritedListenFds() core_io.listen_fds.ActivationError!?core_io.listen_fds.ActivationSet {
+/// Reads the inherited descriptors without taking ownership of them.
+fn peekInheritedListenFds() core_io.listen_fds.ActivationError!?core_io.listen_fds.ActivationSet {
     if (builtin.os.tag == .windows) return null;
     if (inherited_listen_fd_consumed.load(.acquire)) return null;
     const raw_fds = std.c.getenv("LISTEN_FDS") orelse return null;
@@ -229,9 +232,22 @@ fn detectInheritedListenFds() core_io.listen_fds.ActivationError!?core_io.listen
     const names_slice: ?[]const u8 = if (raw_names) |n| std.mem.span(n) else null;
     const self_pid: i32 = @intCast(std.c.getpid());
     const set = (try core_io.listen_fds.parseEnvWithNames(@intCast(self_pid), pid_slice, fds_slice, names_slice)) orelse return null;
-    if (set.count == 0) return null;
+    return if (set.count == 0) null else set;
+}
+
+fn detectInheritedListenFds() core_io.listen_fds.ActivationError!?core_io.listen_fds.ActivationSet {
+    const set = (try peekInheritedListenFds()) orelse return null;
     if (inherited_listen_fd_consumed.swap(true, .acq_rel)) return null;
     return set;
+}
+
+/// Route tables are compiled before the listeners open, so this looks ahead.
+fn expectsAdminListener(config: *const Config, activation: ?core_io.listen_fds.ActivationSet) !bool {
+    if (config.admin_listen != null or config.admin_unix != null) return true;
+    const set = activation orelse (if (config.use_inherited_listen_fd) try peekInheritedListenFds() else null) orelse return false;
+    // `takeByRole` skips adopted entries, so they open no listener here either.
+    for (set.slice(), 0..) |entry, i| if (entry.role == .admin and !set.isAdopted(@intCast(i))) return true;
+    return false;
 }
 
 /// Returns the value for the option just read, or null when the arguments end.
@@ -532,6 +548,7 @@ fn runOwned(allocator: std.mem.Allocator, io: std.Io, config: Config, storage: R
         routing.managed_routes = state.routes.Control.initWithOptions(allocator, io, path, raw, &why, .{
             .allow_static_routes = static_root != null,
             .allow_admission_routes = config.admission_dir != null,
+            .allow_admin_routes = try expectsAdminListener(&config, activation),
         }) catch |err| {
             if (why) |v| std.debug.print("route {d}: {s}\n", .{ v.route_index, v.reason });
             return err;
@@ -770,6 +787,7 @@ fn runOwned(allocator: std.mem.Allocator, io: std.Io, config: Config, storage: R
         al.control = control;
         al.traffic = traffic;
         al.table = routing;
+        routing.has_admin_listener = true;
     }
 
     if (config.startup_lifecycle != null) {
@@ -1750,6 +1768,40 @@ test "caller-owned server recovers from failed startup and adopts only explicit 
     });
     try std.testing.expectEqual(socket.port, port.load(.acquire));
     try std.testing.expectEqual(consumed, inherited_listen_fd_consumed.load(.acquire));
+}
+
+test "an admin descriptor adopted earlier does not open /admin/ route prefixes" {
+    if (!build_options.enable_tls or builtin.os.tag == .windows) return error.SkipZigTest;
+    const t = std.testing;
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "routes.json", .data = "{\"routes\":[{\"host\":\"app.test\",\"path_prefix\":\"/admin/reports\",\"upstream_host\":\"127.0.0.1\",\"upstream_port\":1}]}" });
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const routes_file = path_buf[0..try tmp.dir.realPathFile(io, "routes.json", &path_buf)];
+    const server = try t.allocator.create(Server);
+    defer t.allocator.destroy(server);
+    server.init();
+    const stop = std.atomic.Value(bool).init(true);
+    for ([_]bool{ true, false }) |adopted| {
+        const https = try bindDetachedLoopbackTcpFd(io);
+        const admin = try bindDetachedLoopbackTcpFd(io);
+        var set = try core_io.listen_fds.ActivationSet.fromSlice(&.{
+            .{ .fd = https.fd, .name = "https" },
+            .{ .fd = admin.fd, .name = "admin" },
+        });
+        // The caller keeps a descriptor that it adopted before the run.
+        if (adopted) _ = set.takeByRole(.admin).?;
+        defer if (adopted) core_io.poller.closeSocket(@intCast(admin.fd));
+        const result = server.run(t.allocator, io, .{
+            .port = 0,
+            .admin_token = "operator",
+            .routes_path = routes_file,
+            .inherited_fds = set,
+            .stop_requested = &stop,
+        });
+        if (adopted) try t.expectError(error.InvalidRoute, result) else try result;
+    }
 }
 
 test "ingress.run adopts named LISTEN_FDS (https, http, admin) and closes unused fds" {

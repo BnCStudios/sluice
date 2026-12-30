@@ -841,7 +841,8 @@ test "Server.run supports embedded paused startup, zero-downtime handover, and b
         .server = server_a,
         .routes_path = routes_path,
         .static_root = static_root,
-        .routes_doc = "{\"routes\":[{\"host\":\"app.embed.test\",\"path_prefix\":\"/\",\"static_dir\":\"gen-a\"}]}",
+        .routes_doc = "{\"routes\":[{\"host\":\"app.embed.test\",\"path_prefix\":\"/\",\"static_dir\":\"gen-a\"}," ++
+            "{\"host\":\"proxy.embed.test\",\"path_prefix\":\"/\",\"upstream_host\":\"127.0.0.1\",\"upstream_port\":1}]}",
         .op_id = "boot-gen-a",
         .cert = &sni_cert,
         .set = set_a,
@@ -867,14 +868,15 @@ test "Server.run supports embedded paused startup, zero-downtime handover, and b
     try testing.expectEqualStrings("generation-a", r_a.body);
 
     // 2. Public listener isolates all admin paths (404) without any admin listener/token.
-    for ([_][]const u8{ "/admin/health", "/admin/handover", "/admin/routes", "/admin/sni" }) |admin_path| {
+    // The proxied host has a closed upstream, so a forwarded request would not answer 404.
+    for ([_][]const u8{ "app.embed.test", "proxy.embed.test" }) |admin_host| for ([_][]const u8{ "/admin/health", "/admin/handover", "/admin/routes", "/admin/sni" }) |admin_path| {
         const r_admin = try client.requestTls13(io, addr, .{
-            .request = .{ .host = "app.embed.test", .path = admin_path, .ssrf_policy = allow_local, .read_timeout_ms = 2_000 },
+            .request = .{ .host = admin_host, .path = admin_path, .ssrf_policy = allow_local, .read_timeout_ms = 2_000 },
             .server_name = "app.embed.test",
             .verify_peer = false,
         }, &wire_scratch, &resp_buf);
         try testing.expectEqual(@as(u16, 404), r_admin.status);
-    }
+    };
 
     // 3. Startup callback ran exactly once (never on request hot path).
     try testing.expectEqual(@as(u32, 1), gen_a.hook_calls.load(.acquire));

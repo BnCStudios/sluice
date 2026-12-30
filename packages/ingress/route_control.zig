@@ -440,7 +440,7 @@ pub fn offlineDiff(init: std.process.Init, old_path: []const u8, new_path: []con
         count += 1;
         table.* = .{};
         var why: ?preview.Diagnostic = null;
-        preview.compileWithOptions(gpa, raw, table, &why, .{ .allow_static_routes = true, .allow_admission_routes = true }) catch |err| {
+        preview.compileWithOptions(gpa, raw, table, &why, .{ .allow_static_routes = true, .allow_admission_routes = true, .allow_admin_routes = true }) catch |err| {
             if (why) |v| std.debug.print("{s}: route {d}: {s}\n", .{ path, v.route_index, v.reason });
             return err;
         };
