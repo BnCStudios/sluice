@@ -27,3 +27,12 @@ We review reports promptly and coordinate fixes alongside an updated regression 
 Builds with TLS use the Zig engine in `packages/tls/zig_tls` unless they are built with `-Dtls-backend=aws-lc`, which selects AWS-LC's `libssl`. Say in a report which one the build uses. If a problem is in the Zig engine only, a build with `-Dtls-backend=aws-lc` avoids it without other changes. The README lists where the Zig engine is stricter than `libssl` on purpose; a peer that it refuses there is not a vulnerability, but one that it accepts and `libssl` refuses may be.
 
 CI runs the package tests, the server's end-to-end tests, AWS-LC's protocol tests, a call-by-call comparison with `libssl` and connections with OpenSSL and Go against the Zig engine on every change, and tlsfuzzer and TLS-Anvil every night.
+
+## Revocation & Handover
+
+Certificate revocations are held in memory and do **not** survive a restart. When replacing a serving process (`A`) with a new generation (`B`, started with `--start-paused`):
+
+1. Apply routes to `B` via `/admin/routes/apply` (with ETag and idempotency key) and install each PEM bundle at `/admin/sni/<host>`.
+2. Replay **all** revocations on `B` before calling `POST /admin/activate`: replay `POST /admin/cluster/revoke-sync/:version/:serial` in order starting at version `1`, and separately reapply any direct additions made via `POST /admin/revocations/add` (those do not advance `revocation_version`). If you cannot account for every revocation, keep `A` serving and `B` paused.
+3. Verify `GET /admin/handover` on `B`, then activate with `POST /admin/activate` using `B`'s route and SNI generations (and optional `identity_sha256` / `revocation_version` checks). Remember that `revocation_version` alone does not prove completeness if direct additions were used.
+4. For urgent revocations, update every serving generation in place or isolate stale generations immediately. `POST /admin/drain` only stops new accepts; existing held connections (including WebSockets) continue until `--drain-timeout-ms` expires.

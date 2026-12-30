@@ -93,7 +93,7 @@ For airgapped CI containers: `-Dprofile=core` needs no network fetches at all. F
 
 ## Binaries & Security
 
-CLI binaries (`sluice-server`, `sluice-client`, `sluice-load`, `sluice-audit`) support `--help` for all runtime flags. For security reporting, see [SECURITY.md](SECURITY.md). For contributor conventions and build/test lanes, see [AGENTS.md](AGENTS.md).
+CLI binaries (`sluice-server`, `sluice-client`, `sluice-load`, `sluice-audit`) support `--help` for all runtime flags. For security reporting and certificate revocation/handover procedures, see [SECURITY.md](SECURITY.md). For contributor conventions and build/test lanes, see [AGENTS.md](AGENTS.md).
 
 ## License
 
