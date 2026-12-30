@@ -746,16 +746,16 @@ fn sendRequest(transport: Transport, opts: RequestOptions, wire_scratch: []u8, r
                 transport.writeAllFn(transport.ctx, block);
             sent catch |write_err| {
                 if (write_err == error.Canceled and response.early == null) return write_err;
+                if (response.early == null and response.accepted == null) {
+                    if (write_err == error.IncompleteUpload) return write_err;
+                    response.early = response.readAvailable() catch |read_err|
+                        return if (read_err == error.Canceled) read_err else write_err;
+                }
                 // A server may close once it has answered, but one that takes no
                 // more of the upload has not accepted it.
                 const accepted = if (isTimeout(write_err)) null else response.accepted;
-                if (response.early orelse accepted) |early| return early.endingUpload();
-                if (write_err == error.IncompleteUpload) return write_err;
-                if (response.readAvailable() catch |read_err| {
-                    if (read_err == error.Canceled) return read_err;
-                    return write_err;
-                }) |early| return early.endingUpload();
-                return write_err;
+                const answer = response.early orelse accepted orelse return write_err;
+                return answer.endingUpload();
             };
             remaining -= n;
         }

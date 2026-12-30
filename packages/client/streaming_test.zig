@@ -333,6 +333,8 @@ test "an accepted upload that fails ends with its response, but not after a time
     const Peer = struct {
         failure: anyerror,
         response: []const u8 = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok",
+        /// The response arrives with this write. The third one fails.
+        answers_at: usize,
         writes: usize = 0,
 
         fn send(ctx: *anyopaque, _: []const u8) !void {
@@ -345,7 +347,7 @@ test "an accepted upload that fails ends with its response, but not after a time
         }
         fn available(ctx: *anyopaque, buf: []u8) !?usize {
             const self: *@This() = @ptrCast(@alignCast(ctx));
-            if (self.writes < 2) return null;
+            if (self.writes < self.answers_at) return null;
             const n = @min(self.response.len, buf.len);
             @memcpy(buf[0..n], self.response[0..n]);
             self.response = self.response[n..];
@@ -358,8 +360,8 @@ test "an accepted upload that fails ends with its response, but not after a time
         error.WriteTimeout,          error.ReadTimeout,
         error.IdleTimeout,           error.TotalTimeout,
         error.Timeout,               error.Canceled,
-    }, 0..) |failure, i| {
-        var peer: Peer = .{ .failure = failure };
+    }, 0..) |failure, i| for ([_]usize{ 2, 3 }) |answers_at| {
+        var peer: Peer = .{ .failure = failure, .answers_at = answers_at };
         var reader: std.Io.Reader = .fixed(&body);
         var wire: [96]u8 = undefined;
         var buf: [96]u8 = undefined;
@@ -376,7 +378,7 @@ test "an accepted upload that fails ends with its response, but not after a time
             try expectEqual(.spent, response.connection);
         } else try expectError(failure, result);
         try expectEqual(3, peer.writes);
-    }
+    };
 }
 
 test "buffered and streamed responses reject prefetched bytes beyond the message" {
