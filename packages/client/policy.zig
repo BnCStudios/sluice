@@ -43,7 +43,8 @@ pub const AddressCheck = struct {
 
 /// Post-DNS SSRF guard: returns true if the resolved IP must be blocked for
 /// untrusted outbound requests (loopback, private RFC 1918, CGNAT, link-local /
-/// cloud metadata 169.254.169.254, multicast, IPv6 ULA/loopback/link-local,
+/// cloud metadata 169.254.169.254, protocol assignments, benchmarking,
+/// multicast, IPv6 ULA/loopback/link-local,
 /// and IPv4-mapped IPv6 addresses).
 pub fn isSsrfBlocked(ip: IpAddr) bool {
     return isSsrfBlockedWithPolicy(ip, .{});
@@ -64,6 +65,8 @@ fn isIpv4Blocked(a: [4]u8, policy: SsrfPolicy) bool {
     if (a[0] == 0) return true; // 0.0.0.0/8
     if (a[0] == 169 and a[1] == 254) return true; // 169.254.0.0/16 (link-local & cloud metadata)
     if (a[0] == 100 and (a[1] >= 64 and a[1] <= 127)) return true; // 100.64.0.0/10 (CGNAT)
+    if (a[0] == 192 and a[1] == 0 and a[2] == 0) return true; // 192.0.0.0/24 (IETF protocol assignments)
+    if (a[0] == 198 and (a[1] == 18 or a[1] == 19)) return true; // 198.18.0.0/15 (benchmarking)
     if (a[0] >= 224) return true; // multicast (224/4) & reserved/broadcast (240/4)
     if (a[0] == 127) return !policy.allow_loopback; // 127.0.0.0/8 (loopback)
     if (a[0] == 10) return !policy.allow_rfc1918; // 10.0.0.0/8 (RFC 1918)
