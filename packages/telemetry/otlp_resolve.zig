@@ -5,22 +5,10 @@
 //! starts a short-lived helper process from a configured argv, normally the
 //! server's own executable with a private subcommand. The helper runs the
 //! normal system host lookup and writes a bounded address list to stdout.
-//! The parent reads the list under the attempt deadline, then kills and reaps
-//! the helper before `Resolver.lookup` returns, also on error and
-//! cancellation. The helper also exits by itself once the lifetime it was
-//! given has passed, which bounds a helper whose parent died unexpectedly.
 //!
-//! The parent owns the helper from the moment it exists. On Linux it is
-//! forked and executed with raw system calls; a failed exec is reported over
-//! a close-on-exec pipe, and the forked child is reaped and its pipes closed
-//! before the error returns. macOS uses `posix_spawn`, which creates no child
-//! when the exec fails, and Windows uses `CreateProcess` through std, which
-//! behaves the same. No path waits for any process other than the helper.
-//!
-//! Helper output is one address per line, IPv4 dotted decimal or IPv6 text
-//! without brackets or scope, followed by the line `end`. The helper leaves
-//! out scoped and link-local IPv6 addresses, which need an interface that
-//! this format cannot carry.
+//! `Resolver` is the parent side, `helperMain` the helper side, `writeOutput`
+//! the format between them and `spawnHelper` the start of the process. No path
+//! waits for any process other than the helper.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -116,6 +104,10 @@ pub fn writeText(address: IpAddress, w: *std.Io.Writer) std.Io.Writer.Error!void
     }
 }
 
+/// Helper output is one address per line, IPv4 dotted decimal or IPv6 text
+/// without brackets or scope, followed by the line `end`. The helper leaves
+/// out scoped and link-local IPv6 addresses, which need an interface that
+/// this format cannot carry.
 fn writeOutput(addresses: *const Addresses, w: *std.Io.Writer) std.Io.Writer.Error!void {
     for (addresses.slice()) |address| {
         try writeText(address, w);
@@ -147,6 +139,7 @@ pub fn parseOutput(text: []const u8) error{MalformedResolverOutput}!Addresses {
 /// Helper process body: resolves `host` with the system lookup and writes
 /// the address list to stdout. The process ends at once with status
 /// `exit_expired` once `lifetime_ms` (decimal milliseconds) has passed.
+/// That bounds a helper whose parent died unexpectedly.
 pub fn helperMain(io: std.Io, host: []const u8, lifetime_ms: []const u8) !void {
     return serveHelper(io, host, lifetime_ms, lookupSystem);
 }
@@ -283,6 +276,8 @@ pub const Resolver = struct {
     }
 
     /// Returns the cached addresses, or runs one helper bounded by `deadline`.
+    /// The address list is read under the deadline, and the helper is killed and
+    /// reaped before this returns, also on error and cancellation.
     pub fn lookup(self: *Resolver, io: std.Io, host: []const u8, deadline: std.Io.Clock.Timestamp) !Addresses {
         if (self.fresh_until) |until| {
             if (until.durationFromNow(io).raw.nanoseconds > 0) return self.cached;
@@ -365,6 +360,13 @@ fn helperId(child: *const Child) HelperId {
 /// Starts the helper. On success the helper exec'd and the returned child,
 /// with its stdout pipe, must be passed to `terminate`. On error no process
 /// and no descriptor of the attempt remain.
+///
+/// The parent owns the helper from the moment it exists. On Linux it is forked
+/// and executed with raw system calls; a failed exec is reported over a
+/// close-on-exec pipe, and the forked child is reaped and its pipes closed before
+/// the error returns. macOS uses `posix_spawn`, which creates no child when the
+/// exec fails, and Windows uses `CreateProcess` through std, which behaves the
+/// same.
 fn spawnHelper(io: std.Io, argv: *const Argv, environ: std.process.Environ) SpawnError!Child {
     return switch (native_os) {
         .linux => spawnLinux(io, argv.posix(), environ.block.slice.ptr),

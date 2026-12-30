@@ -1,6 +1,7 @@
 //! URL, loopback HTTP, timeout and trust tests for the one-call client.
 
 const std = @import("std");
+const core_io = @import("core_io");
 const builtin = @import("builtin");
 const build_options = @import("build_options");
 const http_wire = @import("http_wire");
@@ -257,6 +258,122 @@ test "fetch sends a body larger than its buffers and bounds the response" {
 /// More than the socket buffers of both ends hold, so an unread upload stalls.
 const unread_body_bytes = 32 * 1024 * 1024;
 
+test "an upload can go on after an early success, but its connection is not kept" {
+    const serve = struct {
+        fn serve(io: Io, stream: net.Stream) anyerror!void {
+            var in: [2048]u8 = undefined;
+            var reader = stream.reader(io, &in);
+            var writer = stream.writer(io, &.{});
+            _ = try readHead(&reader.interface);
+            try writer.interface.writeAll("HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nda");
+            // By now the upload waits for room in the socket buffers.
+            try io.sleep(.fromMilliseconds(100), .awake);
+            try reader.interface.discardAll(unread_body_bytes);
+            try writer.interface.writeAll("ta");
+        }
+    }.serve;
+    const body = try testing.allocator.alloc(u8, unread_body_bytes);
+    defer testing.allocator.free(body);
+    @memset(body, 'u');
+    var url_buf: [96]u8 = undefined;
+    var response: [1024]u8 = undefined;
+    var options = local;
+    options.method = .POST;
+    options.body = body;
+    var peer: Peer = undefined;
+    try peer.start(serve);
+    {
+        defer peer.stop();
+        try testing.expectError(error.IncompleteUpload, root.fetch(testing.io, testing.allocator, peer.url(&url_buf, "http", "/"), options, &response));
+    }
+    var connections: root.IdleConnections = .{ .gpa = testing.allocator };
+    defer connections.deinit(testing.io);
+    options.connections = &connections;
+    options.early_success = .finish_upload;
+    try peer.start(serve);
+    const reply = try root.fetch(testing.io, testing.allocator, peer.url(&url_buf, "http", "/"), options, &response);
+    try testing.expectEqualStrings("data", reply.body);
+    try testing.expect(!reply.early_upload_response);
+    try testing.expectEqual(.spent, reply.connection);
+    try testing.expectEqual(0, connections.len);
+    try peer.finish();
+}
+
+test "an accepted upload times out when the server waits for its early response to be read" {
+    const Server = struct {
+        const block: [16 * 1024]u8 = @splat('d');
+
+        fn serve(io: Io, stream: net.Stream) anyerror!void {
+            var in: [2048]u8 = undefined;
+            var reader = stream.reader(io, &in);
+            var writer = stream.writer(io, &.{});
+            _ = try readHead(&reader.interface);
+            try writer.interface.print("HTTP/1.1 200 OK\r\nContent-Length: {d}\r\n\r\n", .{unread_body_bytes});
+            // Windows takes a single write of any size into its buffer.
+            for (0..unread_body_bytes / block.len) |_| try writer.interface.writeAll(&block);
+            try reader.interface.discardAll(unread_body_bytes);
+        }
+    };
+    const body = try testing.allocator.alloc(u8, unread_body_bytes);
+    defer testing.allocator.free(body);
+    @memset(body, 'u');
+    var url_buf: [96]u8 = undefined;
+    var response: [1024]u8 = undefined;
+    for ([_]anyerror{ error.WriteTimeout, error.TotalTimeout }) |expected| {
+        var options = local;
+        options.method = .POST;
+        options.body = body;
+        options.early_success = .finish_upload;
+        if (expected == error.WriteTimeout) options.read_timeout_ms = 500 else options.total_timeout_ms = 500;
+        var discarded: Io.Writer.Discarding = .init(&.{});
+        options.response_sink = .{ .ctx = &discarded, .selectWriter = struct {
+            fn select(ctx: *anyopaque, _: *const root.ResponseHead) anyerror!*Io.Writer {
+                const into: *Io.Writer.Discarding = @ptrCast(@alignCast(ctx));
+                return &into.writer;
+            }
+        }.select };
+        var peer: Peer = undefined;
+        try peer.start(Server.serve);
+        defer peer.stop();
+        try testing.expectError(expected, root.fetch(testing.io, testing.allocator, peer.url(&url_buf, "http", "/"), options, &response));
+    }
+}
+
+test "an upload does not wake up for input that its probe leaves unread" {
+    var peer: Peer = undefined;
+    try peer.start(struct {
+        fn serve(io: Io, stream: net.Stream) anyerror!void {
+            var in: [2048]u8 = undefined;
+            var reader = stream.reader(io, &in);
+            var writer = stream.writer(io, &.{});
+            try writer.interface.writeAll("unread");
+            try io.sleep(.fromMilliseconds(100), .awake);
+            try reader.interface.discardAll(unread_body_bytes);
+        }
+    }.serve);
+    const Probe = struct {
+        checks: usize = 0,
+
+        fn check(ctx: *anyopaque) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.checks += 1;
+        }
+    };
+    const body = try testing.allocator.alloc(u8, unread_body_bytes);
+    defer testing.allocator.free(body);
+    @memset(body, 'u');
+    const stream = try peer.server.socket.address.connect(testing.io, .{ .mode = .stream });
+    defer stream.close(testing.io);
+    var tcp_stream: core_io.os_driver.TcpStream = .{ .stream = stream, .peer_addr = .fromPeer(peer.server.socket.address) };
+    var tcp: root.TcpTransport = .{ .io = testing.io, .stream = &tcp_stream };
+    var probe: Probe = .{};
+    const satisfied = true;
+    try tcp.transport().writeUploadFn.?(&tcp, body, .{ .ctx = &probe, .checkFn = Probe.check, .satisfied = &satisfied });
+    try peer.finish();
+    // One for each partial write at most. Spinning for 100 ms makes far more.
+    try testing.expect(probe.checks < 5_000);
+}
+
 test "fetch returns an early rejection while the server leaves the upload unread" {
     var peer: Peer = undefined;
     try peer.start(struct {
@@ -321,6 +438,317 @@ test "fetch dials a permitted address that follows more refused ones than it dia
 
     // Without the loopback permission every result is refused.
     try testing.expectError(error.SsrfBlocked, root.fetch(io, testing.allocator, url, .{}, &response));
+}
+
+/// Answers any number of connections with a script: one line of `script` per
+/// request, in the order in which they arrive.
+const Origin = struct {
+    server: net.Server,
+    task: Io.Future(void) = undefined,
+    script: []const Step,
+    accepted: std.atomic.Value(u32) = .init(0),
+    answered: std.atomic.Value(u32) = .init(0),
+
+    const Step = union(enum) {
+        reply: []const u8,
+        /// Replies, then closes the connection.
+        last: []const u8,
+    };
+    const ok: Step = .{ .reply = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok" };
+
+    fn start(self: *Origin, script: []const Step) !void {
+        const any: net.IpAddress = .{ .ip4 = .loopback(0) };
+        self.* = .{ .server = try any.listen(testing.io, .{}), .script = script };
+        self.task = try testing.io.concurrent(run, .{self});
+    }
+
+    fn stop(self: *Origin) void {
+        self.task.cancel(testing.io);
+        self.server.deinit(testing.io);
+    }
+
+    fn run(self: *Origin) void {
+        var group: Io.Group = .init;
+        defer group.cancel(testing.io);
+        while (true) {
+            const stream = self.server.accept(testing.io) catch return;
+            _ = self.accepted.fetchAdd(1, .acq_rel);
+            group.concurrent(testing.io, serve, .{ self, stream }) catch return stream.close(testing.io);
+        }
+    }
+
+    fn serve(self: *Origin, stream: net.Stream) Io.Cancelable!void {
+        defer stream.close(testing.io);
+        var in: [2048]u8 = undefined;
+        var reader = stream.reader(testing.io, &in);
+        var writer = stream.writer(testing.io, &.{});
+        while (true) {
+            _ = readHead(&reader.interface) catch return;
+            const step = self.script[self.answered.fetchAdd(1, .acq_rel)];
+            switch (step) {
+                inline else => |bytes| writer.interface.writeAll(bytes) catch return,
+            }
+            if (step == .last) return;
+        }
+    }
+
+    fn get(self: *Origin, host: []const u8, options: root.FetchOptions) ![]const u8 {
+        var url_buf: [96]u8 = undefined;
+        var response: [1024]u8 = undefined;
+        const url = try std.fmt.bufPrint(&url_buf, "http://{s}:{d}/", .{ host, self.server.socket.address.getPort() });
+        const reply = try root.fetch(testing.io, testing.allocator, url, options, &response);
+        try testing.expectEqual(self.server.socket.address, reply.peer.?);
+        return if (std.mem.eql(u8, reply.body, "ok")) "ok" else "other";
+    }
+
+    fn expectCounts(self: *Origin, requests: u32, connections: u32) !void {
+        try testing.expectEqual(requests, self.answered.load(.acquire));
+        try testing.expectEqual(connections, self.accepted.load(.acquire));
+    }
+};
+
+test "calls that share their connections use one again only for the same host and a safe request" {
+    var origin: Origin = undefined;
+    try origin.start(&@as([8]Origin.Step, @splat(Origin.ok)));
+    defer origin.stop();
+    var connections: root.IdleConnections = .{ .gpa = testing.allocator };
+    defer connections.deinit(testing.io);
+    var options = sharing(&connections);
+
+    for (0..3) |_| try testing.expectEqualStrings("ok", try origin.get("127.0.0.1", options));
+    try origin.expectCounts(3, 1);
+    try testing.expectEqual(1, connections.len);
+
+    // The name leads to the same address, but is another host.
+    try testing.expectEqualStrings("ok", try origin.get("localhost", options));
+    try origin.expectCounts(4, 2);
+    try testing.expectEqualStrings("ok", try origin.get("LOCALHOST", options));
+    try origin.expectCounts(5, 2);
+
+    // Sending it twice could do something twice, so it gets its own connection.
+    options.method = .POST;
+    try testing.expectEqualStrings("ok", try origin.get("127.0.0.1", options));
+    try origin.expectCounts(6, 3);
+    try testing.expectEqual(2, connections.len);
+
+    options.method = .GET;
+    connections.idle_ms = 0;
+    try testing.expectEqualStrings("ok", try origin.get("127.0.0.1", options));
+    try origin.expectCounts(7, 4);
+}
+
+test "a request with a body neither takes a shared connection nor leaves one" {
+    // The server never looks at the body: it takes it for the next request.
+    const smuggled = "GET /admin HTTP/1.1\r\nX-Ignore: ";
+    const Case = struct { method: http_wire.Method, kind: enum { none, bytes, upload }, early_success: root.EarlySuccess = .fail };
+    for ([_]Case{
+        .{ .method = .POST, .kind = .bytes },
+        .{ .method = .POST, .kind = .bytes, .early_success = .finish_upload },
+        .{ .method = .POST, .kind = .upload, .early_success = .finish_upload },
+        .{ .method = .GET, .kind = .bytes },
+        .{ .method = .OPTIONS, .kind = .upload },
+        .{ .method = .POST, .kind = .none },
+        .{ .method = .DELETE, .kind = .none },
+    }) |case| {
+        errdefer std.debug.print("case: {}\n", .{case});
+        var origin: Origin = undefined;
+        // One more than expected, for a server that did get the smuggled request.
+        try origin.start(&@as([5]Origin.Step, @splat(Origin.ok)));
+        defer origin.stop();
+        var connections: root.IdleConnections = .{ .gpa = testing.allocator };
+        defer connections.deinit(testing.io);
+        const bodyless = sharing(&connections);
+        var reader: Io.Reader = .fixed(smuggled);
+        var options = bodyless;
+        options.method = case.method;
+        options.early_success = case.early_success;
+        switch (case.kind) {
+            .none => {},
+            .bytes => options.body = smuggled,
+            .upload => options.upload = .{ .reader = &reader, .length = smuggled.len },
+        }
+        // An early answer can also be seen before the body is out.
+        const early = if (origin.get("127.0.0.1", options)) |_| false else |err| err == error.IncompleteUpload;
+        try testing.expect(!early or case.early_success == .fail);
+        try testing.expectEqual(0, connections.len);
+        for (0..2) |_| try testing.expectEqualStrings("ok", try origin.get("127.0.0.1", bodyless));
+        try origin.expectCounts(3, 2);
+        try testing.expectEqual(1, connections.len);
+        // Nor does it take the one that is there now.
+        reader = .fixed(smuggled);
+        _ = origin.get("127.0.0.1", options) catch |err| try testing.expectEqual(error.IncompleteUpload, err);
+        try origin.expectCounts(4, 3);
+        try testing.expectEqual(1, connections.len);
+    }
+}
+
+test "a kept connection that the server closed is replaced, once and only before an answer" {
+    var connections: root.IdleConnections = .{ .gpa = testing.allocator };
+    defer connections.deinit(testing.io);
+    const options = sharing(&connections);
+
+    // Closed while idle, without having announced it.
+    var idle: Origin = undefined;
+    try idle.start(&.{ .{ .last = Origin.ok.reply }, Origin.ok });
+    defer idle.stop();
+    for (0..2) |_| try testing.expectEqualStrings("ok", try idle.get("127.0.0.1", options));
+    try idle.expectCounts(2, 2);
+
+    // Closed when the next request arrives.
+    var racing: Origin = undefined;
+    try racing.start(&.{ Origin.ok, .{ .last = "" }, Origin.ok });
+    defer racing.stop();
+    for (0..2) |_| try testing.expectEqualStrings("ok", try racing.get("127.0.0.1", options));
+    try racing.expectCounts(3, 2);
+
+    // Half an answer is an answer.
+    var partial: Origin = undefined;
+    try partial.start(&.{ Origin.ok, .{ .last = "HTTP/1.1 200 OK\r\nContent-Le" }, Origin.ok });
+    defer partial.stop();
+    try testing.expectEqualStrings("ok", try partial.get("127.0.0.1", options));
+    try testing.expectError(error.Incomplete, partial.get("127.0.0.1", options));
+    try partial.expectCounts(2, 1);
+
+    // A new connection that closes without an answer is not tried again.
+    var silent: Origin = undefined;
+    try silent.start(&.{ .{ .last = "" }, Origin.ok });
+    defer silent.stop();
+    try testing.expectError(error.Incomplete, silent.get("127.0.0.1", options));
+    try silent.expectCounts(1, 1);
+}
+
+test "a connection is not kept after a response that leaves its state in doubt" {
+    for ([_][]const u8{
+        "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+        "HTTP/1.0 200 OK\r\nContent-Length: 2\r\n\r\nok",
+        "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nokHTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nwrong",
+        "HTTP/1.1 200 OK\r\nContent-Length: 9\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n",
+    }) |reply| {
+        errdefer std.debug.print("reply: {s}\n", .{reply});
+        var origin: Origin = undefined;
+        try origin.start(&.{ .{ .reply = reply }, Origin.ok });
+        defer origin.stop();
+        var connections: root.IdleConnections = .{ .gpa = testing.allocator };
+        defer connections.deinit(testing.io);
+        var options = sharing(&connections);
+        options.surplus = .discard;
+        options.head_repair = .{ .repair = struct {
+            fn dropLength(_: ?*anyopaque, refused: root.ResponseParseError, head: []u8) ?usize {
+                if (refused != error.AmbiguousFraming) return null;
+                const line = "Content-Length: 9\r\n";
+                const start = std.mem.indexOf(u8, head, line) orelse return null;
+                @memmove(head[start .. head.len - line.len], head[start + line.len ..]);
+                return head.len - line.len;
+            }
+        }.dropLength };
+        for (0..2) |_| try testing.expectEqualStrings("ok", try origin.get("127.0.0.1", options));
+        try origin.expectCounts(2, 2);
+    }
+}
+
+test "the store closes the connection that was idle for longest when it is full" {
+    const count = root.IdleConnections.capacity + 1;
+    var origin: Origin = undefined;
+    try origin.start(&@as([count + 2]Origin.Step, @splat(Origin.ok)));
+    defer origin.stop();
+    var connections: root.IdleConnections = .{ .gpa = testing.allocator };
+    defer connections.deinit(testing.io);
+    // Calls with different root stores do not share a connection.
+    var stores: [count]root.FetchRoots = @splat(testRoots());
+    var options = sharing(&connections);
+    for (&stores) |*roots| {
+        options.trust = .{ .roots = roots };
+        _ = try origin.get("127.0.0.1", options);
+    }
+    try testing.expectEqual(root.IdleConnections.capacity, connections.len);
+    try origin.expectCounts(count, count);
+    options.trust = .{ .roots = &stores[1] };
+    _ = try origin.get("127.0.0.1", options);
+    try origin.expectCounts(count + 1, count);
+    options.trust = .{ .roots = &stores[0] };
+    _ = try origin.get("127.0.0.1", options);
+    try origin.expectCounts(count + 2, count + 1);
+}
+
+/// `local` with a store.
+fn sharing(connections: *root.IdleConnections) root.FetchOptions {
+    var options = local;
+    options.connections = connections;
+    return options;
+}
+
+const Rule = struct {
+    refused: ?[4]u8 = null,
+    port: ?u16 = null,
+    seen: usize = 0,
+
+    fn check(ctx: ?*anyopaque, address: net.IpAddress) anyerror!void {
+        const self: *Rule = @ptrCast(@alignCast(ctx.?));
+        self.seen += 1;
+        if (address != .ip4) return error.UnexpectedAddress;
+        if (self.port) |port| if (address.getPort() != port) return error.UnexpectedAddress;
+        if (self.refused) |refused| if (std.mem.eql(u8, &refused, &address.ip4.bytes)) return error.RefusedByRule;
+    }
+};
+
+test "an address check refuses a literal and a name with one bad address before dialing" {
+    const Resolver = struct {
+        fn lookup(_: ?*anyopaque, _: net.HostName, results: *Io.Queue(net.HostName.LookupResult), options: net.HostName.LookupOptions) net.HostName.LookupError!void {
+            defer results.close(testing.io);
+            for ([_][4]u8{ .{ 127, 0, 0, 1 }, .{ 127, 0, 0, 2 } }) |bytes| {
+                results.putOneUncancelable(testing.io, .{ .address = .{ .ip4 = .{ .bytes = bytes, .port = options.port } } }) catch unreachable;
+            }
+        }
+    };
+    var vtable = testing.io.vtable.*;
+    vtable.netLookup = Resolver.lookup;
+    const io: Io = .{ .userdata = testing.io.userdata, .vtable = &vtable };
+
+    var rule: Rule = .{ .refused = .{ 127, 0, 0, 2 } };
+    var options = local;
+    options.address_check = .{ .ctx = &rule, .check = Rule.check };
+    var response: [1024]u8 = undefined;
+    // Nothing listens on port 9: a dial would fail with another error.
+    try testing.expectError(error.RefusedByRule, root.fetch(io, testing.allocator, "http://127.0.0.2:9/", options, &response));
+    try testing.expectEqual(1, rule.seen);
+    // The first address is fine, the second is not.
+    try testing.expectError(error.RefusedByRule, root.fetch(io, testing.allocator, "http://two.test:9/", options, &response));
+    try testing.expectEqual(3, rule.seen);
+    rule.refused = null;
+    try testing.expectError(error.ConnectionRefused, root.fetch(io, testing.allocator, "http://two.test:9/", options, &response));
+    // It cannot permit what the policy refuses.
+    options.ssrf_policy = .{};
+    try testing.expectError(error.SsrfBlocked, root.fetch(io, testing.allocator, "http://127.0.0.1:9/", options, &response));
+}
+
+test "an address check also covers the peer of a kept connection" {
+    var origin: Origin = undefined;
+    try origin.start(&@as([4]Origin.Step, @splat(Origin.ok)));
+    defer origin.stop();
+    var connections: root.IdleConnections = .{ .gpa = testing.allocator };
+    defer connections.deinit(testing.io);
+    // The port tells the server's address from our own end.
+    var rule: Rule = .{ .port = origin.server.socket.address.getPort() };
+    var options = sharing(&connections);
+    options.address_check = .{ .ctx = &rule, .check = Rule.check };
+
+    for (1..3) |n| {
+        try testing.expectEqualStrings("ok", try origin.get("127.0.0.1", options));
+        try testing.expectEqual(n, rule.seen);
+    }
+    try origin.expectCounts(2, 1);
+    rule.refused = .{ 127, 0, 0, 1 };
+    try testing.expectError(error.RefusedByRule, origin.get("127.0.0.1", options));
+    try testing.expectEqual(0, connections.len);
+    // The refusal ends the call: no new connection is tried.
+    try testing.expectEqual(3, rule.seen);
+
+    // So does the policy.
+    rule.refused = null;
+    try testing.expectEqualStrings("ok", try origin.get("127.0.0.1", options));
+    options.ssrf_policy = .{};
+    try testing.expectError(error.SsrfBlocked, origin.get("127.0.0.1", options));
+    try origin.expectCounts(3, 2);
 }
 
 test "fetch enforces connect, read and total timeouts on a stalled server" {
@@ -421,29 +849,37 @@ test "an https fetch verifies the chain and the URL host" {
 
     const Server = struct {
         fn run(task_io: Io, server: *net.Server, ssl_ctx: *c.SSL_CTX, refused: *Io.Event) void {
+            var group: Io.Group = .init;
+            defer group.cancel(task_io);
             while (true) {
                 const stream = server.accept(task_io) catch return;
-                defer stream.close(task_io);
-                const ssl = c.SSL_new(ssl_ctx) orelse return;
-                defer c.SSL_free(ssl);
-                if (c.SSL_set_fd(ssl, @intCast(stream.socket.handle)) != 1) return;
-                if (c.SSL_accept(ssl) != 1) {
-                    c.ERR_clear_error();
-                    continue;
-                }
-                var request: [1024]u8 = undefined;
-                if (c.SSL_read(ssl, &request, request.len) <= 0) continue;
+                group.concurrent(task_io, answer, .{ task_io, stream, ssl_ctx, refused }) catch return stream.close(task_io);
+            }
+        }
+
+        fn answer(task_io: Io, stream: net.Stream, ssl_ctx: *c.SSL_CTX, refused: *Io.Event) Io.Cancelable!void {
+            defer stream.close(task_io);
+            const ssl = c.SSL_new(ssl_ctx) orelse return;
+            defer c.SSL_free(ssl);
+            if (c.SSL_set_fd(ssl, @intCast(stream.socket.handle)) != 1) return;
+            if (c.SSL_accept(ssl) != 1) {
+                c.ERR_clear_error();
+                return;
+            }
+            var request: [1024]u8 = undefined;
+            while (c.SSL_read(ssl, &request, request.len) > 0) {
                 if (std.mem.startsWith(u8, &request, "POST ")) {
                     // Refuses the upload and leaves it unread until the client is done.
-                    task_io.sleep(.fromMilliseconds(100), .awake) catch return;
+                    try task_io.sleep(.fromMilliseconds(100), .awake);
                     const refusal = "HTTP/1.1 413 Payload Too Large\r\nContent-Length: 9\r\n\r\ntoo large";
                     _ = c.SSL_write(ssl, refusal, refusal.len);
-                    refused.wait(task_io) catch return;
-                    continue;
+                    return refused.wait(task_io);
                 }
                 const reply = "HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nsecure";
                 _ = c.SSL_write(ssl, reply, reply.len);
+                if (std.mem.startsWith(u8, &request, "GET /keep ")) continue;
                 _ = c.SSL_shutdown(ssl);
+                return;
             }
         }
 
@@ -514,4 +950,22 @@ test "an https fetch verifies the chain and the URL host" {
     options.trust = .{ .roots = &trusted };
     const by_address = try std.fmt.bufPrint(&url_buf, "https://127.0.0.1:{d}/", .{port});
     try testing.expectError(error.CertificateHostMismatch, root.fetch(io, gpa, by_address, options, &response));
+
+    // A kept connection serves only the store that it was verified with, not
+    // the next one in the same variable.
+    var connections: root.IdleConnections = .{ .gpa = gpa };
+    defer connections.deinit(io);
+    var roots = try Server.anchors(@ptrCast(@alignCast(ca.cert)));
+    defer roots.deinit();
+    options.trust = .{ .roots = &roots };
+    options.connections = &connections;
+    const kept = try std.fmt.bufPrint(&url_buf, "https://localhost:{d}/keep", .{port});
+    for (0..2) |_| {
+        try testing.expectEqualStrings("secure", (try root.fetch(io, gpa, kept, options, &response)).body);
+        try testing.expectEqual(1, connections.len);
+    }
+    const next = try Server.anchors(@ptrCast(@alignCast(other_ca.cert)));
+    roots.deinit();
+    roots = next;
+    try testing.expectError(error.TlsCertificateNotVerified, root.fetch(io, gpa, kept, options, &response));
 }

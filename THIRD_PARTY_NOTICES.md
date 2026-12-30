@@ -11,7 +11,7 @@ Sluice is MIT licensed (see [LICENSE](LICENSE)). This file lists the third-party
 | `-Dprofile=h2` | Zig, AWS-LC |
 | `-Dprofile=full` | Zig, AWS-LC, ngtcp2 |
 
-`-Dtls=true` adds AWS-LC, `-Dh2=true` adds nothing (HTTP/2 is Zig), `-Dquic=true` adds ngtcp2, and `-Dc_cores=true` is everything in `full`.
+`-Dtls=true` adds AWS-LC, `-Dh2=true` adds nothing (HTTP/2 is Zig), `-Dquic=true` adds ngtcp2 (nothing with `-Dquic-backend=zig`), and `-Dc_cores=true` is everything in `full`.
 
 The `brotli` module is Zig source in every profile. A binary that uses it also carries google/brotli's static dictionary. The HTTP client refers to it, so a binary with the client can carry the dictionary even when it never turns on content decoding; the optimizer removes it from some builds.
 
@@ -29,9 +29,15 @@ The static dictionary `packages/brotli/dictionary.bin`, taken from [v1.2.0](http
 
 - MIT: [licenses/brotli/LICENSE](licenses/brotli/LICENSE)
 
+## BearSSL
+
+The software AES in `packages/crypto_zig/aes_soft.zig` lays out its data like `src/symcipher/aes_ct64*.c` of [BearSSL](https://www.bearssl.org), compared at commit `7bea48e5e850ab4cafbe68d3765cdaba13a86d6f`. Only builds with `-Dcrypto-backend=zig` carry it.
+
+- MIT: [licenses/bearssl/LICENSE.txt](licenses/bearssl/LICENSE.txt)
+
 ## AWS-LC
 
-libcrypto and libssl, [v5.15.0](https://github.com/aws/aws-lc/tree/v5.15.0). Linked by `tls`, `h2` and `full`.
+libcrypto and libssl, [v5.15.0](https://github.com/aws/aws-lc/tree/v5.15.0). `tls`, `h2` and `full` link libcrypto, and libssl only with `-Dtls-backend=aws-lc`.
 
 - Apache-2.0, ISC and others, with its third-party notices: [licenses/aws-lc/LICENSE](licenses/aws-lc/LICENSE)
 - [licenses/aws-lc/NOTICE](licenses/aws-lc/NOTICE)

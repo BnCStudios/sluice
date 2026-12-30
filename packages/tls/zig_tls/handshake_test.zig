@@ -139,7 +139,7 @@ test "sides without a common suite, group, scheme or credential fail with handsh
         }
         try p.start();
         const out = p.run();
-        try expectEqual(@as(?Error, error.HandshakeFailure), out.server);
+        try expectEqual(@as(?Error, if (fault == 2) error.NoCommonSignatureScheme else error.HandshakeFailure), out.server);
         try expectEqual(types.AlertDescription.handshake_failure, p.client.info().alert_received.?);
     };
 }
@@ -161,7 +161,7 @@ test "client certificates: none, requested and required" {
             try p.start();
             const out = p.run();
             const modern = version == .tls1_3;
-            try expectEqual(@as(?Error, if (modern) error.CertificateRequired else error.HandshakeFailure), out.server);
+            try expectEqual(@as(?Error, if (modern) error.CertificateRequired else error.ClientCertificateMissing), out.server);
             // A TLS 1.3 client is done before the server judges, and reads
             // the alert later.
             if (modern) {
@@ -179,7 +179,7 @@ test "client certificates: none, requested and required" {
     };
 }
 
-test "a client certificate the server cannot use is not sent" {
+test "a client whose certificate the server cannot use does not go on without it" {
     const id = try Identity.create(.ed25519, "server");
     defer id.destroy();
     for (both_versions) |version| {
@@ -189,8 +189,10 @@ test "a client certificate the server cannot use is not sent" {
         p.server_config.client_auth = .request;
         p.server_config.verify_schemes = &.{.ecdsa_secp256r1_sha256};
         p.client_config.credential = &id.credential;
-        try p.connect();
-        try expectEqual(@as(usize, 0), p.server.info().peer_chain.len);
+        try p.start();
+        try expectEqual(@as(?Error, error.NoCommonSignatureScheme), p.run().client);
+        try expectEqual(@as(?types.AlertDescription, .handshake_failure), p.server.info().alert_received);
+        try expect(!p.server.info().handshake_complete);
     }
 }
 
@@ -584,7 +586,8 @@ test "a fatal alert ends both sides" {
     try expectError(error.PeerAlert, p.client.read(&out));
     try expectEqual(types.AlertDescription.access_denied, p.client.info().alert_received.?);
     try expectEqual(@as(usize, 0), p.client.output().len);
-    try expectError(error.InternalError, p.server.write("x"));
+    try expectError(error.Closed, p.server.write("x"));
+    try expectError(error.Closed, p.server.read(&out));
 }
 
 test "hook errors and the server name reach the right places" {
@@ -733,6 +736,9 @@ const QuicEnd = struct {
     keys: std.ArrayList(Key) = .empty,
     alert: ?types.AlertDescription = null,
     alert_level: types.EncryptionLevel = .initial,
+    /// Sizes of the messages sent at the Initial level.
+    initial: [2]usize = @splat(0),
+    initial_count: usize = 0,
 
     fn deinit(q: *QuicEnd) void {
         for (q.out.items) |chunk| gpa.free(chunk.bytes);
@@ -760,6 +766,9 @@ const QuicEnd = struct {
         const bytes = try gpa.dupe(u8, data);
         errdefer gpa.free(bytes);
         try q.out.append(gpa, .{ .level = level, .bytes = bytes });
+        if (level != .initial) return;
+        if (q.initial_count < q.initial.len) q.initial[q.initial_count] = data.len;
+        q.initial_count += 1;
     }
 
     fn sendAlert(ptr: *anyopaque, level: types.EncryptionLevel, alert: types.AlertDescription) void {
@@ -808,6 +817,15 @@ const QuicPair = struct {
         q.server.deinit();
     }
 
+    /// New connections, with nothing noted yet.
+    fn restart(q: *QuicPair) !void {
+        q.client.deinit();
+        q.server.deinit();
+        q.client = .{};
+        q.server = .{};
+        try q.p.start();
+    }
+
     fn run(q: *QuicPair, step: usize) !void {
         _ = try q.p.client.handshake();
         while (true) {
@@ -848,13 +866,11 @@ test "QUIC refuses data at the wrong level, KeyUpdate and missing parameters" {
     defer q.deinit();
     try q.p.start();
     _ = try q.p.client.handshake();
+    // Refused without harm to the connection.
     try expectError(error.UnexpectedMessage, q.p.client.provideCrypto(.handshake, "x"));
-    try expectEqual(types.AlertDescription.unexpected_message, q.client.alert.?);
-
-    for (q.client.out.items) |chunk| gpa.free(chunk.bytes);
-    q.client.out.clearRetainingCapacity();
-    try q.p.start();
+    try expectEqual(@as(?types.AlertDescription, null), q.client.alert);
     try q.run(100_000);
+    try expect(q.p.client.info().handshake_complete and q.p.server.info().handshake_complete);
     try q.p.client.provideCrypto(.application, &.{ 24, 0, 0, 1, 0 });
     try expectError(error.UnexpectedMessage, q.p.client.handshake());
     try expectEqual(types.EncryptionLevel.application, q.client.alert_level);
@@ -868,7 +884,7 @@ test "QUIC refuses data at the wrong level, KeyUpdate and missing parameters" {
     _ = try c.handshake();
     try q.p.start();
     try q.p.server.provideCrypto(.initial, c.output()[5..]);
-    try expectError(error.IllegalParameter, q.p.server.handshake()); // session id
+    try expectError(error.UnexpectedCompatibilityMode, q.p.server.handshake()); // session id
 
     q.p.server_side.alpn = null;
     try q.p.start();
@@ -898,10 +914,15 @@ test "both QUIC sides insist on parameters and a protocol, and buffer only so mu
             else => {},
         }
         if (fault == .flood) {
-            const chunk: [100_000]u8 = @splat(1);
-            try q.p.server.provideCrypto(.initial, &chunk);
-            try q.p.server.provideCrypto(.initial, &chunk);
-            try expectError(error.UnexpectedMessage, q.p.server.provideCrypto(.initial, &chunk));
+            // The header of the longest ClientHello over TCP, and its body.
+            // Here the header counts too, so its end is refused.
+            var chunk: [types.limits.handshake_message_max]u8 = @splat(1);
+            chunk[0..4].* = .{ 1, 0, 0x40, 0 };
+            try q.p.server.provideCrypto(.initial, chunk[0..10_000]);
+            try q.p.server.provideCrypto(.initial, chunk[10_000..]);
+            try expectError(error.MessageTooLong, q.p.server.provideCrypto(.initial, "x"));
+            try expectEqual(chunk.len, q.p.server.handshake_in.items.len);
+            try expectEqual(@as(?types.AlertDescription, null), q.server.alert);
             continue;
         }
         const want: Error = if (fault == .server_alpn or fault == .no_protocol) error.NoApplicationProtocol else error.MissingExtension;
@@ -909,6 +930,58 @@ test "both QUIC sides insist on parameters and a protocol, and buffer only so mu
         const refuses = if (fault == .client_parameters or fault == .no_protocol) &q.server else &q.client;
         try expectEqual(types.alertFor(want), refuses.alert);
     }
+}
+
+test "a QUIC ClientHello is at most as long as what the server buffers, header included" {
+    const id = try Identity.create(.ed25519, "server");
+    defer id.destroy();
+    const most = types.limits.handshake_message_max;
+    for ([_]bool{ false, true }) |retry| for ([_]bool{ false, true }) |ticket| for ([_]usize{ 0, 1 }) |extra| {
+        errdefer std.debug.print("retry {}, ticket {}, {d} over\n", .{ retry, ticket, extra });
+        var q: QuicPair = undefined;
+        try q.setUp(id);
+        defer q.deinit();
+        var session: ?Session = null;
+        defer if (session) |*s| s.free(gpa);
+        if (ticket) {
+            try q.p.start();
+            try q.run(100_000);
+            session = try q.p.client_side.sessions.items[0].clone(gpa);
+            q.p.client_config.session = &session.?;
+        }
+        // The share of the second hello is 33 bytes longer.
+        q.p.client_config.groups = &.{ .x25519, .secp256r1 };
+        q.p.client_config.key_share_groups = &.{.x25519};
+        if (retry) q.p.server_config.groups = &.{.secp256r1};
+        // The longest first hello from which the rest follows.
+        const longest: usize = if (ticket) most - 33 - 518 else if (retry) most - 33 else most;
+
+        const parameters: [most]u8 = @splat('p');
+        const sent = &q.p.client_config.quic.?.transport_parameters;
+        sent.* = parameters[0..1000];
+        try q.restart();
+        _ = try q.p.client.handshake();
+        sent.* = parameters[0 .. 1000 + longest - q.client.initial[0] + extra];
+        try q.restart();
+        const result = q.run(1200);
+        if (extra == 1 and !ticket) {
+            try expectError(error.ClientHelloTooLong, result);
+            try expectEqual(types.AlertDescription.internal_error, q.client.alert.?);
+            try expectEqual(types.EncryptionLevel.initial, q.client.alert_level);
+            try expectEqual(@as(usize, @intFromBool(retry)), q.client.initial_count);
+            continue;
+        }
+        try result;
+        try expect(q.p.client.info().handshake_complete and q.p.server.info().handshake_complete);
+        try expectEqual(retry, q.p.server.info().used_hello_retry_request);
+        try expectEqual(@as(usize, if (retry) 2 else 1), q.client.initial_count);
+        try std.testing.expectEqualStrings(sent.*, q.p.server.peerTransportParameters().?);
+        // One byte more leaves the ticket out.
+        try expectEqual(ticket and extra == 0, q.p.client.info().resumed);
+        try expectEqual(ticket and extra == 0, q.p.server.info().resumed);
+        if (extra == 0) try expectEqual(longest, q.client.initial[0]);
+        if (!ticket) try expectEqual(@as(usize, most), q.client.initial[q.client.initial_count - 1]);
+    };
 }
 
 /// Counts secrets that are still readable in memory when it is freed.

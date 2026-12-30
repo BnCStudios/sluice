@@ -67,10 +67,15 @@ pub fn offerCodings(gpa: std.mem.Allocator, headers: []const http_wire.Header) s
 
 /// The codings to remove from the body of `head`, or null to pass it on.
 pub fn codingsToRemove(head: *const root.ResponseHead) error{TooManyContentEncodings}!?Codings {
-    if (head.isBodyless() or head.status == 206) return null;
+    return codingsNamed(head.parsed.headers[0..head.parsed.header_count], head.status, head.isBodyless());
+}
+
+/// `codingsToRemove` for a response of any HTTP version.
+pub fn codingsNamed(headers: []const http_wire.Header, status: u16, bodyless: bool) error{TooManyContentEncodings}!?Codings {
+    if (bodyless or status == 206) return null;
     var codings: Codings = .{};
     var too_many = false;
-    for (head.parsed.headers[0..head.parsed.header_count]) |header| {
+    for (headers) |header| {
         if (!std.ascii.eqlIgnoreCase(header.name, "Content-Encoding")) continue;
         codings.add(header.value) catch |err| switch (err) {
             error.UnsupportedContentEncoding => return null,
@@ -140,23 +145,29 @@ pub fn writeDecoded(
             error.EndOfStream => break,
             error.WriteFailed => |e| return e,
             // `wire.err` comes first, so that a cancellation is never lost.
-            error.ReadFailed => return wire.err orelse switch (decoder.err.?) {
-                error.OutputLimitExceeded => error.PayloadTooLarge,
-                error.ExpansionLimitExceeded => error.ContentExpansionTooLarge,
-                error.WindowLimitExceeded => error.ContentWindowTooLarge,
-                error.Truncated => error.ContentTruncated,
-                error.Corrupt => error.ContentCorrupt,
-                error.ChecksumMismatch => error.ContentChecksumMismatch,
-                error.TrailingData => error.ContentTrailingData,
-                error.OutOfMemory => |e| e,
-                error.ReadFailed => unreachable, // sets `wire.err`
-            },
+            error.ReadFailed => return wire.err orelse decodeError(decoder.err.?),
         };
         if (n > left) return error.PayloadTooLarge;
         written += n;
-        if (n != 0) try wire.blocks.transport.checkActive();
     }
+    // `decoder.check` ran until here.
     try wire.blocks.transport.checkActive();
     result.* = .{ .codings = codings.*, .wire_bytes = wire.blocks.written };
     return written;
+}
+
+/// The name that the client gives to a failure of the decoder, except of its
+/// source.
+pub fn decodeError(err: content_coding.Error) DecodeError {
+    return switch (err) {
+        error.OutputLimitExceeded => error.PayloadTooLarge,
+        error.ExpansionLimitExceeded => error.ContentExpansionTooLarge,
+        error.WindowLimitExceeded => error.ContentWindowTooLarge,
+        error.Truncated => error.ContentTruncated,
+        error.Corrupt => error.ContentCorrupt,
+        error.ChecksumMismatch => error.ContentChecksumMismatch,
+        error.TrailingData => error.ContentTrailingData,
+        error.OutOfMemory => |e| e,
+        error.ReadFailed => unreachable, // the source reports its own
+    };
 }

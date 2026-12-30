@@ -1,5 +1,6 @@
 const std = @import("std");
 const aws_lc_recipe = @import("vendor/aws-lc/recipe.zig");
+const crypto_abi = @import("packages/crypto_zig/abi.zig");
 
 // Standalone examples fetch dependencies next to their own source. Keep the
 // format check independent of which consumers have already been built.
@@ -101,7 +102,28 @@ pub fn build(b: *std.Build) !void {
         "Compile out getenv() reads in bundled AWS-LC (OPENSSL_ia32cap/armcap, SSL_CERT_FILE/DIR, console UI, crypto policy); defaults to true on static musl release builds",
     ) orelse default_aws_lc_no_getenv;
     const TlsBackend = enum { @"aws-lc", zig };
-    const tls_backend = b.option(TlsBackend, "tls-backend", "TLS protocol engine behind the OpenSSL API: aws-lc (libssl; the default) or zig (experimental)") orelse .@"aws-lc";
+    const tls_backend = b.option(TlsBackend, "tls-backend", "TLS protocol engine behind the OpenSSL API: zig (the default) or aws-lc (libssl, the fallback)") orelse .zig;
+    const CryptoBackend = enum { @"aws-lc", zig };
+    const crypto_backend = b.option(CryptoBackend, "crypto-backend", "Cryptography of the Zig TLS and QUIC engines: aws-lc (libcrypto; the default) or zig (experimental, not audited, no RSA keys of our own)") orelse .@"aws-lc";
+    const QuicBackend = enum { zig, ngtcp2 };
+    const quic_backend = b.option(QuicBackend, "quic-backend", "QUIC engine behind the ngtcp2 API: ngtcp2 (the default) or zig (experimental)") orelse .ngtcp2;
+    if (crypto_backend == .zig) {
+        // libssl and ngtcp2 call libcrypto themselves; nobody should believe
+        // that they do not.
+        const problem: ?[]const u8 = if (!enable_tls)
+            "-Dcrypto-backend=zig is for the Zig TLS engine: add -Dprofile=tls, h2 or full"
+        else if (tls_backend != .zig)
+            "-Dcrypto-backend=zig needs -Dtls-backend=zig, because libssl always uses libcrypto"
+        else if (enable_quic and quic_backend != .zig)
+            "-Dcrypto-backend=zig needs -Dquic-backend=zig, because ngtcp2 always uses libcrypto; or build without QUIC"
+        else
+            null;
+        if (problem) |text| {
+            std.log.err("{s}", .{text});
+            b.invalid_user_input = true;
+            return;
+        }
+    }
 
     const build_options = b.addOptions();
     if (b.option(u32, "ingress-clients", "TCP client slots per ingress pump (64, 128, 256 or 512)")) |clients| {
@@ -110,22 +132,20 @@ pub fn build(b: *std.Build) !void {
             else => @panic("-Dingress-clients must be 64, 128, 256 or 512"),
         }
     }
-    addProtocolOptions(build_options, enable_tls, enable_h2, enable_quic, aws_lc_no_getenv);
+    addProtocolOptions(build_options, enable_tls, enable_h2, enable_quic, aws_lc_no_getenv, crypto_backend == .zig);
     const build_options_mod = build_options.createModule();
 
     // Opt-in AWS-LC + ngtcp2 static libraries (lazy fetched only when enabled).
-    var libngtcp2: ?*std.Build.Step.Compile = null;
+    var quic_library: ?QuicLibrary = null;
     var libcrypto: ?*std.Build.Step.Compile = null;
     var libssl: ?*std.Build.Step.Compile = null;
-
-    var ngtcp2_dep: ?*std.Build.Dependency = null;
 
     if (enable_tls) {
         if (b.lazyDependency("aws_lc", .{})) |upstream| {
             // One libcrypto and one libssl, shared by every module below.
             const aws_lc = aws_lc_recipe.addLibraries(b, upstream, target, optimize);
             libcrypto = aws_lc.crypto;
-            libssl = if (tls_backend == .zig) buildZigTls(b, aws_lc.crypto, target, optimize) else aws_lc.ssl;
+            libssl = if (tls_backend == .zig) buildZigTls(b, aws_lc.crypto, crypto_backend == .zig, target, optimize) else aws_lc.ssl;
             if (aws_lc_no_getenv) {
                 disableAwsLcGetenv(b, libcrypto.?);
                 if (tls_backend == .@"aws-lc") disableAwsLcGetenv(b, libssl.?);
@@ -134,9 +154,11 @@ pub fn build(b: *std.Build) !void {
     }
 
     if (enable_quic and libcrypto != null and libssl != null) {
-        if (b.lazyDependency("ngtcp2", .{})) |dept| {
-            ngtcp2_dep = dept;
-            libngtcp2 = buildNgtcp2(b, dept, target, optimize, libcrypto.?, libssl.?);
+        switch (quic_backend) {
+            .zig => quic_library = buildZigQuic(b, target, tlsLibraryOptimize(optimize), libcrypto.?, libssl.?, crypto_backend == .zig),
+            .ngtcp2 => if (b.lazyDependency("ngtcp2", .{})) |dep| {
+                quic_library = buildNgtcp2(b, dep, target, optimize, libcrypto.?, libssl.?);
+            },
         }
     }
 
@@ -226,11 +248,10 @@ pub fn build(b: *std.Build) !void {
             http_wire_mod.linkLibrary(libssl.?);
             http_wire_mod.linkLibrary(libcrypto.?);
         }
-        if (enable_quic and ngtcp2_dep != null and libngtcp2 != null) {
+        if (quic_library) |library| {
             tc.defineCMacro("SLUICE_ENABLE_QUIC", "1");
-            tc.addIncludePath(ngtcp2_dep.?.path("lib/includes"));
-            tc.addIncludePath(ngtcp2_dep.?.path("crypto/includes"));
-            http_wire_mod.linkLibrary(libngtcp2.?);
+            for (library.includes) |path| tc.addIncludePath(path);
+            http_wire_mod.linkLibrary(library.compile);
         }
         http_wire_mod.addImport("c_proto", tc.createModule());
     }
@@ -657,17 +678,60 @@ pub fn build(b: *std.Build) !void {
     const replay_step = b.step("sim-check", "Replay deterministic duplex streams (-- --seed N --count N)");
     replay_step.dependOn(&replay.step);
 
+    const quic_sim_mod = b.createModule(.{
+        .root_source_file = b.path("packages/quic_zig/sim_replay.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const quic_sim = b.addRunArtifact(b.addExecutable(.{ .name = "quic-sim", .root_module = quic_sim_mod }));
+    quic_sim.addPassthruArgs();
+    quic_sim.has_side_effects = true;
+    const quic_sim_step = b.step("quic-sim", "Run QUIC loss recovery over a seeded faulty network (-- --scenario NAME --seed N --count N)");
+    quic_sim_step.dependOn(&quic_sim.step);
+
     const harness_step = b.step("zig-tls-harness", "Build the TLS conformance test programs against the selected -Dtls-backend");
     if (enable_tls and libcrypto != null and libssl != null) {
         addTlsHarness(b, harness_step, .{
             .crypto = libcrypto.?,
             .libssl = if (tls_backend == .zig) null else libssl.?,
+            .zig_crypto = crypto_backend == .zig,
             .build_options = build_options_mod,
             .tls_c = tls_mod.import_table.get("tls_c").?,
             .core_io = core_io_mod,
         }, target, optimize);
     } else {
         harness_step.dependOn(&b.addFail("zig-tls-harness needs -Dprofile=tls or h2").step);
+    }
+
+    const crypto_tools_step = b.step("crypto-tools", "Build crypto-bench (speed against std and AWS-LC) and crypto-timing (looks for secrets in running times)");
+    if (libcrypto) |crypto| {
+        addCryptoTools(b, crypto_tools_step, crypto, target, optimize);
+    } else {
+        crypto_tools_step.dependOn(&b.addFail("crypto-tools needs -Dprofile=tls or -Dtls=true").step);
+    }
+
+    // The vectors take 27 MB to download, so only an explicit request does it.
+    const crypto_vectors = b.option(bool, "crypto-vectors", "Download Project Wycheproof's test vectors for the test-crypto-vectors step") orelse false;
+    const crypto_vectors_step = b.step("test-crypto-vectors", "Check the Zig cryptography with Project Wycheproof's vectors (needs -Dcrypto-vectors)");
+    if (!crypto_vectors) {
+        crypto_vectors_step.dependOn(&b.addFail("test-crypto-vectors needs -Dcrypto-vectors").step);
+    } else if (b.lazyDependency("wycheproof", .{})) |wycheproof| {
+        const run = b.addRunArtifact(b.addExecutable(.{ .name = "crypto-vectors", .root_module = cryptoTestingModule(b, "vectors", null, target, optimize) }));
+        run.addDirectoryArg(wycheproof.path("testvectors_v1"));
+        run.has_side_effects = true;
+        crypto_vectors_step.dependOn(&run.step);
+    }
+
+    const interop_step = b.step("quic-interop", "Build the QUIC interoperability server and client on the selected -Dquic-backend (Linux)");
+    if (enable_quic and target.result.os.tag == .linux and libcrypto != null and libssl != null) {
+        const ssl = if (tls_backend == .zig) harnessSsl(b, libcrypto.?, crypto_backend == .zig, target, optimize) else libssl.?;
+        const library: ?QuicLibrary = switch (quic_backend) {
+            .zig => buildZigQuic(b, target, tlsLibraryOptimize(optimize), libcrypto.?, ssl, crypto_backend == .zig),
+            .ngtcp2 => if (b.lazyDependency("ngtcp2", .{})) |dep| buildNgtcp2(b, dep, target, optimize, libcrypto.?, ssl) else null,
+        };
+        if (library) |quic| addQuicInterop(b, interop_step, quic, ssl, libcrypto.?, http_framing_mod, tlsContextModule(b, build_options_mod, tls_mod.import_table.get("tls_c").?, target, optimize), target, optimize);
+    } else {
+        interop_step.dependOn(&b.addFail("quic-interop needs a Linux target and -Dprofile=full or -Dquic=true").step);
     }
 
     // Unified test step covering all 13 packages.
@@ -791,8 +855,32 @@ pub fn build(b: *std.Build) !void {
         .target = target,
         .optimize = optimize,
     });
+    const crypto_zig_mod = cryptoZigModule(b, target, optimize);
+    const pki_zig_mod = b.addModule("pki_zig", .{
+        .root_source_file = b.path("packages/pki_zig/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "zig_tls", .module = zig_tls_mod }},
+    });
+    if (crypto_backend == .zig) pki_mod.addImport("pki_zig", pki_zig_mod);
+    const pki_check_exe = b.addExecutable(.{
+        .name = "pki-check",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("packages/pki_zig/harness.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "zig_tls", .module = zig_tls_mod }},
+        }),
+    });
+    const pki_check = b.addRunArtifact(pki_check_exe);
+    pki_check.addPassthruArgs();
+    pki_check.has_side_effects = true;
+    const pki_check_step = b.step("pki-check", "Run x509-limbo or a long fuzz run on the Zig PKI (-- limbo FILE EXPECTATIONS, -- fuzz FILE RUNS SEED)");
+    pki_check_step.dependOn(&pki_check.step);
+    pki_check_step.dependOn(&b.addInstallArtifact(pki_check_exe, .{}).step);
     const named_tests = [_]NamedTest{
         .{ .step_name = "test-sim", .desc = "Check stream replay and its failure detection", .mod = replay_mod },
+        .{ .step_name = "test-quic-recovery", .desc = "Run QUIC loss recovery, congestion control and network simulation tests", .mod = quic_sim_mod },
         .{
             .step_name = "test-origin-queue",
             .desc = "Run reverse-proxy origin queue unit tests",
@@ -812,7 +900,18 @@ pub fn build(b: *std.Build) !void {
         .{ .step_name = "test-core-io", .desc = "Run core-io unit and simulation tests", .mod = core_io_mod },
         .{ .step_name = "test-tls", .desc = "Run tls package unit tests", .mod = tls_mod },
         .{ .step_name = "test-zig-tls", .desc = "Run Zig TLS engine unit tests", .mod = zig_tls_mod },
+        .{ .step_name = "test-crypto-zig", .desc = "Run unit tests of the Zig cryptography, on every AES implementation this CPU has", .mod = crypto_zig_mod },
+        .{
+            .step_name = "test-quic-zig",
+            .desc = "Run Zig QUIC engine unit tests",
+            .mod = b.createModule(.{
+                .root_source_file = b.path("packages/quic_zig/root.zig"),
+                .target = target,
+                .optimize = optimize,
+            }),
+        },
         .{ .step_name = "test-pki", .desc = "Run pki package unit tests", .mod = pki_mod },
+        .{ .step_name = "test-pki-zig", .desc = "Run unit tests and a short fuzz run of the Zig PKI", .mod = pki_zig_mod },
         .{ .step_name = "test-http-framing", .desc = "Run offline zero-C http-framing codec tests", .mod = http_framing_mod },
         .{ .step_name = "test-brotli", .desc = "Run brotli decoder tests", .mod = brotli_mod },
         .{ .step_name = "test-content-coding", .desc = "Run HTTP content decoding tests", .mod = content_coding_mod },
@@ -891,8 +990,33 @@ pub fn build(b: *std.Build) !void {
     if (libcrypto) |crypto| all_tests.append(b.allocator, .{
         .step_name = "test-zig-tls-abi",
         .desc = "Run unit tests of the Zig TLS engine's OpenSSL API",
-        .mod = zigTlsAbiModule(b, crypto, target, optimize),
+        .mod = zigTlsAbiModule(b, crypto, crypto_backend == .zig, target, optimize),
     }) catch @panic("OOM");
+    if (libcrypto) |crypto| all_tests.append(b.allocator, .{
+        .step_name = "test-crypto-compare",
+        .desc = "Compare the Zig cryptography with AWS-LC on random input",
+        .mod = cryptoTestingModule(b, "compare", crypto, target, optimize),
+    }) catch @panic("OOM");
+    // With the Zig backend `pki` has its own copy of the files compared here.
+    if (libcrypto != null and crypto_backend == .@"aws-lc") all_tests.append(b.allocator, .{
+        .step_name = "test-pki-compare",
+        .desc = "Compare the Zig PKI with the one on AWS-LC",
+        .mod = b.createModule(.{
+            .root_source_file = b.path("packages/pki_zig/compare_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{ .{ .name = "zig_tls", .module = zig_tls_mod }, .{ .name = "pki", .module = pki_mod } },
+        }),
+    }) catch @panic("OOM");
+    if (enable_quic and quic_backend == .zig and libcrypto != null and libssl != null) {
+        const quic_abi_mod = zigQuicAbiModule(b, target, optimize, libcrypto.?, libssl.?, crypto_backend == .zig);
+        quic_abi_mod.addImport("tls_ctx", tlsContextModule(b, build_options_mod, tls_mod.import_table.get("tls_c").?, target, optimize));
+        all_tests.append(b.allocator, .{
+            .step_name = "test-quic-abi",
+            .desc = "Run unit tests of the Zig QUIC engine's ngtcp2 API, with real TLS over a simulated network",
+            .mod = quic_abi_mod,
+        }) catch @panic("OOM");
+    }
     for (all_tests.items) |entry| {
         const unit_tests = b.addTest(.{ .root_module = entry.mod });
         const fast_step = b.step(entry.step_name, entry.desc);
@@ -938,9 +1062,9 @@ pub fn build(b: *std.Build) !void {
     }
     if (test_filters.len != 0) test_step.dependOn(&run_filtered_tests.step);
 
-    const audit_step = b.step("audit", "Check formatting, boundary invariants, package tests, and cross-compile Windows and mobile PIC client targets");
+    const audit_step = b.step("audit", "Check formatting, boundary invariants, package tests, a downstream consumer, and cross-compile Windows and mobile PIC client targets");
     const fmt_check = b.addFmt(.{
-        .paths = &.{ b.path("build.zig"), b.path("build.zig.zon"), b.path("packages"), b.path("cmd"), b.path("examples"), b.path("tools") },
+        .paths = &.{ b.path("build.zig"), b.path("build.zig.zon"), b.path("packages"), b.path("cmd"), b.path("examples"), b.path("tools"), b.path("vendor") },
         .exclude_paths = try exampleOutputs(b),
         .check = true,
     });
@@ -969,9 +1093,20 @@ pub fn build(b: *std.Build) !void {
     audit_map_step.dependOn(&run_audit_map.step);
     audit_step.dependOn(audit_boundaries_step);
     audit_step.dependOn(test_step);
+    // A separate package that depends on this one by path, built by its own `zig build`.
+    const consumer_smoke = std.Build.Step.Run.create(b, "test examples/consumer_smoke");
+    consumer_smoke.addFileArg(.zig_exe);
+    consumer_smoke.addArgs(&.{ "build", "test", "-j2", "--cache-dir" });
+    // Kept out of examples/, which fmt-check may be reading at the same time.
+    consumer_smoke.addDirectoryArg(std.Build.LazyPath.cache_root.path(b, "consumer_smoke"));
+    consumer_smoke.setCwd(b.path("examples/consumer_smoke"));
+    consumer_smoke.has_side_effects = true;
+    const consumer_smoke_step = b.step("consumer-smoke", "Test examples/consumer_smoke, a downstream package that uses the default profile");
+    consumer_smoke_step.dependOn(&consumer_smoke.step);
+    audit_step.dependOn(consumer_smoke_step);
     const windows = b.resolveTargetQuery(.{ .cpu_arch = .x86_64, .os_tag = .windows });
     const core_cross_options = b.addOptions();
-    addProtocolOptions(core_cross_options, false, false, false, false);
+    addProtocolOptions(core_cross_options, false, false, false, false, false);
     const core_cross_options_mod = core_cross_options.createModule();
     const win = client_modules.forCoreTarget(b, windows, optimize, core_cross_options_mod, null);
     for ([_]*std.Build.Module{ win.core_io, win.client }) |mod| {
@@ -1049,6 +1184,19 @@ pub fn build(b: *std.Build) !void {
                 },
                 .make_imports = makeSinebarAuditImports,
                 .configure_module = configureSinebarAuditModule,
+            });
+            sinebar_build.addAuditMatrix(b, audit_sinebar_step, .{
+                .name = "quic-recovery-sinebar-audit",
+                .root_source_file = b.path("packages/quic_zig/sim_audit.zig"),
+                .target = target,
+                .modes = &.{ .debug, .safe, .fast },
+                .profile = switch (audit_profile_opt) {
+                    .smoke => .smoke,
+                    .deep => .deep,
+                },
+                .imports = &.{
+                    .{ .name = "sinebar", .module = sinebar_mod },
+                },
             });
         }
     }
@@ -1200,7 +1348,7 @@ fn makeSinebarAuditImports(
     optimize: std.builtin.OptimizeMode,
 ) []const std.Build.Module.Import {
     const core_opts = b.addOptions();
-    addProtocolOptions(core_opts, false, false, false, false);
+    addProtocolOptions(core_opts, false, false, false, false, false);
     const core_opts_mod = core_opts.createModule();
 
     const core_io = b.createModule(.{
@@ -1272,12 +1420,13 @@ fn configureSinebarAuditModule(
     mod.addAnonymousImport("std_tls_client", .{ .root_source_file = std_tls_client });
 }
 
-fn addProtocolOptions(options: *std.Build.Step.Options, tls: bool, h2: bool, quic: bool, aws_lc_no_getenv: bool) void {
+fn addProtocolOptions(options: *std.Build.Step.Options, tls: bool, h2: bool, quic: bool, aws_lc_no_getenv: bool, zig_crypto: bool) void {
     options.addOption(bool, "enable_c_cores", tls and quic);
     options.addOption(bool, "enable_tls", tls);
     options.addOption(bool, "enable_h2", h2);
     options.addOption(bool, "enable_quic", quic);
     options.addOption(bool, "aws_lc_no_getenv", aws_lc_no_getenv);
+    options.addOption(bool, "zig_crypto", zig_crypto);
 }
 
 fn disableAwsLcGetenv(b: *std.Build, lib: *std.Build.Step.Compile) void {
@@ -1363,6 +1512,66 @@ const ClientModules = struct {
     }
 };
 
+/// A library with ngtcp2's API and the headers that belong to it.
+const QuicLibrary = struct {
+    compile: *std.Build.Step.Compile,
+    includes: []const std.Build.LazyPath,
+};
+
+/// The ngtcp2 API of the Zig QUIC engine, on top of libcrypto and any libssl.
+fn zigQuicAbiModule(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+    libcrypto: *std.Build.Step.Compile,
+    libssl: *std.Build.Step.Compile,
+    zig_crypto: bool,
+) *std.Build.Module {
+    const headers = b.addTranslateC(.{
+        .root_source_file = b.path("packages/quic_zig/abi/abi.h"),
+        .target = target,
+        .optimize = optimize,
+    });
+    headers.addIncludePath(b.path("packages/quic_zig/abi/include"));
+    headers.addIncludePath(libcrypto.getEmittedIncludeTree());
+    const mod = b.createModule(.{
+        .root_source_file = b.path("packages/quic_zig/abi/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "ngtcp2_c", .module = headers.createModule() },
+            .{ .name = "quic_zig", .module = b.createModule(.{
+                .root_source_file = b.path("packages/quic_zig/root.zig"),
+                .target = target,
+                .optimize = optimize,
+            }) },
+        },
+    });
+    selectCrypto(b, mod, zig_crypto, target, optimize);
+    mod.linkLibrary(libssl);
+    mod.linkLibrary(libcrypto);
+    return mod;
+}
+
+fn buildZigQuic(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+    libcrypto: *std.Build.Step.Compile,
+    libssl: *std.Build.Step.Compile,
+    zig_crypto: bool,
+) QuicLibrary {
+    return .{
+        .compile = b.addLibrary(.{
+            .name = "quic",
+            .linkage = .static,
+            .root_module = zigQuicAbiModule(b, target, optimize, libcrypto, libssl, zig_crypto),
+        }),
+        .includes = b.allocator.dupe(std.Build.LazyPath, &.{b.path("packages/quic_zig/abi/include")}) catch @panic("OOM"),
+    };
+}
+
 fn buildNgtcp2(
     b: *std.Build,
     dep: *std.Build.Dependency,
@@ -1370,7 +1579,7 @@ fn buildNgtcp2(
     optimize: std.builtin.OptimizeMode,
     libcrypto: *std.Build.Step.Compile,
     libssl: *std.Build.Step.Compile,
-) *std.Build.Step.Compile {
+) QuicLibrary {
     const mod = b.createModule(.{
         .target = target,
         .optimize = optimize,
@@ -1438,11 +1647,16 @@ fn buildNgtcp2(
             "lib/ngtcp2_version.c",
             "lib/ngtcp2_wf.c",
         },
-        .flags = &.{ "-std=c11", "-fno-sanitize=undefined" },
+        // Zig passes clang an argument it does not use when targeting Windows.
+        .flags = &.{ "-std=c11", "-Werror", "-Wno-error=unused-command-line-argument", "-fno-sanitize=undefined" },
     });
     mod.linkLibrary(libssl);
     mod.linkLibrary(libcrypto);
-    return b.addLibrary(.{ .name = "ngtcp2", .linkage = .static, .root_module = mod });
+    const compile = b.addLibrary(.{ .name = "ngtcp2", .linkage = .static, .root_module = mod });
+    return .{
+        .compile = compile,
+        .includes = b.allocator.dupe(std.Build.LazyPath, &.{ dep.path("lib/includes"), dep.path("crypto/includes") }) catch @panic("OOM"),
+    };
 }
 
 pub const StaticDevServerStepOptions = struct {
@@ -1455,10 +1669,102 @@ pub const StaticDevServerStepOptions = struct {
     depends_on: []const *std.Build.Step = &.{},
 };
 
+/// The Zig cryptography. Its AES kernels are objects of their own, built for
+/// CPUs with more features than `target` promises; `packages/crypto_zig/cpu.zig`
+/// decides at run time whether they may run. An object without compiler_rt
+/// exports its kernel alone, so nothing else built for the newer CPU can end up
+/// in the program.
+fn cryptoZigModule(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) *std.Build.Module {
+    const mod = b.createModule(.{
+        .root_source_file = b.path("packages/crypto_zig/root.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    for (crypto_abi.kernelsFor(target.result.cpu.arch)) |name| {
+        var query = target.query;
+        query.cpu_model = .baseline;
+        query.cpu_features_sub = .empty;
+        query.cpu_features_add = switch (name) {
+            .aesni => std.Target.x86.featureSet(&.{ .aes, .pclmul, .ssse3, .sse4_1 }),
+            .vaes => std.Target.x86.featureSet(&.{ .aes, .pclmul, .ssse3, .sse4_1, .avx2, .vaes, .vpclmulqdq }),
+            .armv8 => std.Target.aarch64.featureSet(&.{.aes}),
+        };
+        const kernel = b.addObject(.{
+            .name = b.fmt("crypto-{t}", .{name}),
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("packages/crypto_zig/kernel.zig"),
+                .target = b.resolveTargetQuery(query),
+                // Slow kernels would make Debug builds useless; the checks stay on.
+                .optimize = .safe,
+                .pic = true,
+                .strip = true,
+            }),
+            .use_llvm = true,
+        });
+        kernel.bundle_compiler_rt = false;
+        kernel.bundle_ubsan_rt = false;
+        mod.addObject(kernel);
+    }
+    return mod;
+}
+
+/// Tells an engine's C interface whose cryptography to use. The Zig one is
+/// linked only where it is used.
+fn selectCrypto(b: *std.Build, mod: *std.Build.Module, zig_crypto: bool, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) void {
+    const options = b.addOptions();
+    options.addOption(bool, "zig", zig_crypto);
+    mod.addOptions("crypto_options", options);
+    if (zig_crypto) mod.addImport("crypto_zig", cryptoZigModule(b, target, optimize));
+}
+
+/// A program or test in `packages/crypto_zig/testing`, with AWS-LC beside the
+/// Zig cryptography if `libcrypto` is given.
+fn cryptoTestingModule(
+    b: *std.Build,
+    name: []const u8,
+    libcrypto: ?*std.Build.Step.Compile,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+) *std.Build.Module {
+    const mod = b.createModule(.{
+        .root_source_file = b.path(b.fmt("packages/crypto_zig/testing/{s}.zig", .{name})),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "crypto_zig", .module = cryptoZigModule(b, target, optimize) },
+            .{ .name = "zig_tls", .module = b.createModule(.{
+                .root_source_file = b.path("packages/tls/zig_tls/root.zig"),
+                .target = target,
+                .optimize = optimize,
+            }) },
+        },
+    });
+    const crypto = libcrypto orelse return mod;
+    const openssl = b.addTranslateC(.{
+        .root_source_file = b.path("packages/crypto_zig/testing/openssl.h"),
+        .target = target,
+        .optimize = optimize,
+    });
+    openssl.addIncludePath(crypto.getEmittedIncludeTree());
+    mod.addImport("openssl_c", openssl.createModule());
+    mod.link_libc = true;
+    mod.linkLibrary(crypto);
+    return mod;
+}
+
+fn addCryptoTools(b: *std.Build, step: *std.Build.Step, crypto: *std.Build.Step.Compile, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) void {
+    for ([_][]const u8{ "bench", "timing" }) |name| {
+        const libcrypto = if (std.mem.eql(u8, name, "bench")) crypto else null;
+        const exe = b.addExecutable(.{ .name = b.fmt("crypto-{s}", .{name}), .root_module = cryptoTestingModule(b, name, libcrypto, target, optimize) });
+        step.dependOn(&b.addInstallArtifact(exe, .{}).step);
+    }
+}
+
 /// The OpenSSL API of the Zig TLS engine, on top of libcrypto.
 fn zigTlsAbiModule(
     b: *std.Build,
     crypto: *std.Build.Step.Compile,
+    zig_crypto: bool,
     target: std.Build.ResolvedTarget,
     optimize: std.builtin.OptimizeMode,
 ) *std.Build.Module {
@@ -1482,6 +1788,7 @@ fn zigTlsAbiModule(
             }) },
         },
     });
+    selectCrypto(b, mod, zig_crypto, target, optimize);
     mod.linkLibrary(crypto);
     return mod;
 }
@@ -1494,6 +1801,7 @@ fn addTlsHarness(
     deps: struct {
         crypto: *std.Build.Step.Compile,
         libssl: ?*std.Build.Step.Compile,
+        zig_crypto: bool,
         build_options: *std.Build.Module,
         tls_c: *std.Build.Module,
         core_io: *std.Build.Module,
@@ -1502,22 +1810,7 @@ fn addTlsHarness(
     optimize: std.builtin.OptimizeMode,
 ) void {
     const crypto = deps.crypto;
-    const ssl = deps.libssl orelse blk: {
-        const lib_optimize = tlsLibraryOptimize(optimize);
-        const abi = zigTlsAbiModule(b, crypto, target, lib_optimize);
-        const mod = b.createModule(.{
-            .root_source_file = b.path("packages/tls/zig_tls/harness/extra.zig"),
-            .target = target,
-            .optimize = lib_optimize,
-            .link_libc = true,
-            .imports = &.{
-                .{ .name = "abi", .module = abi },
-                .{ .name = "openssl_c", .module = abi.import_table.get("openssl_c").? },
-                .{ .name = "zig_tls", .module = abi.import_table.get("zig_tls").? },
-            },
-        });
-        break :blk b.addLibrary(.{ .name = "ssl", .linkage = .static, .root_module = mod });
-    };
+    const ssl = deps.libssl orelse harnessSsl(b, crypto, deps.zig_crypto, target, optimize);
     const headers = b.addTranslateC(.{
         .root_source_file = b.path("packages/tls/zig_tls/harness/harness.h"),
         .target = target,
@@ -1525,17 +1818,7 @@ fn addTlsHarness(
     });
     headers.addIncludePath(crypto.getEmittedIncludeTree());
     const harness_c = headers.createModule();
-    // The file alone: the whole package would bring the product's libssl.
-    const tls_ctx = b.createModule(.{
-        .root_source_file = b.path("packages/tls/ctx.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-        .imports = &.{
-            .{ .name = "build_options", .module = deps.build_options },
-            .{ .name = "tls_c", .module = deps.tls_c },
-        },
-    });
+    const tls_ctx = tlsContextModule(b, deps.build_options, deps.tls_c, target, optimize);
     for ([_][]const u8{ "shim", "bench", "peer" }) |name| {
         const mod = b.createModule(.{
             .root_source_file = b.path(b.fmt("packages/tls/zig_tls/harness/{s}.zig", .{name})),
@@ -1555,24 +1838,134 @@ fn addTlsHarness(
     }
 }
 
+/// The file alone, for test programs: the whole package would bring the
+/// product's libssl.
+fn tlsContextModule(b: *std.Build, build_options: *std.Build.Module, tls_c: *std.Build.Module, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) *std.Build.Module {
+    return b.createModule(.{
+        .root_source_file = b.path("packages/tls/ctx.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "build_options", .module = build_options },
+            .{ .name = "tls_c", .module = tls_c },
+        },
+    });
+}
+
+/// The Zig TLS backend with the libssl functions that only test programs need.
+fn harnessSsl(b: *std.Build, crypto: *std.Build.Step.Compile, zig_crypto: bool, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) *std.Build.Step.Compile {
+    const lib_optimize = tlsLibraryOptimize(optimize);
+    const abi = zigTlsAbiModule(b, crypto, zig_crypto, target, lib_optimize);
+    return b.addLibrary(.{ .name = "ssl", .linkage = .static, .root_module = b.createModule(.{
+        .root_source_file = b.path("packages/tls/zig_tls/harness/extra.zig"),
+        .target = target,
+        .optimize = lib_optimize,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "abi", .module = abi },
+            .{ .name = "openssl_c", .module = abi.import_table.get("openssl_c").? },
+            .{ .name = "zig_tls", .module = abi.import_table.get("zig_tls").? },
+        },
+    }) });
+}
+
+fn addQuicInterop(
+    b: *std.Build,
+    step: *std.Build.Step,
+    quic: QuicLibrary,
+    ssl: *std.Build.Step.Compile,
+    crypto: *std.Build.Step.Compile,
+    http_framing: *std.Build.Module,
+    tls_ctx: *std.Build.Module,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+) void {
+    const headers = b.addTranslateC(.{
+        .root_source_file = b.path("packages/quic_zig/interop/interop.h"),
+        .target = target,
+        .optimize = optimize,
+    });
+    headers.addIncludePath(crypto.getEmittedIncludeTree());
+    for (quic.includes) |path| headers.addIncludePath(path);
+    const mod = b.createModule(.{
+        .root_source_file = b.path("packages/quic_zig/interop/main.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "interop_c", .module = headers.createModule() },
+            .{ .name = "http_framing", .module = http_framing },
+            .{ .name = "tls_ctx", .module = tls_ctx },
+        },
+    });
+    mod.linkLibrary(quic.compile);
+    mod.linkLibrary(ssl);
+    mod.linkLibrary(crypto);
+    step.dependOn(&b.addInstallArtifact(b.addExecutable(.{ .name = "quic-interop", .root_module = mod }), .{}).step);
+
+    const abi_headers = b.addTranslateC(.{
+        .root_source_file = b.path("packages/quic_zig/abi/abi.h"),
+        .target = target,
+        .optimize = optimize,
+    });
+    abi_headers.addIncludePath(crypto.getEmittedIncludeTree());
+    for (quic.includes) |path| abi_headers.addIncludePath(path);
+    const ngtcp2_c = abi_headers.createModule();
+    const quic_zig = b.createModule(.{
+        .root_source_file = b.path("packages/quic_zig/root.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const goodput = b.createModule(.{
+        .root_source_file = b.path("packages/quic_zig/interop/goodput.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "ngtcp2_c", .module = ngtcp2_c },
+            .{ .name = "quic_zig", .module = quic_zig },
+            .{ .name = "sim_peer", .module = b.createModule(.{
+                .root_source_file = b.path("packages/quic_zig/abi/sim_peer.zig"),
+                .target = target,
+                .optimize = optimize,
+                .imports = &.{
+                    .{ .name = "ngtcp2_c", .module = ngtcp2_c },
+                    .{ .name = "quic_zig", .module = quic_zig },
+                    .{ .name = "tls_ctx", .module = tls_ctx },
+                },
+            }) },
+        },
+    });
+    goodput.linkLibrary(quic.compile);
+    goodput.linkLibrary(ssl);
+    goodput.linkLibrary(crypto);
+    step.dependOn(&b.addInstallArtifact(b.addExecutable(.{ .name = "quic-goodput", .root_module = goodput }), .{}).step);
+}
+
 /// Like AWS-LC, the engine is built optimized even in Debug builds: a debug
 /// build takes 20 ms per handshake and overruns the deadlines of some tests.
 /// Its own unit tests do run in Debug.
-fn tlsLibraryOptimize(optimize: std.builtin.OptimizeMode) std.builtin.OptimizeMode {
-    return if (optimize == .debug) .safe else optimize;
+///
+/// The faster modes keep the safety checks too. This code parses what anyone
+/// on the network sends; a missed bound, an overflow or a null has to stop the
+/// process there instead of being undefined behaviour.
+fn tlsLibraryOptimize(_: std.builtin.OptimizeMode) std.builtin.OptimizeMode {
+    return .safe;
 }
 
 /// A library that takes libssl's place, name included.
 fn buildZigTls(
     b: *std.Build,
     crypto: *std.Build.Step.Compile,
+    zig_crypto: bool,
     target: std.Build.ResolvedTarget,
     optimize: std.builtin.OptimizeMode,
 ) *std.Build.Step.Compile {
     return b.addLibrary(.{
         .name = "ssl",
         .linkage = .static,
-        .root_module = zigTlsAbiModule(b, crypto, target, tlsLibraryOptimize(optimize)),
+        .root_module = zigTlsAbiModule(b, crypto, zig_crypto, target, tlsLibraryOptimize(optimize)),
     });
 }
 

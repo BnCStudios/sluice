@@ -229,7 +229,7 @@ pub const TlsClientConnection = if (build_options.enable_tls) struct {
             return error.SslSetHostFailed;
         }
         if (opts.enforce_ssrf and
-            isSsrfBlockedWithPolicy(.{ .v4 = addr.ip_v4 }, opts.ssrf_policy))
+            isSsrfBlockedWithPolicy(.fromAddress(addr), opts.ssrf_policy))
         {
             return error.SsrfBlocked;
         }
@@ -633,7 +633,7 @@ pub const TlsClientConnection = if (build_options.enable_tls) struct {
                         budget.noteProgress();
                     },
                     .would_block => {
-                        self.stream.waitReady(self.io, probe != null, true, step_dl, budget.cancel) catch |err| switch (err) {
+                        self.stream.waitReady(self.io, if (probe) |p| p.wantsInput() else false, true, step_dl, budget.cancel) catch |err| switch (err) {
                             error.ReadTimeout => return budget.classifyTimeoutError(is_write_op, error.ReadTimeout),
                             error.Canceled => return err,
                             error.SocketPollFailed => return error.TlsIoFailed,
@@ -849,29 +849,5 @@ pub const TlsClientConnection = if (build_options.enable_tls) struct {
 };
 
 pub fn responseAllowsKeepAlive(req_opts: RequestOptions, response: ClientResponse) bool {
-    if (!req_opts.keep_alive) return false;
-    if (response.early_upload_response) return false;
-    if (response.status == 101) return false;
-
-    const bodyless = req_opts.method == .HEAD or
-        response.status < 200 or
-        response.status == 204 or
-        response.status == 304;
-    const explicitly_framed = bodyless or
-        response.parsed.content_length != null or
-        response.parsed.chunked;
-    if (!explicitly_framed) return false;
-
-    var has_keep_alive = false;
-    for (response.parsed.headers[0..response.parsed.header_count]) |hdr| {
-        if (!std.ascii.eqlIgnoreCase(hdr.name, "connection")) continue;
-        var it = std.mem.splitScalar(u8, hdr.value, ',');
-        while (it.next()) |part| {
-            const tok = std.mem.trim(u8, part, " \t");
-            if (std.ascii.eqlIgnoreCase(tok, "close")) return false;
-            if (std.ascii.eqlIgnoreCase(tok, "keep-alive")) has_keep_alive = true;
-        }
-    }
-    if (response.parsed.http_minor == 0 and !has_keep_alive) return false;
-    return true;
+    return req_opts.keep_alive and response.connection == .reusable;
 }

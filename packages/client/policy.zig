@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
+const core_io = @import("core_io");
 const tls = @import("tls");
 
 pub const pool_capacity_max: u32 = 1024;
@@ -11,6 +12,12 @@ pub const happy_eyeballs_delay_ms: u32 = 250;
 pub const IpAddr = union(enum) {
     v4: [4]u8,
     v6: [16]u8,
+
+    /// The address a connect to `addr` dials. `ip_v4` is only a compatibility
+    /// projection when `ip_v6` is set, so it must not decide the SSRF check.
+    pub fn fromAddress(addr: core_io.Address) IpAddr {
+        return if (addr.ip_v6) |bytes| .{ .v6 = bytes } else .{ .v4 = addr.ip_v4 };
+    }
 };
 
 pub const Endpoint = struct {
@@ -21,6 +28,17 @@ pub const Endpoint = struct {
 pub const SsrfPolicy = struct {
     allow_loopback: bool = false,
     allow_rfc1918: bool = false,
+};
+
+/// Lets the caller decide which addresses may be reached. `check` runs for an
+/// IP literal, for each address of a resolved name and for the peer of a kept
+/// connection that would serve the call, always before anything is sent there.
+/// An error refuses the whole call and is returned from it, so one bad address
+/// among several refuses the name. `SsrfPolicy` applies in addition; a kept
+/// connection that it refuses is closed and the call looks for a new one.
+pub const AddressCheck = struct {
+    ctx: ?*anyopaque = null,
+    check: *const fn (ctx: ?*anyopaque, address: std.Io.net.IpAddress) anyerror!void,
 };
 
 /// Post-DNS SSRF guard: returns true if the resolved IP must be blocked for

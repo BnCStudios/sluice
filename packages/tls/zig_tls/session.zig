@@ -15,6 +15,8 @@ pub const Session = struct {
     extended_master_secret: bool = false,
     /// Opaque server ticket; empty inside the server's own plaintext.
     ticket: []const u8 = &.{},
+    /// `ticket` is a TLS 1.2 session ID: the server keeps the state itself.
+    by_id: bool = false,
     ticket_age_add: u32 = 0,
     lifetime_seconds: u32 = 0,
     issued_ms: i64 = 0,
@@ -26,6 +28,9 @@ pub const Session = struct {
     /// The chain passed `verifyChainFn`. A session from a connection that did
     /// not check its peer must not stand in for a check later.
     peer_verified: bool = false,
+    /// Whom the chain was verified for (`Config.identity`). Resumption skips
+    /// the check, so it is only for the same identity.
+    verified_identity: []const u8 = &.{},
     /// When the peer last did a full handshake. Tickets that come out of a
     /// resumed connection keep it, so resumption cannot go on forever.
     authenticated_ms: i64 = 0,
@@ -58,12 +63,14 @@ pub const Session = struct {
         out.server_name = &.{};
         out.alpn = &.{};
         out.session_context = &.{};
+        out.verified_identity = &.{};
         out.peer_chain = &.{};
         errdefer out.free(gpa);
         out.ticket = try gpa.dupe(u8, s.ticket);
         out.server_name = try gpa.dupe(u8, s.server_name);
         out.alpn = try gpa.dupe(u8, s.alpn);
         out.session_context = try gpa.dupe(u8, s.session_context);
+        out.verified_identity = try gpa.dupe(u8, s.verified_identity);
         out.peer_chain = try dupeChain(gpa, s.peer_chain);
         return out;
     }
@@ -75,16 +82,17 @@ pub const Session = struct {
         gpa.free(s.server_name);
         gpa.free(s.alpn);
         gpa.free(s.session_context);
+        gpa.free(s.verified_identity);
         freeChain(gpa, s.peer_chain);
         s.* = undefined;
     }
 
-    const format: u8 = 1;
+    const format: u8 = 2;
 
     /// Flat form for tickets and for callers that store sessions. It holds the
     /// secret: wipe it before freeing.
     pub fn encode(s: *const Session, gpa: std.mem.Allocator) Error![]u8 {
-        var size: usize = 128 + s.ticket.len + s.server_name.len + s.alpn.len + s.session_context.len;
+        var size: usize = 128 + s.ticket.len + s.server_name.len + s.alpn.len + s.session_context.len + s.verified_identity.len;
         for (s.peer_chain) |cert| size += cert.len + 3;
         var w = codec.Writer.init(gpa);
         errdefer w.deinitSecret();
@@ -94,7 +102,7 @@ pub const Session = struct {
         try w.int(u16, s.version.wire());
         try w.int(u16, @backingInt(s.suite));
         try w.vector(u8, s.secretSlice());
-        try w.int(u8, @as(u8, @intFromBool(s.extended_master_secret)) | @as(u8, @intFromBool(s.peer_verified)) << 1);
+        try w.int(u8, @as(u8, @intFromBool(s.extended_master_secret)) | @as(u8, @intFromBool(s.peer_verified)) << 1 | @as(u8, @intFromBool(s.by_id)) << 2);
         try w.vector(u16, s.ticket);
         try w.int(u32, s.ticket_age_add);
         try w.int(u32, s.lifetime_seconds);
@@ -103,6 +111,7 @@ pub const Session = struct {
         try w.vector(u16, s.server_name);
         try w.vector(u8, s.alpn);
         try w.vector(u16, s.session_context);
+        try w.vector(u16, s.verified_identity);
         const chain = try w.open(u24);
         for (s.peer_chain) |cert| try w.vector(u24, cert);
         try chain.close(&w);
@@ -131,9 +140,10 @@ pub const Session = struct {
         @memcpy(s.secret[0..secret.len], secret);
         s.secret_length = @intCast(secret.len);
         const flags = try r.int(u8);
-        if (flags > 3) return error.DecodeError;
+        if (flags > 7) return error.DecodeError;
         s.extended_master_secret = flags & 1 != 0;
         s.peer_verified = flags & 2 != 0;
+        s.by_id = flags & 4 != 0;
         s.ticket = try r.vector(u16);
         s.ticket_age_add = try r.int(u32);
         s.lifetime_seconds = try r.int(u32);
@@ -142,6 +152,7 @@ pub const Session = struct {
         s.server_name = try r.vector(u16);
         s.alpn = try r.vector(u8);
         s.session_context = try r.vector(u16);
+        s.verified_identity = try r.vector(u16);
         var certs = codec.Reader.init(try r.vector(u24));
         var count: usize = 0;
         while (!certs.empty()) : (count += 1) {
@@ -180,6 +191,7 @@ fn testSession() Session {
         .secret = @splat(7),
         .secret_length = 48,
         .ticket = "ticket",
+        .by_id = true,
         .ticket_age_add = 0xfffffff0,
         .lifetime_seconds = 100,
         .issued_ms = 5000,
@@ -189,6 +201,7 @@ fn testSession() Session {
         .session_context = "ctx",
         .peer_chain = &.{ "leaf", "issuer" },
         .peer_verified = true,
+        .verified_identity = "192.0.2.1",
     };
 }
 

@@ -6,16 +6,7 @@
 //! the Ed25519 verifier the audited source already contains. ECDH multiplies
 //! by its secret scalar in constant time.
 //!
-//! The edits also add application protocol negotiation, HelloRetryRequest,
-//! ECDHE-ECDSA suites for TLS 1.2, a minimum version and public key pins. The
-//! message formats and rules for these are in `client_handshake.zig`; the
-//! edits connect them to the audited handshake.
-//!
-//! After a TLS 1.3 handshake, a server's request for new sending keys is
-//! answered by the writer, ahead of its next record. The stock source changes
-//! the keys without telling the server. The client also announces new keys on
-//! its own after 2^24 records. TLS 1.2 has no such message, so a connection
-//! that sends more must be replaced by its owner.
+//! `edits` lists every change to the audited source.
 
 const std = @import("std");
 
@@ -31,6 +22,19 @@ const audited = [_]struct { sha256: []const u8, zig_versions: []const u8 }{
 
 const Edit = struct { find: []const u8, replace: []const u8 };
 
+/// Besides the checks named at the top of this file, the edits add application
+/// protocol negotiation, HelloRetryRequest, ECDHE-ECDSA suites for TLS 1.2, a
+/// minimum version and public key pins. The message formats and rules for these
+/// are in `client_handshake.zig`; the edits connect them to the audited handshake.
+///
+/// After a TLS 1.3 handshake, a server's request for new sending keys is
+/// answered by the writer, ahead of its next record. The stock source changes
+/// the keys without telling the server. The client also announces new keys on
+/// its own after 2^24 records. TLS 1.2 has no such message, so a connection
+/// that sends more must be replaced by its owner.
+///
+/// A TLS 1.3 server may split its messages after the handshake across records,
+/// which the stock source refuses.
 const edits = [_]Edit{
     .{
         .find = "const std = @import(\"../../std.zig\");",
@@ -62,6 +66,10 @@ const edits = [_]Edit{
         \\/// own keys and counter, so one thread may read while another writes,
         \\/// unless `ssl_key_log` is set.
         \\key_update_requested: std.atomic.Value(bool) = .init(false),
+        \\/// sluice: bytes read of a message that goes on in the next record, or zero,
+        \\/// and its header. Only the reader uses these.
+        \\partial_message_len: u32 = 0,
+        \\partial_message_header: [4]u8 = undefined,
         \\
         \\
         ,
@@ -704,13 +712,65 @@ const edits = [_]Edit{
         .replace = "pub fn eof(c: *const Client) bool { // sluice",
     },
     .{
+        .find = "            if (c.allow_truncation_attacks) {",
+        .replace = "            if (c.allow_truncation_attacks and c.partial_message_len == 0) { // sluice",
+    },
+    // Other records must not come between the parts of a message (RFC 8446 5.1).
+    // An alert that ends the connection with an error is still reported as such.
+    .{
         .find =
-        \\                const handshake_type: tls.HandshakeType = @fromBackingInt(@intCast(cleartext[ct_i]));
+        \\                .close_notify => {
+        \\                    c.received_close_notify = true;
         ,
         .replace =
-        \\                // sluice: the server chose this length.
-        \\                if (cleartext.len - ct_i < 4) return failRead(c, error.TlsDecodeError);
+        \\                .close_notify => {
+        \\                    if (c.partial_message_len != 0) return failRead(c, error.TlsUnexpectedMessage); // sluice
+        \\                    c.received_close_notify = true;
+        ,
+    },
+    .{
+        .find =
+        \\            var ct_i: usize = 0;
+        \\            while (true) {
         \\                const handshake_type: tls.HandshakeType = @fromBackingInt(@intCast(cleartext[ct_i]));
+        \\                ct_i += 1;
+        \\                const handshake_len = mem.readInt(u24, cleartext[ct_i..][0..3], .big);
+        \\                ct_i += 3;
+        \\                const next_handshake_i = ct_i + handshake_len;
+        \\                if (next_handshake_i > cleartext.len) return failRead(c, error.TlsBadLength);
+        \\                const handshake = cleartext[ct_i..next_handshake_i];
+        ,
+        .replace =
+        \\            // sluice: a TLS 1.3 message may go on in the next record, and a record
+        \\            // without any part of one is not allowed (RFC 8446 5.1). Only the header
+        \\            // and a count are kept, because tickets are ignored and a key update has
+        \\            // a single byte.
+        \\            if (cleartext.len == 0) return failRead(c, error.TlsDecodeError);
+        \\            var ct_i: usize = 0;
+        \\            while (true) {
+        \\                const header = &c.partial_message_header;
+        \\                while (c.partial_message_len < header.len) : (ct_i += 1) {
+        \\                    if (ct_i == cleartext.len) return if (c.tls_version == .tls_1_3) 0 else failRead(c, error.TlsDecodeError);
+        \\                    header[c.partial_message_len] = cleartext[ct_i];
+        \\                    c.partial_message_len += 1;
+        \\                }
+        \\                const handshake_type: tls.HandshakeType = @fromBackingInt(header[0]);
+        \\                const handshake_len = mem.readInt(u24, header[1..4], .big);
+        \\                // Checked before the rest arrives, so that no message is endless.
+        \\                switch (handshake_type) {
+        \\                    .new_session_ticket => if (handshake_len > new_session_ticket_max) return failRead(c, error.TlsBadLength),
+        \\                    .key_update => if (handshake_len != 1) return failRead(c, error.TlsDecodeError),
+        \\                    else => return failRead(c, error.TlsUnexpectedMessage),
+        \\                }
+        \\                const missing = handshake_len - (c.partial_message_len - header.len);
+        \\                const next_handshake_i = ct_i + @min(missing, cleartext.len - ct_i);
+        \\                const handshake = cleartext[ct_i..next_handshake_i];
+        \\                if (handshake.len < missing) {
+        \\                    if (c.tls_version != .tls_1_3) return failRead(c, error.TlsBadLength);
+        \\                    c.partial_message_len += @intCast(handshake.len);
+        \\                    return 0;
+        \\                }
+        \\                c.partial_message_len = 0;
         ,
     },
     .{
@@ -719,7 +779,6 @@ const edits = [_]Edit{
         ,
         .replace =
         \\                        if (c.tls_version != .tls_1_3) return failRead(c, error.TlsUnexpectedMessage); // sluice
-        \\                        if (handshake.len != 1) return failRead(c, error.TlsDecodeError);
         \\                        // sluice: checked before the keys change. What follows a key
         \\                        // update uses the new keys, so it ends its record (RFC 8446 5.1).
         \\                        const request: tls.KeyUpdateRequest = @fromBackingInt(handshake[0]);
@@ -759,6 +818,26 @@ const edits = [_]Edit{
         .replace =
         \\                        // sluice: a reader must not write. The answer waits for the writer.
         \\                        if (request == .update_requested) c.key_update_requested.store(true, .release);
+        ,
+    },
+    .{
+        .find =
+        \\        .application_data => {
+        \\            r.end += cleartext.len;
+        ,
+        .replace =
+        \\        .application_data => {
+        \\            if (c.partial_message_len != 0) return failRead(c, error.TlsUnexpectedMessage); // sluice
+        \\            r.end += cleartext.len;
+        ,
+    },
+    .{
+        .find = "fn rebase(r: *Reader, capacity: usize) void {",
+        .replace =
+        \\/// sluice: the longest body the fields of a NewSessionTicket allow (RFC 8446 4.6.1).
+        \\const new_session_ticket_max = 4 + 4 + (1 + 255) + (2 + 65535) + (2 + 65534);
+        \\
+        \\fn rebase(r: *Reader, capacity: usize) void {
         ,
     },
     // The ephemeral ECDH scalar is secret. The stock source passes it to
@@ -1035,31 +1114,27 @@ const derived_tests =
     \\    try std.testing.expectError(error.TlsDecryptFailure, ks.exchange(.secp256r1, &p256));
     \\}
     \\
-    \\test "post-handshake messages the server cut short or may not send are errors" { // sluice
+    \\test "TLS 1.2 messages after the handshake that are cut short or not allowed are errors" { // sluice
     \\    const Chacha = crypto.aead.chacha_poly.ChaCha20Poly1305;
     \\    const Seal = struct {
-    \\        fn seal(comptime plain: []const u8, comptime version: tls.ProtocolVersion) [5 + plain.len + 16]u8 {
+    \\        fn seal(comptime plain: []const u8) [5 + plain.len + 16]u8 {
     \\            const len: u16 = plain.len + 16;
     \\            var out: [5 + plain.len + 16]u8 = undefined;
-    \\            const inner = version == .tls_1_3;
-    \\            out[0..5].* = [_]u8{ if (inner) 0x17 else 0x16, 3, 3 } ++ int(u16, len);
-    \\            const header = out[0..5].*;
-    \\            const ad12 = @as([8]u8, @splat(0)) ++ header[0..3].* ++ int(u16, plain.len);
-    \\            const ad: []const u8 = if (inner) &header else &ad12;
-    \\            Chacha.encrypt(out[5..][0..plain.len], out[5 + plain.len ..][0..16], plain, ad, @splat(0), @splat(0));
+    \\            out[0..5].* = [_]u8{ 0x16, 3, 3 } ++ int(u16, len);
+    \\            const ad = @as([8]u8, @splat(0)) ++ out[0..3].* ++ int(u16, plain.len);
+    \\            Chacha.encrypt(out[5..][0..plain.len], out[5 + plain.len ..][0..16], plain, &ad, @splat(0), @splat(0));
     \\            return out;
     \\        }
     \\    };
     \\    const P = tls.ApplicationCipherT(Chacha, crypto.hash.sha2.Sha256, 0);
-    \\    const keys13: tls.ApplicationCipher = .{ .CHACHA20_POLY1305_SHA256 = .{ .tls_1_3 = mem.zeroes(P.Tls_1_3) } };
-    \\    const keys12: tls.ApplicationCipher = .{ .CHACHA20_POLY1305_SHA256 = .{ .tls_1_2 = mem.zeroes(P.Tls_1_2) } };
+    \\    const keys: tls.ApplicationCipher = .{ .CHACHA20_POLY1305_SHA256 = .{ .tls_1_2 = mem.zeroes(P.Tls_1_2) } };
     \\    // One to three bytes of a message header, alone and after a whole message.
     \\    inline for (.{ "\x18", "\x18\x00", "\x18\x00\x00", "\x04\x00\x00\x00\x18" }) |cut| {
-    \\        try std.testing.expectEqual(error.TlsDecodeError, testReadError(&Seal.seal(cut ++ "\x16", .tls_1_3), .tls_1_3, keys13));
-    \\        try std.testing.expectEqual(error.TlsDecodeError, testReadError(&Seal.seal(cut, .tls_1_2), .tls_1_2, keys12));
+    \\        try std.testing.expectEqual(error.TlsDecodeError, testReadError(&Seal.seal(cut), .tls_1_2, keys));
     \\    }
+    \\    try std.testing.expectEqual(error.TlsBadLength, testReadError(&Seal.seal("\x04\x00\x00\x02\x00"), .tls_1_2, keys));
     \\    // KeyUpdate exists only in TLS 1.3.
-    \\    try std.testing.expectEqual(error.TlsUnexpectedMessage, testReadError(&Seal.seal("\x18\x00\x00\x01\x00", .tls_1_2), .tls_1_2, keys12));
+    \\    try std.testing.expectEqual(error.TlsUnexpectedMessage, testReadError(&Seal.seal("\x18\x00\x00\x01\x00"), .tls_1_2, keys));
     \\}
     \\
 ;

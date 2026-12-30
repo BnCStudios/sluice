@@ -5,7 +5,9 @@
 //! The server prints its port, answers "GET /N" with N bytes and stays open;
 //! with -echo it returns what it gets. The client sends -echo N bytes and
 //! checks what comes back, or sends one GET. Both print one line for each
-//! finished handshake.
+//! finished handshake, and for each failure one with its stage, OpenSSL's name
+//! for the reason and the result of the certificate check. The client's exit
+//! status is that of the stage.
 
 const std = @import("std");
 const c = @import("harness_c");
@@ -72,10 +74,34 @@ const Config = struct {
     }
 };
 
-fn fatal(comptime format: []const u8, arguments: anytype) noreturn {
+/// Where something failed. A test that expects a refusal must not take a wrong
+/// flag or a missing server for it.
+const Stage = enum(u8) {
+    setup = 1,
+    connect,
+    handshake,
+    /// Later, where TLS 1.3 tells a client that its certificate is refused.
+    data,
+    /// The connection works but is not what the flags ask for.
+    check,
+};
+
+fn report(stage: Stage, ssl: ?*c.SSL) void {
+    const first = c.ERR_peek_error();
+    const reason: [*c]const u8 = if (first == 0) null else c.ERR_reason_error_string(first);
+    _ = c.printf("failed stage=%s reason=%s verify=%d\n", @tagName(stage).ptr, if (reason == null) @as([*c]const u8, "none") else reason, if (ssl) |s| @as(c_int, @intCast(c.SSL_get_verify_result(s))) else 0);
+    _ = c.fflush(null);
     c.printErrors();
+}
+
+fn fatal(comptime format: []const u8, arguments: anytype) noreturn {
+    failed(.setup, null, format, arguments);
+}
+
+fn failed(stage: Stage, ssl: ?*c.SSL, comptime format: []const u8, arguments: anytype) noreturn {
+    report(stage, ssl);
     std.debug.print("peer: " ++ format ++ "\n", arguments);
-    std.process.exit(1);
+    std.process.exit(@backingInt(stage));
 }
 
 fn check(result: anytype) void {
@@ -243,7 +269,7 @@ const Serve = struct {
             describe(ssl);
             serve.respond(ssl);
         } else {
-            c.printErrors();
+            report(.handshake, ssl);
         }
         c.ERR_clear_error();
         c.SSL_free(ssl);
@@ -265,12 +291,12 @@ const Serve = struct {
             if (got <= 0) {
                 if (c.SSL_get_error(ssl, got) == c.SSL_ERROR_ZERO_RETURN) {
                     _ = c.SSL_shutdown(ssl);
-                } else c.printErrors();
+                } else report(.data, ssl);
                 return;
             }
             if (serve.config.echo != 0) {
                 if (!writeAll(ssl, request[0..@intCast(got)])) return;
-                if (update_keys) _ = c.SSL_key_update(ssl, c.SSL_KEY_UPDATE_REQUESTED);
+                if (update_keys and !askForUpdate(ssl)) return;
                 update_keys = false;
                 continue;
             }
@@ -294,9 +320,17 @@ const Serve = struct {
                 @memset(answer[0..start], 'z');
                 start = 0;
             }
-            if (update_keys) _ = c.SSL_key_update(ssl, c.SSL_KEY_UPDATE_REQUESTED);
+            if (update_keys and !askForUpdate(ssl)) return;
             update_keys = false;
         }
+    }
+
+    /// Without an update the connection ends, which the client notices.
+    fn askForUpdate(ssl: *c.SSL) bool {
+        if (c.SSL_key_update(ssl, c.SSL_KEY_UPDATE_REQUESTED) == 1) return true;
+        std.debug.print("no key update\n", .{});
+        c.printErrors();
+        return false;
     }
 
     fn bodyLength(request: []const u8) usize {
@@ -324,56 +358,57 @@ fn connectOnce(config: *const Config, ctx: *c.SSL_CTX, again: bool) void {
     var buffer: [32]u8 = undefined;
     const address = std.fmt.bufPrintSentinel(&buffer, "127.0.0.1:{d}", .{config.port}, 0) catch unreachable;
     const bio = c.BIO_new_connect(address.ptr) orelse fatal("no memory", .{});
-    if (c.BIO_do_connect(bio) != 1) fatal("cannot connect", .{});
+    if (c.BIO_do_connect(bio) != 1) failed(.connect, null, "cannot connect", .{});
     const ssl = newConnection(config, ctx, bio);
     defer c.SSL_free(ssl);
     tls_ctx.bindPeerIdentity(ssl, config.name, config.ca != null) catch fatal("bad name", .{});
     if (again) check(c.SSL_set_session(ssl, session orelse fatal("no session to resume", .{})));
     c.SSL_set_connect_state(ssl);
-    if (c.SSL_do_handshake(ssl) != 1) fatal("handshake failed", .{});
+    if (c.SSL_do_handshake(ssl) != 1) failed(.handshake, ssl, "handshake failed", .{});
     describe(ssl);
-    if (again and c.SSL_session_reused(ssl) != 1) fatal("the session was not resumed", .{});
-    if (config.expect_hrr and !again and c.SSL_used_hello_retry_request(ssl) != 1) fatal("no HelloRetryRequest", .{});
-    if (config.key_update and c.SSL_key_update(ssl, c.SSL_KEY_UPDATE_REQUESTED) != 1) fatal("no key update", .{});
+    if (again and c.SSL_session_reused(ssl) != 1) failed(.check, ssl, "the session was not resumed", .{});
+    if (config.expect_hrr and !again and c.SSL_used_hello_retry_request(ssl) != 1) failed(.check, ssl, "no HelloRetryRequest", .{});
+    if (config.key_update and c.SSL_key_update(ssl, c.SSL_KEY_UPDATE_REQUESTED) != 1) failed(.data, ssl, "no key update", .{});
     var bytes: [16384]u8 = undefined;
     if (config.echo == 0) {
-        if (!writeAll(ssl, "GET / HTTP/1.0\r\n\r\n")) fatal("cannot write", .{});
+        if (!writeAll(ssl, "GET / HTTP/1.0\r\n\r\n")) failed(.data, ssl, "cannot write", .{});
         var total: usize = 0;
         // s_server closes when it is done, others wait for us.
         while (true) {
             const got = c.SSL_read(ssl, &bytes, bytes.len);
             if (got <= 0) {
-                if (c.SSL_get_error(ssl, got) != c.SSL_ERROR_ZERO_RETURN) fatal("cannot read", .{});
+                if (c.SSL_get_error(ssl, got) != c.SSL_ERROR_ZERO_RETURN) failed(.data, ssl, "cannot read", .{});
                 break;
             }
             total += @intCast(got);
         }
-        if (total == 0) fatal("an empty answer", .{});
+        if (total == 0) failed(.check, ssl, "an empty answer", .{});
     } else {
         var sent: usize = 0;
         while (sent < config.echo) {
             const block = bytes[0..@min(bytes.len, config.echo - sent)];
             for (block, sent..) |*byte, i| byte.* = @truncate(i *% 31 +% (i >> 8));
-            if (!writeAll(ssl, block)) fatal("cannot write", .{});
+            if (!writeAll(ssl, block)) failed(.data, ssl, "cannot write", .{});
             var received: usize = 0;
             while (received < block.len) {
                 var back: [16384]u8 = undefined;
                 const got = c.SSL_read(ssl, &back, @intCast(block.len - received));
-                if (got <= 0) fatal("cannot read", .{});
-                if (!std.mem.eql(u8, back[0..@intCast(got)], block[received..][0..@intCast(got)])) fatal("the echo differs", .{});
+                if (got <= 0) failed(.data, ssl, "cannot read", .{});
+                if (!std.mem.eql(u8, back[0..@intCast(got)], block[received..][0..@intCast(got)])) failed(.check, ssl, "the echo differs", .{});
                 received += @intCast(got);
             }
             sent += block.len;
         }
     }
-    if (c.SSL_shutdown(ssl) < 0) fatal("cannot shut down", .{});
+    if (c.SSL_shutdown(ssl) < 0) failed(.data, ssl, "cannot shut down", .{});
 }
 
 pub export fn main(argc: c_int, argv: [*]const [*:0]const u8) c_int {
     c.ignorePipeSignal();
     if (argc < 2) fatal("usage: zig-tls-peer server|client [flags]", .{});
-    const config = Config.parse(argv[2..@intCast(argc)]);
     const role = std.mem.span(argv[1]);
+    if (std.mem.eql(u8, role, "oracle")) return @import("oracle.zig").run(argv[2..@intCast(argc)]);
+    const config = Config.parse(argv[2..@intCast(argc)]);
     if (std.mem.eql(u8, role, "server")) serveForever(&config, setUp(&config, true));
     if (!std.mem.eql(u8, role, "client")) fatal("not a role: {s}", .{role});
     const ctx = setUp(&config, false);

@@ -300,8 +300,8 @@ test "expansion limit covers stored and raw blocks after the floor" {
 test "expansion limit stops bombs of every coding" {
     // With the output that fits below 300000 bytes in whole decoding steps.
     for ([_]struct { []const u8, []const Coding, u64 }{
-        .{ vector("zeros.gz"), &.{.gzip}, 299837 },
-        .{ vector("zeros.gz.gz"), &.{ .gzip, .gzip }, 300000 },
+        .{ vector("zeros.gz"), &.{.gzip}, 299797 },
+        .{ vector("zeros.gz.gz"), &.{ .gzip, .gzip }, 299798 },
         .{ vector("zeros.zst"), &.{.zstd}, 262144 },
         .{ vector("zeros.br"), &.{.br}, 294913 },
     }) |case| {
@@ -337,6 +337,30 @@ test "window limits" {
     try expectDecoded(hello, vector("hello.br"), &.{.br}, .{ .max_window_bytes = 1 << 24 });
     try expectFailure(error.WindowLimitExceeded, vector("hello.br"), &.{.br}, .{ .max_window_bytes = (1 << 24) - 1 });
     try expectFailure(error.WindowLimitExceeded, vector("hello.br"), &.{.br}, .{ .max_window_bytes = 0 });
+}
+
+test "gzip and deflate need a window of 32 KiB, whatever a zlib header declares" {
+    try testing.expectEqual(32 * 1024, content_coding.deflate_window_bytes);
+    // The same data with a declared window of 256 bytes.
+    var small = vector("hello.zlib").*;
+    small[0] = 0x08;
+    small[1] = 0x1d;
+    for ([_]struct { []const u8, Coding }{
+        .{ vector("hello.gz"), .gzip },
+        .{ vector("hello.zlib"), .deflate },
+        .{ &small, .deflate },
+        .{ vector("hello.raw"), .deflate },
+    }) |case| {
+        try expectDecoded(hello, case[0], &.{case[1]}, .{});
+        try expectDecoded(hello, case[0], &.{case[1]}, .{ .max_window_bytes = 32 * 1024 });
+        for ([_]u32{ 32 * 1024 - 1, 256, 0 }) |limit| {
+            try expectFailure(error.WindowLimitExceeded, case[0], &.{case[1]}, .{ .max_window_bytes = limit });
+        }
+        // An empty body needs no window.
+        try expectDecoded("", "", &.{case[1]}, .{ .max_window_bytes = 0 });
+    }
+    // The limit holds for every coding of a body.
+    try expectFailure(error.WindowLimitExceeded, vector("zeros.gz.gz"), &.{ .gzip, .gzip }, .{ .max_window_bytes = 32 * 1024 - 1 });
 }
 
 test "memory follows the output and not the declared window" {
@@ -421,6 +445,8 @@ test "a failing source is not a truncated body" {
 const Checked = struct {
     reader: Reader,
     data: Reader,
+    size: usize = std.math.maxInt(usize),
+    reads: usize = 0,
     calls: usize = 0,
     fail_at: usize = std.math.maxInt(usize),
 
@@ -430,7 +456,8 @@ const Checked = struct {
 
     fn stream(r: *Reader, w: *Writer, limit: std.Io.Limit) Reader.StreamError!usize {
         const self: *Checked = @alignCast(@fieldParentPtr("reader", r));
-        return self.data.stream(w, limit);
+        self.reads += 1;
+        return self.data.stream(w, limit.min(.limited(self.size)));
     }
 
     fn check(r: *Reader) error{ReadFailed}!void {
@@ -439,6 +466,97 @@ const Checked = struct {
         if (self.calls == self.fail_at) return error.ReadFailed;
     }
 };
+
+/// `A` 1048576 times as one run of literals with a code of no bits.
+const br_run = "\x5b\xff\xff\x0f\x00\x22\x28\xf0\x0b\xc0\xf7\xf4\x01";
+
+test "steps and checks follow the size of the body" {
+    for ([_]struct { []const u8, []const Coding, usize }{
+        .{ vector("zeros.gz"), &.{.gzip}, zeros_bytes },
+        .{ vector("rows.gz"), &.{.gzip}, 237022 },
+        .{ vector("rows.raw"), &.{.deflate}, 237022 },
+        .{ vector("rows.zst"), &.{.zstd}, 237022 },
+        .{ vector("rows.br"), &.{.br}, 237022 },
+        .{ vector("zeros.br"), &.{.br}, zeros_bytes },
+        .{ br_run, &.{.br}, 1 << 20 },
+    }) |case| for ([_]usize{ std.math.maxInt(usize), 7 }) |size| {
+        const encoded = case[0];
+        var input: Checked = .init(encoded);
+        input.size = size;
+        const decoder: *Decoder = try .create(testing.allocator, &input.reader, case[1], .{ .max_expansion = 0 });
+        defer decoder.destroy();
+        decoder.check = Checked.check;
+        var out: Writer.Discarding = .init(&.{});
+        var steps: usize = 0;
+        var calls: usize = 0;
+        var unchecked_bytes: u64 = 0;
+        var unchecked_steps: usize = 0;
+        while (decoder.reader.stream(&out.writer, .unlimited)) |n| {
+            steps += 1;
+            if (input.calls != calls) {
+                calls = input.calls;
+                unchecked_bytes = 0;
+                unchecked_steps = 0;
+            }
+            unchecked_bytes += n;
+            unchecked_steps += 1;
+            // The bound of `Decoder.check`, with the last step.
+            try testing.expect(unchecked_bytes <= (16 + 128) * 1024);
+            try testing.expect(unchecked_steps <= 16 * 1024 / 64 + 1);
+        } else |err| try testing.expectEqual(error.EndOfStream, err);
+        try testing.expectEqual(case[2], out.fullCount());
+        // A symbol has a bit or more, and a match takes two steps.
+        try testing.expect(steps <= 9 * encoded.len + case[2] / (16 * 1024) + 16);
+        const work = case[2] + 64 * (steps + 16);
+        try testing.expect(input.calls <= input.reads + work / (16 * 1024) + 1);
+    };
+}
+
+test "decoding steps without output are checked between reads" {
+    // Each empty stored block is a step.
+    const blocks = 16 * 1024;
+    const encoded = comptime encoded: {
+        const empty: [blocks][5]u8 = @splat("\x00\x00\x00\xff\xff".*);
+        break :encoded @as([5 * blocks]u8, @bitCast(empty)) ++ "\x01\x00\x00\xff\xff";
+    };
+    var input: Checked = .init(encoded);
+    input.size = std.math.maxInt(usize);
+    const decoder: *Decoder = try .create(testing.allocator, &input.reader, &.{.deflate}, .{});
+    defer decoder.destroy();
+    decoder.check = Checked.check;
+    try testing.expectEqual(0, try decoder.reader.discardRemaining());
+    const due = blocks * 64 / (16 * 1024);
+    try testing.expect(input.calls >= due);
+    try testing.expect(input.calls <= input.reads + due + 1);
+}
+
+test "output of every flush is delivered before the next read" {
+    // `abc` and a match of 258, each in a fixed block with a sync flush.
+    const flushes = [_][]const u8{
+        "\x4a\x04\x00\x00\x00\xff\xff",
+        "\x4a\x02\x00\x00\x00\xff\xff",
+        "\x4a\x06\x00\x00\x00\xff\xff",
+        "\x1a\x05\x00\x00\x00\x00\xff\xff",
+    };
+    const plain = "abc" ++ @as([258]u8, @splat('c'));
+    const ends = [_]usize{ 1, 2, 3, plain.len };
+    for (1..flushes.len + 1) |count| {
+        // The source fails where it would have to wait.
+        var data: [32]u8 = undefined;
+        var w: Writer = .fixed(&data);
+        for (flushes[0..count]) |flush| try w.writeAll(flush);
+        for ([_]usize{ 1, 7, 32 }) |size| {
+            var input: Pieces = .init(w.buffered(), size);
+            input.then_fail = true;
+            const decoder: *Decoder = try .create(testing.allocator, &input.reader, &.{.deflate}, .{});
+            defer decoder.destroy();
+            var out: [plain.len]u8 = undefined;
+            try decoder.reader.readSliceAll(out[0..ends[count - 1]]);
+            try testing.expectEqualStrings(plain[0..ends[count - 1]], out[0..ends[count - 1]]);
+            try testing.expectError(error.ReadFailed, decoder.reader.readSliceAll(out[0..1]));
+        }
+    }
+}
 
 test "a failed check ends decoding for good" {
     const rows = try rowsAlloc();

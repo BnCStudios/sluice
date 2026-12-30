@@ -5,6 +5,7 @@
 const std = @import("std");
 const c = @import("openssl_c");
 const zig_tls = @import("zig_tls");
+const backend = @import("backend.zig");
 const errors = @import("errors.zig");
 const ex_data = @import("ex_data.zig");
 const suites = @import("suites.zig");
@@ -60,8 +61,9 @@ pub const Versions = struct {
     }
 };
 
-/// What libssl accepts by default, except SHA-1 and ML-DSA.
-const default_verify_schemes = [_]zig_tls.types.SignatureScheme{
+/// What libssl accepts by default, except SHA-1 and ML-DSA. The Zig
+/// cryptography has no P-521.
+const default_verify_schemes = if (backend.zig) zig_tls.config.default_verify_schemes else [_]zig_tls.types.SignatureScheme{
     .ecdsa_secp256r1_sha256, .rsa_pss_rsae_sha256, .rsa_pkcs1_sha256,
     .ecdsa_secp384r1_sha384, .rsa_pss_rsae_sha384, .rsa_pkcs1_sha384,
     .ecdsa_secp521r1_sha512, .rsa_pss_rsae_sha512, .rsa_pkcs1_sha512,
@@ -142,7 +144,7 @@ pub const Context = struct {
             errors.put(c.ERR_R_MALLOC_FAILURE);
             return null;
         };
-        const fast_aes = c.EVP_has_aes_hardware() == 1;
+        const fast_aes = backend.hasAesHardware();
         ctx.* = .{
             .store = store,
             .parameters = parameters,
@@ -196,7 +198,7 @@ pub const Context = struct {
 
     pub fn setCipherList(ctx: *Context, text: []const u8) bool {
         const previous = ctx.tls12_suites;
-        ctx.tls12_suites = suites.parseTls12(text, c.EVP_has_aes_hardware() == 1) catch |err| {
+        ctx.tls12_suites = suites.parseTls12(text, backend.hasAesHardware()) catch |err| {
             errors.put(switch (err) {
                 error.InvalidCommand => c.SSL_R_INVALID_COMMAND,
                 error.NoMatch => c.SSL_R_NO_CIPHER_MATCH,

@@ -1,18 +1,7 @@
 //! audit_boundaries: Minimal zero-inference token ratchet and live repo map for Sluice.
 //!
-//! Scope:
-//! - Single-pass `std.zig.Tokenizer` scan over `packages/`, `cmd/`, and `examples/`
-//!   (ignoring comments, string literals, and top-level `test { ... }` blocks) enforcing
-//!   per-file occurrence caps that cannot grow for:
-//!   - `SSL_CTX_new` (use `tls.ctx.createServerCtx` / `createClientCtx`)
-//!   - `SSL_set_fd` (route TLS over memory BIO pairs)
-//!   - `SSL_VERIFY_NONE` (use `tls.ctx.ClientCtxConfig.insecure_skip_verify`)
-//!   - `SSL_CTX_set_verify` / `SSL_set_verify` calls whose 2nd argument does not
-//!     explicitly pass `SSL_VERIFY_PEER`
-//!   - direct `<os_ns>.socket` (`posix`, `linux`, `system`, `ws2_32`, `windows`, `c`)
-//!     outside `packages/core-io/`
-//! - `--map`: prints a live file-to-test-target map with non-test (`code_lines`) and
-//!   `test` (`test_lines`) counts (informational only; never fails CI on file size).
+//! Scans `packages/`, `cmd/`, and `examples/` against the per-file caps in `rules`.
+//! With `--map` it prints the source files instead (see `printDirMap`).
 //!
 //! Non-goals:
 //! - This tool is intentionally NOT a Zig type-checker, alias tracker, `@field`
@@ -40,6 +29,14 @@ const Rule = struct {
     allowlist: []const AllowEntry,
 };
 
+/// Per-file occurrence caps that cannot grow for:
+/// - `SSL_CTX_new` (use `tls.ctx.createServerCtx` / `createClientCtx`)
+/// - `SSL_set_fd` (route TLS over memory BIO pairs)
+/// - `SSL_VERIFY_NONE` (use `tls.ctx.ClientCtxConfig.insecure_skip_verify`)
+/// - `SSL_CTX_set_verify` / `SSL_set_verify` calls whose 2nd argument does not
+///   explicitly pass `SSL_VERIFY_PEER`
+/// - direct `<os_ns>.socket` (`posix`, `linux`, `system`, `ws2_32`, `windows`, `c`)
+///   outside `packages/core-io/`
 const rules = [_]Rule{
     .{
         .name = "raw SSL_CTX_new (use tls.ctx.createServerCtx / createClientCtx)",
@@ -71,6 +68,8 @@ const rules = [_]Rule{
         .ident = "SSL_VERIFY_NONE",
         .allowlist = &.{
             .{ .path = "packages/tls/ctx.zig", .max_count = 1 },
+            // Test program: turns client certificates off on a live server context.
+            .{ .path = "packages/tls/zig_tls/harness/oracle_swap.zig", .max_count = 1 },
         },
     },
     .{
@@ -81,6 +80,9 @@ const rules = [_]Rule{
             .{ .path = "packages/tls/ctx.zig", .max_count = 1 },
             .{ .path = "packages/http-server/tls_filter.zig", .max_count = 1 },
             .{ .path = "packages/pki/x509.zig", .max_count = 1 },
+            // Test program: applies each policy under test, and hands a connection
+            // over to another context by server name.
+            .{ .path = "packages/tls/zig_tls/harness/oracle_swap.zig", .max_count = 2 },
         },
     },
     .{
@@ -202,6 +204,8 @@ fn testTargetFor(rel_path: []const u8) []const u8 {
     if (std.mem.eql(u8, rel_path, "packages/tls/client_handshake.zig")) return "zig build test-client-handshake";
     if (std.mem.eql(u8, rel_path, "packages/tls/client_script_test.zig")) return "zig build test-tls-client-script";
     if (std.mem.startsWith(u8, rel_path, "packages/tls/")) return "zig build test-tls -Dprofile=tls";
+    if (std.mem.eql(u8, rel_path, "packages/pki_zig/compare_test.zig")) return "zig build test-pki-compare -Dprofile=tls";
+    if (std.mem.startsWith(u8, rel_path, "packages/pki_zig/")) return "zig build test-pki-zig";
     if (std.mem.startsWith(u8, rel_path, "packages/pki/")) return "zig build test-pki -Dprofile=tls";
     if (std.mem.startsWith(u8, rel_path, "packages/brotli/")) return "zig build test-brotli";
     if (std.mem.startsWith(u8, rel_path, "packages/content-coding/")) return "zig build test-content-coding";
@@ -314,6 +318,8 @@ fn isValidVerifyPeerCall(source: []const u8, after_callee: std.zig.Tokenizer) bo
     return arg1_has_tokens and has_verify_peer;
 }
 
+/// Single-pass `std.zig.Tokenizer` scan that counts `rules` matches, ignoring
+/// comments, string literals, and top-level `test { ... }` blocks.
 fn scanSource(
     source: [:0]const u8,
     rel_path: []const u8,
@@ -458,6 +464,8 @@ const MapEntry = struct {
     display_rel: []u8,
 };
 
+/// Prints a live file-to-test-target map with non-test (`code_lines`) and `test`
+/// (`test_lines`) counts. Informational only; never fails CI on file size.
 fn printDirMap(io: std.Io, allocator: std.mem.Allocator, root_rel: []const u8, out: *std.Io.Writer) !void {
     var dir = try std.Io.Dir.cwd().openDir(io, root_rel, .{ .iterate = true });
     defer dir.close(io);

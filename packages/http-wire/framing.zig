@@ -291,8 +291,13 @@ pub fn isFieldValue(s: []const u8) bool {
     return true;
 }
 
-fn isCleanTargetOrHost(s: []const u8) bool {
-    if (s.len == 0 or s.len > 4096) return false;
+/// Longest request target to encode: that of the longest URL which the client
+/// accepts. Received targets are bounded by `header_bytes_max` instead.
+const target_bytes_max = 8192;
+const host_bytes_max = 4096;
+
+fn isCleanText(s: []const u8, bytes_max: usize) bool {
+    if (s.len == 0 or s.len > bytes_max) return false;
     for (s) |c| {
         if (c <= 0x20 or c >= 0x7F) return false;
     }
@@ -465,10 +470,10 @@ pub fn encodeHttp1Request(req: OutboundRequest, out: []u8) EncodeError![]const u
 /// Encodes just the request line and headers. A supplied length, including zero,
 /// emits one Content-Length field. The caller supplies the body separately.
 pub fn encodeHttp1RequestHead(req: OutboundRequest, content_length: ?u64, out: []u8) EncodeError![]const u8 {
-    if (!isCleanTargetOrHost(req.path) or (req.path[0] != '/' and !std.mem.eql(u8, req.path, "*"))) {
+    if (!isCleanText(req.path, target_bytes_max) or (req.path[0] != '/' and !std.mem.eql(u8, req.path, "*"))) {
         return error.InvalidRequestTarget;
     }
-    if (!isCleanTargetOrHost(req.host)) return error.InvalidHost;
+    if (!isCleanText(req.host, host_bytes_max)) return error.InvalidHost;
 
     const method_text = if (req.method_token) |tok| blk: {
         if (!isValidMethodToken(tok)) return error.InvalidMethod;
@@ -647,25 +652,30 @@ fn writeResponseHead(w: *std.Io.Writer, resp: OutboundResponse, reason: []const 
     try w.writeAll("\r\n");
 }
 
-pub const ParsedResponse = struct {
-    status: u16,
-    http_minor: u8 = 1,
-    headers: [headers_max]Header = undefined,
-    header_count: u32 = 0,
-    content_length: ?u64 = null,
-    chunked: bool = false,
-    body_offset: u32 = 0,
+pub const ParsedResponse = ParsedResponseWithLimit(headers_max);
 
-    pub fn getHeader(self: *const ParsedResponse, target_name: []const u8) ?[]const u8 {
-        assert(self.header_count <= headers_max);
-        for (self.headers[0..self.header_count]) |hdr| {
-            if (std.ascii.eqlIgnoreCase(hdr.name, target_name)) {
-                return hdr.value;
+/// Same syntax and borrowed fields with another room for fields.
+pub fn ParsedResponseWithLimit(comptime field_limit: usize) type {
+    return struct {
+        status: u16,
+        http_minor: u8 = 1,
+        headers: [field_limit]Header = undefined,
+        header_count: u32 = 0,
+        content_length: ?u64 = null,
+        chunked: bool = false,
+        body_offset: u32 = 0,
+
+        pub fn getHeader(self: *const @This(), target_name: []const u8) ?[]const u8 {
+            assert(self.header_count <= field_limit);
+            for (self.headers[0..self.header_count]) |hdr| {
+                if (std.ascii.eqlIgnoreCase(hdr.name, target_name)) {
+                    return hdr.value;
+                }
             }
+            return null;
         }
-        return null;
-    }
-};
+    };
+}
 
 pub const ResponseParseError = error{
     Incomplete,
@@ -682,6 +692,12 @@ pub const ResponseParseError = error{
 
 /// Zero-allocation sans-IO HTTP/1.1 response head parser with smuggling defense.
 pub fn parseHttp1ResponseHead(raw: []const u8) ResponseParseError!ParsedResponse {
+    return parseHttp1ResponseHeadWithLimit(raw, headers_max);
+}
+
+/// The limit is a part of the result's type, so that a head with more fields
+/// cannot reach code with room for `headers_max`, such as the proxy's.
+pub fn parseHttp1ResponseHeadWithLimit(raw: []const u8, comptime field_limit: usize) ResponseParseError!ParsedResponseWithLimit(field_limit) {
     const search_slice = raw[0..@min(raw.len, header_bytes_max)];
     const head_end = std.mem.indexOf(u8, search_slice, "\r\n\r\n") orelse {
         if (raw.len >= header_bytes_max) return error.HeadersTooLarge;
@@ -704,7 +720,7 @@ pub fn parseHttp1ResponseHead(raw: []const u8) ResponseParseError!ParsedResponse
     const status_code = std.fmt.parseInt(u16, status_str, 10) catch return error.InvalidStatusCode;
     if (status_code < 100 or status_code > 599) return error.InvalidStatusCode;
 
-    var resp = ParsedResponse{
+    var resp = ParsedResponseWithLimit(field_limit){
         .status = status_code,
         .http_minor = if (is_http10) 0 else 1,
         .body_offset = @intCast(head_end + 4),
@@ -715,7 +731,7 @@ pub fn parseHttp1ResponseHead(raw: []const u8) ResponseParseError!ParsedResponse
     while (lines.next()) |line| {
         if (line.len == 0) continue;
         if (line[0] == ' ' or line[0] == '\t') return error.ObsoleteLineFolding;
-        if (resp.header_count >= headers_max) return error.TooManyHeaders;
+        if (resp.header_count >= field_limit) return error.TooManyHeaders;
 
         const colon = std.mem.indexOfScalar(u8, line, ':') orelse return error.InvalidHeader;
         if (colon == 0) return error.InvalidHeader;
@@ -1305,4 +1321,24 @@ test "request and response field grammar preserves valid octets and rejects sepa
     _ = try parseHttp1ResponseHead(response ++ valid);
     _ = try parseHttp1Head("OPTIONS * HTTP/1.1\r\nHost: example.test\r\n\r\n");
     try std.testing.expectError(error.InvalidRequestLine, parseHttp1Head("GET * HTTP/1.1\r\nHost: example.test\r\n\r\n"));
+}
+
+test "the response field limit and the outbound target limit hold at their bounds" {
+    const field = "X: y\r\n";
+    inline for (.{ headers_max, 2 * headers_max }) |limit| {
+        const fields: [limit + 1][field.len]u8 = @splat(field.*);
+        const status = "HTTP/1.1 200 OK\r\n";
+        const most = status ++ comptime std.mem.sliceAsBytes(fields[0..limit]) ++ "\r\n";
+        const more = status ++ comptime std.mem.sliceAsBytes(&fields) ++ "\r\n";
+        try std.testing.expectEqual(limit, (try parseHttp1ResponseHeadWithLimit(most, limit)).header_count);
+        try std.testing.expectError(error.TooManyHeaders, parseHttp1ResponseHeadWithLimit(more, limit));
+        if (limit > headers_max) try std.testing.expectError(error.TooManyHeaders, parseHttp1ResponseHead(most));
+    }
+
+    var wire: [target_bytes_max + 128]u8 = undefined;
+    const target = "/" ++ @as([target_bytes_max]u8, @splat('a'));
+    _ = try encodeHttp1Request(.{ .host = "example.test", .path = target[0..target_bytes_max] }, &wire);
+    try std.testing.expectError(error.InvalidRequestTarget, encodeHttp1Request(.{ .host = "example.test", .path = target }, &wire));
+    const host: [host_bytes_max + 1]u8 = @splat('a');
+    try std.testing.expectError(error.InvalidHost, encodeHttp1Request(.{ .host = &host }, &wire));
 }

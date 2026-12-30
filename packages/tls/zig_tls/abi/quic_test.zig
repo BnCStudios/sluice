@@ -15,6 +15,7 @@ const End = struct {
     read_secrets: [levels][48]u8 = @splat(@splat(0)),
     write_secrets: [levels][48]u8 = @splat(@splat(0)),
     alert: ?u8 = null,
+    flushes: usize = 0,
     parameters: []const u8,
     /// Set the parameters only once the first secret arrives, as ngtcp2 does.
     late: bool = false,
@@ -42,7 +43,12 @@ const End = struct {
     }
 
     fn setRead(ssl: ?*c.SSL, level: c.enum_ssl_encryption_level_t, _: ?*const c.SSL_CIPHER, secret: [*c]const u8, length: usize) callconv(.c) c_int {
-        return keep(&of(ssl).read_secrets, level, secret, length);
+        const end = of(ssl);
+        // Both sides get the key for sending first.
+        if (std.mem.allEqual(u8, &end.write_secrets[level], 0)) return 0;
+        // A server's flight is out before the answer can come.
+        if (Ssl.from(ssl).role == .server and end.flushes == 0) return 0;
+        return keep(&end.read_secrets, level, secret, length);
     }
 
     fn setWrite(ssl: ?*c.SSL, level: c.enum_ssl_encryption_level_t, cipher: ?*const c.SSL_CIPHER, secret: [*c]const u8, length: usize) callconv(.c) c_int {
@@ -60,7 +66,8 @@ const End = struct {
         return 1;
     }
 
-    fn flush(_: ?*c.SSL) callconv(.c) c_int {
+    fn flush(ssl: ?*c.SSL) callconv(.c) c_int {
+        of(ssl).flushes += 1;
         return 1;
     }
 
@@ -173,7 +180,14 @@ test "a QUIC handshake hands over the same secrets on both sides" {
         std.debug.print("{s}\n", .{std.mem.sliceTo(&text, 0)});
     }
     try std.testing.expect(!try client.advance());
+    try std.testing.expectEqual(1, client.flushes);
+    try std.testing.expect(!try server.step(client));
+    // One flight at two levels.
+    try std.testing.expectEqual(1, server.flushes);
     try pair.finish();
+    try std.testing.expectEqual(2, client.flushes);
+    // The tickets.
+    try std.testing.expectEqual(2, server.flushes);
     try std.testing.expectEqualStrings("from the client", peerParameters(server.ssl));
     try std.testing.expectEqualStrings("from the server", peerParameters(client.ssl));
     for ([_]usize{ c.ssl_encryption_handshake, c.ssl_encryption_application }) |level| {
@@ -204,13 +218,42 @@ test "QUIC data at the wrong level and missing parameters are refused" {
     try std.testing.expectEqual(0, c.SSL_set_quic_transport_params(pair.client.ssl, "x", 1));
     try std.testing.expectEqual(0, c.SSL_provide_quic_data(pair.client.ssl, 7, "x", 1));
     try std.testing.expectEqual(0, c.SSL_provide_quic_data(pair.client.ssl, c.ssl_encryption_application, "x", 1));
-    try std.testing.expectEqual(-1, c.SSL_do_handshake(pair.client.ssl));
-    try std.testing.expectEqual(c.SSL_ERROR_SSL, c.SSL_get_error(pair.client.ssl, -1));
+    try std.testing.expectEqual(c.SSL_R_WRONG_ENCRYPTION_LEVEL_RECEIVED, c.ERR_GET_REASON(c.ERR_peek_error()));
+    const long: [16 * 1024 + 1]u8 = @splat(2);
+    try std.testing.expectEqual(0, c.SSL_provide_quic_data(pair.client.ssl, c.ssl_encryption_initial, &long, long.len));
+    try std.testing.expectEqual(c.SSL_R_EXCESSIVE_MESSAGE_SIZE, c.ERR_GET_REASON(c.ERR_peek_error()));
+    // Neither says anything to the peer or ends the connection.
+    try std.testing.expectEqual(null, pair.client.alert);
+    try pair.finish();
 
     // The server never says what its parameters are.
+    pair.deinit();
+    try pair.init();
+    try std.testing.expect(!try pair.client.advance());
     pair.server.late = false;
     try std.testing.expectError(error.Refused, pair.server.step(&pair.client));
-    try std.testing.expect(pair.server.alert != null);
+    try std.testing.expectEqual(c.SSL_R_QUIC_TRANSPORT_PARAMETERS_MISCONFIGURED, c.ERR_GET_REASON(c.ERR_peek_error()));
+    // Nothing that the client did.
+    try std.testing.expectEqual(null, pair.server.alert);
+}
+
+test "QUIC data behind the end of a level, and a wrong Finished" {
+    for ([_]struct { extra: []const u8 = "", flip: u8 = 0, reason: c_int }{
+        .{ .extra = "\x14", .reason = c.SSL_R_EXCESS_HANDSHAKE_DATA },
+        .{ .flip = 1, .reason = c.SSL_R_DIGEST_CHECK_FAILED },
+    }) |case| {
+        var pair: Pair = undefined;
+        try pair.init();
+        defer pair.deinit();
+        _ = try pair.client.advance();
+        _ = try pair.server.step(&pair.client);
+        const flight = &pair.server.out[c.ssl_encryption_handshake];
+        flight.items[flight.items.len - 1] ^= case.flip;
+        try flight.appendSlice(std.testing.allocator, case.extra);
+        try std.testing.expectError(error.Refused, pair.client.step(&pair.server));
+        try std.testing.expectEqual(case.reason, c.ERR_GET_REASON(c.ERR_peek_error()));
+        try std.testing.expect(pair.client.alert != null);
+    }
 }
 
 test "the name, protocols and groups are fixed once the first ClientHello is out" {

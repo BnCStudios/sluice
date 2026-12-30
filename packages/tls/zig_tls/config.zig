@@ -81,6 +81,14 @@ pub const ServerSelection = struct {
 
 pub const Session = @import("session.zig").Session;
 
+/// What `verifyChainFn` found out about a chain it does not refuse.
+pub const Verdict = enum {
+    /// Checked and trusted, for the identity in `Config.identity`.
+    verified,
+    /// Not checked, or not trusted, but the caller goes on anyway.
+    unverified,
+};
+
 pub const Hooks = struct {
     ptr: *anyopaque,
 
@@ -92,7 +100,8 @@ pub const Hooks = struct {
     /// Decides whether to trust the peer's chain (DER, leaf first, never
     /// empty). Returning an error fails the handshake with its alert. Null
     /// refuses every peer certificate, unless `Config.verify_peer` is false.
-    verifyChainFn: ?*const fn (ptr: *anyopaque, chain: []const []const u8) Error!void = null,
+    /// Only `verified` lets a session stand in for this check later.
+    verifyChainFn: ?*const fn (ptr: *anyopaque, chain: []const []const u8) Error!Verdict = null,
     /// Checks a CertificateVerify or ServerKeyExchange signature with the
     /// leaf's key. Must return `error.DecryptError` for a bad signature and
     /// `error.IllegalParameter` for a scheme the key cannot use. In TLS 1.3 an
@@ -103,6 +112,12 @@ pub const Hooks = struct {
     /// Server only: runs once per connection, for the first ClientHello,
     /// after it is parsed and before anything is negotiated.
     onClientHelloFn: ?*const fn (ptr: *anyopaque, hello: *const ClientHelloView, server_name: ?[]const u8, selection: *ServerSelection) Error!void = null,
+    /// Server only: brings the selection up to date with settings that may
+    /// have changed while the client was silent. Runs before a second
+    /// ClientHello is answered, with the first one to choose by; and with null
+    /// before the client is let in without a certificate, when only
+    /// `client_auth` still counts.
+    updateSelectionFn: ?*const fn (ptr: *anyopaque, hello: ?*const ClientHelloView, selection: *ServerSelection) Error!void = null,
     /// Server only: `offered` is the ProtocolNameList without its outer
     /// length. Returns the chosen name, which must be one of the offered
     /// names, or null to go on without ALPN.
@@ -137,6 +152,7 @@ pub const QuicHooks = struct {
 };
 
 pub const AeadProvider = aead.Provider;
+pub const KeyExchangeProvider = @import("kx.zig").Provider;
 
 pub const default_tls13_suites = [_]CipherSuite{ .aes_128_gcm_sha256, .aes_256_gcm_sha384, .chacha20_poly1305_sha256 };
 pub const default_tls12_suites = [_]CipherSuite{
@@ -168,6 +184,9 @@ pub const Config = struct {
     /// Server: choose by our order of suites and groups, not the client's.
     prefer_server_order: bool = true,
     verify_schemes: []const SignatureScheme = &default_verify_schemes,
+    /// Largest Certificate, CertificateRequest or NewSessionTicket accepted,
+    /// without its header; the default is libssl's.
+    certificate_message_max: usize = 100 * 1024,
     /// Schemes our credential may sign with, in preference order. Null allows
     /// every scheme the key can use.
     signing_schemes: ?[]const SignatureScheme = null,
@@ -176,8 +195,16 @@ pub const Config = struct {
     /// Client: false accepts any chain, but still requires a valid
     /// CertificateVerify. Server: see `client_auth`.
     verify_peer: bool = true,
+    /// Client: `verifyChainFn` lets unverified servers through, so a session
+    /// from one may be resumed.
+    accept_unverified: bool = false,
     /// Client: sent as SNI. The caller leaves it null for IP addresses.
     server_name: ?[]const u8 = null,
+    /// Client: the identity that `verifyChainFn` looks for in the certificate,
+    /// in any form that tells two of them apart. Needed when it is not
+    /// `server_name`, as for an IP address: without either, a verifying client
+    /// resumes nothing.
+    verify_identity: []const u8 = &.{},
     /// Client: ProtocolNameList without its outer length; empty sends no ALPN.
     alpn: []const u8 = &.{},
     /// Client: offered for resumption when still usable.
@@ -196,4 +223,11 @@ pub const Config = struct {
     /// Record encryption. Null uses std, whose AES is only fast, and only
     /// constant-time, when the build targets a CPU with AES instructions.
     aead: ?*const AeadProvider = null,
+    /// X25519 and ML-KEM. Null uses std.
+    key_exchange: ?*const KeyExchangeProvider = null,
+
+    /// Whom a verified server was verified to be.
+    pub fn identity(cfg: *const Config) []const u8 {
+        return if (cfg.verify_identity.len != 0) cfg.verify_identity else cfg.server_name orelse &.{};
+    }
 };

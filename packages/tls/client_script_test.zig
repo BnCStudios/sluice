@@ -813,7 +813,6 @@ test "a key update that is malformed or does not end its record is refused" {
         .{ error.TlsIllegalParameter, "\x18\x00\x00\x01\xff" },
         .{ error.TlsDecodeError, "\x18\x00\x00\x00" },
         .{ error.TlsDecodeError, "\x18\x00\x00\x02\x01\x01" },
-        .{ error.TlsBadLength, "\x18\x00\x00\x01" },
         .{ error.TlsUnexpectedMessage, "\x18\x00\x00\x01\x01\x00" },
         .{ error.TlsUnexpectedMessage, "\x18\x00\x00\x01\x00\x18\x00\x00\x01\x00" },
         .{ error.TlsUnexpectedMessage, "\x18\x00\x00\x01\x01\x04\x00\x00\x00" },
@@ -837,6 +836,123 @@ test "a key update that is malformed or does not end its record is refused" {
     try session.deliver();
     try session.client.writer.flush();
     try session.expectUpdate();
+}
+
+test "messages after the handshake may be split across records" {
+    const ticket = "\x04\x00\x00\x05abcde";
+    for (1..ticket.len) |first| for (first..ticket.len) |second| {
+        var script: Script = .init();
+        defer script.deinit();
+        var session = try ChaChaServer.connect(&script);
+        session.send(.handshake, ticket[0..first]);
+        if (second != first) session.send(.handshake, ticket[first..second]);
+        session.send(.handshake, ticket[second..]);
+        session.send(.application_data, "x");
+        while (session.client.input.bufferedLen() != 0) try session.client.reader.fillMore();
+        try testing.expectEqualStrings("x", session.client.reader.buffered());
+    };
+    // A record may end one message, hold another and begin a third.
+    var script: Script = .init();
+    defer script.deinit();
+    var session = try ChaChaServer.connect(&script);
+    session.send(.handshake, ticket ++ ticket ++ ticket[0..2]);
+    session.send(.handshake, ticket[2..] ++ ticket ++ ticket[0..7]);
+    for (ticket[7..]) |byte| session.send(.handshake, &.{byte});
+    session.send(.application_data, "x");
+    while (session.client.input.bufferedLen() != 0) try session.client.reader.fillMore();
+    try testing.expectEqualStrings("x", session.client.reader.buffered());
+}
+
+test "a split key update changes the keys once its last part ends a record" {
+    const update = "\x18\x00\x00\x01\x01";
+    for (1..update.len) |cut| for ([_][]const u8{ "", "\x04\x00\x00\x01a" }) |before| {
+        var script: Script = .init();
+        defer script.deinit();
+        var session = try ChaChaServer.connect(&script);
+        session.send(.handshake, script.bytes().raw(before).raw(update[0..cut]).list.items);
+        try session.deliver();
+        // Nothing is answered before the request is complete.
+        try session.client.writer.flush();
+        try session.expectNothing();
+        session.send(.handshake, update[cut..]);
+        session.sending.update();
+        try session.deliver();
+        try session.client.writer.flush();
+        try session.expectUpdate();
+        session.send(.application_data, "x");
+        try session.client.reader.fillMore();
+        try testing.expectEqualStrings("x", session.client.reader.buffered());
+    };
+    for (1..update.len) |cut| {
+        var script: Script = .init();
+        defer script.deinit();
+        var session = try ChaChaServer.connect(&script);
+        session.send(.handshake, update[0..cut]);
+        try session.deliver();
+        session.send(.handshake, script.bytes().raw(update[cut..]).raw("\x04").list.items);
+        try testing.expectError(error.ReadFailed, session.client.reader.fillMore());
+        try testing.expectEqual(error.TlsUnexpectedMessage, session.client.read_err.?);
+    }
+}
+
+test "nothing may come between the parts of a message" {
+    const ticket = "\x04\x00\x00\x05abcde";
+    for (1..ticket.len) |cut| for ([_]struct { Client.ReadError, ?tls.ContentType, []const u8 }{
+        .{ error.TlsUnexpectedMessage, .application_data, "x" },
+        .{ error.TlsUnexpectedMessage, .application_data, "" },
+        .{ error.TlsUnexpectedMessage, .change_cipher_spec, "\x01" },
+        .{ error.TlsUnexpectedMessage, .alert, "\x01\x00" },
+        // The server's own error says more than its place.
+        .{ error.TlsAlert, .alert, "\x02\x50" },
+        .{ error.TlsDecodeError, .handshake, "" },
+        .{ error.TlsConnectionTruncated, null, "" },
+    }) |case| {
+        var script: Script = .init();
+        defer script.deinit();
+        var session = try ChaChaServer.connect(&script);
+        // Not even a caller that accepts a missing close_notify.
+        session.client.allow_truncation_attacks = true;
+        session.send(.handshake, ticket[0..cut]);
+        try session.deliver();
+        if (case[1]) |kind| session.send(kind, case[2]);
+        try testing.expectError(error.ReadFailed, session.client.reader.fillMore());
+        try testing.expectEqual(case[0], session.client.read_err.?);
+        try testing.expect(!session.client.received_close_notify);
+        try testing.expectEqual(@as(usize, 0), session.client.reader.bufferedLen());
+    };
+}
+
+test "a split message is held to its length as soon as the header is complete" {
+    const longest = 131337;
+    for ([_]struct { ?Client.ReadError, []const u8 }{
+        .{ null, "\x04" ++ tls.int(u24, longest) },
+        .{ error.TlsBadLength, "\x04" ++ tls.int(u24, longest + 1) },
+        .{ error.TlsDecodeError, "\x18\x00\x00\x02" },
+        .{ error.TlsUnexpectedMessage, "\x00\x00\x00\x01" },
+    }) |case| {
+        var script: Script = .init();
+        defer script.deinit();
+        var session = try ChaChaServer.connect(&script);
+        session.send(.handshake, case[1][0..3]);
+        try session.deliver();
+        session.send(.handshake, case[1][3..]);
+        if (case[0]) |err| {
+            try testing.expectError(error.ReadFailed, session.client.reader.fillMore());
+            try testing.expectEqual(err, session.client.read_err.?);
+            continue;
+        }
+        const part: [1000]u8 = @splat('t');
+        var left: usize = longest;
+        while (left != 0) {
+            const n = @min(left, part.len);
+            session.send(.handshake, part[0..n]);
+            try session.deliver();
+            left -= n;
+        }
+        session.send(.application_data, "x");
+        try session.client.reader.fillMore();
+        try testing.expectEqualStrings("x", session.client.reader.buffered());
+    }
 }
 
 test "a key update answer survives a failed write and shares the buffer with a full record" {

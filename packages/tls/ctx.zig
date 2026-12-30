@@ -10,7 +10,7 @@ const build_options = @import("build_options");
 
 const c = if (build_options.enable_tls) @import("tls_c") else struct {};
 
-/// Compile-time flag indicating whether the AWS-LC TLS backend is enabled.
+/// Compile-time flag indicating whether this build has TLS.
 pub const tls_enabled: bool = build_options.enable_tls;
 
 /// IANA TLS NamedGroup ID for hybrid X25519MLKEM768 (`0x11EC`).

@@ -155,14 +155,23 @@ def continuation_flood(port):
 
 
 def field_bomb(port):
-    """One octet per copy of a 4 KB table entry, 590 MB in the largest section
-    that is accepted. Refused, but the stream only."""
+    """One octet per copy of a 4 KB table entry. A list of 240 KB is refused, but
+    the stream only. One of 590 MB, the largest section that is accepted, ends
+    the connection, and so does one that inserts a long name again and again."""
+    first = GET + literal(0x40, b"v" * 3900)
+    name = b"n" * 4064
+    rest = len(name) - 127
+    insertions = GET + bytes([0x40, 0x7f, rest & 0x7f | 0x80, rest >> 7]) + name + b"\0"
+    for start, unit in (first, b"\xbe"), (insertions, b"\x7e\0"):
+        with closing(Connection(port)) as connection:
+            block = start + unit * ((9 * 16384 - len(start)) // len(unit))
+            connection.attack(b"".join(
+                frame(CONTINUATION if at else HEADERS, (0 if at else END_STREAM) | (END_HEADERS if at + 16384 >= len(block) else 0),
+                      1, block[at:at + 16384])
+                for at in range(0, len(block), 16384)))
+            connection.expect_goaway(ENHANCE_YOUR_CALM)
     with closing(Connection(port)) as connection:
-        entry = literal(0x40, b"v" * 3900)
-        first = GET + entry
-        connection.sock.sendall(frame(HEADERS, END_STREAM, 1, first + b"\xbe" * (16384 - len(first))))
-        for index in range(8):
-            connection.sock.sendall(frame(CONTINUATION, END_HEADERS if index == 7 else 0, 1, b"\xbe" * 16384))
+        connection.sock.sendall(frame(HEADERS, END_HEADERS | END_STREAM, 1, first + b"\xbe" * 60))
         for kind, _, stream, payload in connection.frames():
             assert kind != GOAWAY, payload
             if stream == 1 and kind in (HEADERS, RST_STREAM):
@@ -225,6 +234,31 @@ def closed_window(port):
             connection.close()
 
 
+def stalled_window(port):
+    """PING does not keep responses that the client never lets out."""
+    with closing(Connection(port, struct.pack(">HI", 4, 0))) as connection:
+        streams = set(range(1, 17, 2))
+        connection.sock.sendall(b"".join(frame(HEADERS, END_HEADERS | END_STREAM, stream, GET) for stream in sorted(streams)))
+        stop = threading.Event()
+
+        def ping():
+            while not stop.wait(0.5):
+                connection.attack(frame(PING, 0, 0, b"12345678"))
+
+        pinger = threading.Thread(target=ping, daemon=True)
+        pinger.start()
+        try:
+            for kind, _, stream, _ in connection.frames(30):
+                if kind == RST_STREAM:
+                    streams.remove(stream)
+                    if not streams:
+                        break
+            assert not streams, streams
+        finally:
+            stop.set()
+            pinger.join()
+
+
 def rss(pid):
     status = Path("/proc/%d/status" % pid)
     return int(re.search(r"VmRSS:\s+(\d+)", status.read_text())[1]) * 1024 if status.exists() else 0
@@ -276,7 +310,7 @@ def main():
         healthy(port)
         before = rss(server.pid)
         for attack in (rapid_reset, made_you_reset, continuation_flood, field_bomb,
-                       cheap_frames, unread_replies, closed_window):
+                       cheap_frames, unread_replies, closed_window, stalled_window):
             started = time.monotonic()
             attack(port)
             healthy(port)

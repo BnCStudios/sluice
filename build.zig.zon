@@ -15,6 +15,12 @@
             .hash = "N-V-__8AAH_2bQAhrkdRZiprwilVmoiAT3z3biWSfAOTQtu6",
             .lazy = true,
         },
+        // Test vectors, for `-Dcrypto-vectors` only.
+        .wycheproof = .{
+            .url = "https://github.com/C2SP/wycheproof/archive/cb2308fa39a7451e03405ef4796d62dc9924d82d.tar.gz",
+            .hash = "N-V-__8AAD8F0Aa32jJ0kpp-DIQfofvXCzYgunbIfn1JpCPZ",
+            .lazy = true,
+        },
         .sinebar = .{
             .url = "https://github.com/William-BnCRocks/sinebar/archive/refs/tags/v0.2.0.tar.gz",
             .hash = "sinebar-0.2.0-X9PGUchHHQDFapNBSFnS5Rco1_pngcxJVVt1A2P4g3Ae",

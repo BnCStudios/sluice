@@ -14,12 +14,37 @@ All C dependencies (AWS-LC, `ngtcp2`) are marked `.lazy = true` in `build.zig.zo
 
 | Profile | C Dependencies | Included Transports & Pumps |
 | --- | --- | --- |
-| `-Dprofile=core` (default) | None (0 C deps, 0 libc) | `Poller` (POSIX `poll` / Windows `WSAPoll`), `TcpPump`, UDP `SluicePump`, `HttpPump` (`StreamPump(PassThroughFilter)`: HTTP/1.1, `ws://`, SSE, streaming `BodySource`, `serveHttpPump`), `fetch` (HTTP and HTTPS), `requestHttp1`, `ChunkedDecoder`, `SseDecoder`, HTTP/2 sessions (`h2_session`) and cleartext HTTP/2 to proxy origins |
+| `-Dprofile=core` (default) | None (0 C deps, 0 libc) | `Poller` (POSIX `poll` / Windows `WSAPoll`), `TcpPump`, UDP `SluicePump`, `HttpPump` (`StreamPump(PassThroughFilter)`: HTTP/1.1, `ws://`, SSE, streaming `BodySource`, `serveHttpPump`), `fetch` (HTTP and HTTPS), `HttpConnection` (HTTP/2 and HTTP/1.1 client), `requestHttp1`, `ChunkedDecoder`, `SseDecoder`, HTTP/2 sessions (`h2_session`) and cleartext HTTP/2 to proxy origins |
 | `-Dprofile=tls` | AWS-LC only | Everything in `core` + `TlsPump` (`StreamPump(Tls13BioFilter)`: Memory-BIO TLS 1.3, `wss://`, zero-downtime `reloadPemFiles` / `rotateEphemeralLeaf` cert hot-swap, `serveTlsPump`), `requestTls13`, `LoopbackMtlsHarness`, SPKI SHA-256 pinning |
 | `-Dprofile=h2` | AWS-LC only | Everything in `tls` + ALPN HTTP/2 stream multiplexing & streaming `BodySource` on `TlsPump` |
 | `-Dprofile=full` | AWS-LC + `ngtcp2` | Full stack including QUIC v1 / HTTP/3 |
 
 QUIC requires TLS and works independently of HTTP/2. Add `-Dquic=true` to the `tls` or `h2` profile. The server opens UDP for HTTP/3 only when `--h3-max` is positive or `--h3-once` is set. An unavailable UDP port fails startup before readiness. The one-shot HTTP/3 client returns `error.H3ResponseTooLarge` above 256 bytes. Use `http_wire.quic_h3.h3GetInto` with caller-owned storage for larger responses. `h3GetStatus` consumes the entire response without storing its body. The client's `timeout_ms` covers the handshake and the complete response.
+
+`-Dquic-backend=zig` replaces `ngtcp2` with the QUIC v1 engine in `packages/quic_zig`, which is written in Zig and calls AWS-LC for packet protection. It is **experimental**, and `ngtcp2` stays the default. HTTP/3 code does not change: the engine exports the part of the `ngtcp2` API that `packages/http-wire` uses, and `ngtcp2` is neither fetched nor linked. It works with either `-Dtls-backend`. Differences from `ngtcp2`:
+
+- It sends no datagram above 1200 bytes, since it does not look for a larger path MTU. Large transfers need about a sixth more packets.
+- It has no connection migration, no 0-RTT, no `NEW_TOKEN` and no QUIC v2, and does not mark the packets it sends for ECN. Sluice uses none of these with `ngtcp2` either: on both backends a client whose address or port changes has to connect again.
+
+Goodput of a 10 MB download with `-Dquic-backend` set to `zig` or `ngtcp2`, over the simulated networks of `packages/quic_zig/interop/goodput.zig`, as the median of 21 seeds in Mbit/s. Measured on a Xeon X5570, which has no AES instructions, with `-Doptimize=ReleaseSafe`. Time in the simulation is virtual, so these figures do not depend on the processor, and ReleaseFast gives the same ones.
+
+| Network | `zig` | `ngtcp2` | `ngtcp2`, 1200-byte datagrams |
+| --- | --- | --- | --- |
+| 10 Mbit/s, 30 ms | 9.58 | 9.62 | 9.57 |
+| 50 Mbit/s, 100 ms | 29.98 | 33.50 | 33.49 |
+| 50 Mbit/s, 100 ms, short queue | 29.14 | 33.54 | 33.44 |
+| 50 Mbit/s, 30 ms, 0.1 % loss | 21.19 | 25.17 | 24.57 |
+| 50 Mbit/s, 30 ms, 1 % loss | 3.91 | 5.18 | 4.26 |
+| 10 Mbit/s, 1500 ms | 3.37 | 3.60 | 3.57 |
+
+```sh
+zig build quic-interop -Dprofile=full -Dquic-backend=zig -Dtls-backend=aws-lc -Doptimize=ReleaseSafe
+zig-out/bin/quic-goodput 21   # `21 small` keeps every datagram to 1200 bytes
+```
+
+Where a queue overflows, `zig` is behind because it tracks at most 64 separate runs of received stream data and 32 of acknowledged or lost data, and sends again what does not fit. With both limits raised to 2048 it reached 33.60 Mbit/s on the 100 ms path. At 1 % loss most of the gap is the datagram size. One run of the whole program, median of 5, took 27.8 s of processor time on `zig` and 26.7 s on `ngtcp2` in ReleaseSafe, and 27.9 s and 25.7 s in ReleaseFast; the `zig` engine itself is built as ReleaseSafe in both.
+
+`zig build quic-sim -Dprofile=core -- --scenario chaos --seed 7` replays loss recovery over a simulated network with loss, reordering, duplicates, damage and outages; `--connections` does it with two complete connections. The same seed gives the same digest in every build mode. `zig build quic-interop -Dprofile=full -Dquic-backend=zig` builds a Linux server and client for HTTP/3 and `hq-interop`, which `packages/quic_zig/interop/interop.py` runs against `ngtcp2` and `aioquic`, and the `QUIC interop` workflow runs in the [QUIC Interop Runner](https://github.com/quic-interop/quic-interop-runner) against `ngtcp2` and `quic-go`.
 
 ```zig
 // Example: consume sluice with TLS, HTTP/2 and HTTP/3 in build.zig
@@ -89,7 +114,7 @@ zig build -Dtarget=wasm32-freestanding    # the same check, and nothing else is 
 | `packages/http-middleware` | Traversal-safe static path canonicalizer, `ETag`/`If-None-Match` + HTTP `Range` (`206`), `Accept-Encoding` (`zstd`/`br`/`gzip`), CORS, CSRF `Sec-Fetch-Site`, HSTS/`Alt-Svc` headers, constant-time HTTP request-body HMAC-SHA256 verifier (`verifyHmacSha256Header` with dual-key rotation), and fixed-capacity token-bucket rate limiter. |
 | `packages/http-server` | `comptime`-unrolled `Server` router (`:param`, `/*`, `pre_route` middleware hook, custom `/healthz` & `/readyz`), unified `StreamPump(ByteFilter)`, pure-Zig `HttpPump`, Memory-BIO `TlsPump` (TLS 1.3, ALPN `h2`, `wss://`, SSE, streaming `BodySource`, cert hot-swap), `serveHttpPump`/`serveTlsPump`/`serveHttp1`/`serveTls` runners (with `SIGTERM`/`SIGINT` drain and `>64 KiB` `external_read_buf`), watermark load shedding (`503`), 0-RTT mutation guard (`425`), Admin API, and mTLS `PeerCert` authorization. |
 | `packages/acme` | Sans-IO ACME v2 state machine, signed orders, challenge responders, renewal scheduling and validated certificate activation. The server uses HTTP-01. |
-| `packages/client` | One-call HTTP and HTTPS `fetch` with pure-Zig TLS, hardened zero-heap outbound HTTP/1.1 & TLS 1.3 client (`requestHttp1`, `requestTls13`, `executeOnTransport`, `readResponseHead` with automatic `secureZero` wiping of outbound credential headers), `SsrfPolicy` (opt-in loopback/RFC 1918 while blocking `169.254.169.254`), Happy Eyeballs v2 (RFC 8305) interleaver, fixed-capacity connection pool, circuit breaker, SPKI pin verification, and mTLS config. |
+| `packages/client` | One-call HTTP and HTTPS `fetch` with pure-Zig TLS, multiplexing HTTP/2 client `HttpConnection`, hardened zero-heap outbound HTTP/1.1 & TLS 1.3 client (`requestHttp1`, `requestTls13`, `executeOnTransport`, `readResponseHead` with automatic `secureZero` wiping of outbound credential headers), `SsrfPolicy` (opt-in loopback/RFC 1918 while blocking `169.254.169.254`), Happy Eyeballs v2 (RFC 8305) interleaver, fixed-capacity connection pool, circuit breaker, SPKI pin verification, and mTLS config. |
 | `packages/telemetry` | Pure-Zig W3C `traceparent` codec, drop-on-full `SpanRing`, fixed-bucket `LatencyHistogram`, multi-threaded `AtomicLatencyHistogram`, Prometheus text exposition formatter with custom metric family grouping (`formatPrometheusWithMetrics`), OTLP/HTTP JSON batch serializer, and opt-in bounded OTLP/HTTP span exporter (`otlp_export.SpanExporter`). |
 | `packages/realtime` | RFC 6455 WebSocket `Sec-WebSocket-Accept` + bounded frame codec, multi-line SSE formatter (`formatSseEvent`, `formatSseComment`, `sse_response_headers`), and WHIP/WHEP (`POST /whip` -> `201 Created`) helpers. |
 | `packages/webrtc` | Sans-IO WebRTC session adapter, STUN Binding responder (`--stun-max`, `--stun-port`) and a loopback TURN fixture (`GET /webrtc/turn-credentials`). The fixture uses a random per-run key and a one-hour lifetime measured from request admission. It does not provision a TURN server. |
@@ -106,7 +131,7 @@ var response: [256 * 1024]u8 = undefined;
 const reply = try sluice.fetch(io, gpa, "https://example.com/items?limit=2", .{
     .headers = &.{.{ .name = "Accept", .value = "application/json" }},
 }, &response);
-// reply.status, reply.getHeader("content-type"), reply.body
+// reply.status, reply.getHeader("content-type"), reply.body, reply.peer
 ```
 
 - `response` holds the head and the decoded body. Set `response_sink` to stream
@@ -122,6 +147,22 @@ const reply = try sluice.fetch(io, gpa, "https://example.com/items?limit=2", .{
   server's own key only, never an intermediate's or root's.
 - Every resolved address is checked. Loopback and private networks fail with
   `SsrfBlocked` unless `ssrf_policy` allows them.
+- `address_check` adds a rule of the caller: a function that sees each address
+  before it is dialed. Its error refuses the whole call, also when other
+  addresses of the name are fine, whereas `ssrf_policy` skips a blocked address
+  and dials the others.
+- A response can have 128 header fields. A malformed one fails, because the
+  parser is strict. Three options, off by default, serve callers that have to
+  live with misconfigured servers. A connection on which one of them took effect
+  is closed:
+  - `head_repair` is a function that sees a refused response head and can delete
+    bytes from it, such as a second `Content-Length`. The strict parser then
+    judges the result. It is for a client that consumes the response, never for
+    a proxy that passes it on.
+  - `.surplus = .discard` drops bytes after the end of a response instead of
+    failing with `UnexpectedResponseBytes`. A `Content-Length` that is too small
+    then cuts the body short without an error.
+  - `.early_success = .finish_upload` concerns uploads; see below.
 - `connect_timeout_ms` (10 s) covers name resolution, connect and TLS handshake.
   `read_timeout_ms` (30 s) bounds each wait for the peer and `total_timeout_ms`
   (60 s) bounds the call. They fail with `ConnectTimeout`, `ReadTimeout` or
@@ -131,11 +172,27 @@ const reply = try sluice.fetch(io, gpa, "https://example.com/items?limit=2", .{
 - A server can refuse an upload early, for example with `413`. The call then
   returns that response with `early_upload_response` set and leaves the rest of
   the body unsent. A success before the whole body was sent fails with
-  `IncompleteUpload`.
+  `IncompleteUpload`; with `.early_success = .finish_upload` the upload goes on
+  and the response is read after it.
 - `.content_decoding = .{}` decodes compressed responses; see
   [Compressed responses](#compressed-responses). Without it a body arrives as
   sent.
-- Redirects are returned, not followed. Each call uses its own connection.
+- Redirects are returned, not followed.
+- Each call uses its own connection unless `connections` points to an
+  `IdleConnections`, which keeps up to 32 of them for later calls:
+
+  ```zig
+  var connections: sluice.IdleConnections = .{ .gpa = gpa };
+  defer connections.deinit(io);
+  // .{ .connections = &connections } in the options of each call
+  ```
+
+  Only `GET`, `HEAD` and `OPTIONS` without a body go out on a kept connection,
+  and only they leave one. A server that answers without reading a request body
+  could take the rest of it for the next request, so all other requests open
+  their own connection and close it. If a kept connection turns out to be closed
+  before any byte of the response, the request is sent again on a new one. Trust,
+  TLS version and address rules apply to a kept connection too.
 - `io` must support concurrency, as `std.Io.Threaded` does.
 
 `sluice.Connection` opens the same authenticated stream for another protocol.
@@ -153,6 +210,84 @@ const protocol = conn.negotiatedProtocol() orelse "http/1.1";
 ```
 
 A `Connection` has no time limits. Run its use in a task and cancel that task.
+
+### Many requests on one connection
+
+`sluice.HttpConnection` keeps one connection to an origin and runs many requests
+on it, over HTTP/2 when the server chooses it by ALPN and one after the other
+over HTTP/1.1 otherwise. It is pure Zig in every profile. Trust, pins and minimum
+TLS version are those of `fetch`. Every address is checked against `ssrf_policy`,
+but there is no `address_check`: that option belongs to `fetch` and
+`sluice.Connection`.
+
+```zig
+const conn = try sluice.HttpConnection.open(io, gpa, "https://example.com/", .{});
+defer conn.close();
+const exchange = try conn.start(.{ .url = "https://example.com/items" });
+defer exchange.deinit();
+const head = try exchange.receiveHead(); // head.status, head.get("content-type")
+const body = exchange.reader().allocRemaining(gpa, .limited(1 << 20)) catch |err|
+    return if (err == error.ReadFailed) exchange.cause().? else err;
+defer gpa.free(body);
+```
+
+- `Options.http2` sets the SETTINGS values and their order, the first
+  WINDOW_UPDATE, the order of the pseudo-headers and the priority fields.
+  Combinations that would break the protocol fail before connecting. Headers go
+  out in the order given. `.http2 = null` offers HTTP/1.1 only.
+- `Request.Body.stream` sends a body with `write` and `finish`, which can add
+  trailers over HTTP/2. HTTP/1.1 needs the length. `receiveInterim` returns 1xx
+  responses, and `trailers` the fields after the body, over HTTP/2 only: those of
+  a chunked HTTP/1.1 response are dropped. `content_decoding` works as in
+  [Compressed responses](#compressed-responses).
+- `start` waits while the server's or the client's (`requests_max`) limit of open
+  requests is reached, and waiting calls go on in the order in which they came.
+  The server states its limit when the connection opens. Until that arrives only
+  one request goes out, because the server could refuse more. Requests started in
+  that time wait up to one round trip. `total_timeout_ms` counts from `start` and
+  ends the request even while nobody calls, except that the connection cannot do
+  that while it is stuck sending to a server that no longer reads, or has ended;
+  a call on the request ends in time even then. `read_timeout_ms` bounds how long
+  each later call waits without progress. `open` has its own
+  `connect_timeout_ms` for name resolution, connect and TLS handshake.
+- An error ends one request, unless the connection itself is lost. Nothing is
+  sent again automatically. `RequestNotProcessed`, from `start` or later, means
+  that the server did not act on the request, so it is safe to send again on a new
+  connection. `StreamReset` and `ConnectionClosed` do not promise that.
+  `failureCause` tells why a connection ended.
+- A connection that dies silently is noticed only when a request reaches a time
+  limit. There is no PING check, so set limits that suit you and open a new
+  connection after a timeout.
+- Bytes that have arrived over HTTP/1.1 before the next request is sent end the
+  connection. No client can tell later ones from the answer, even if the server
+  sent them earlier.
+- `canServe` tells whether a request with given options may reuse the connection:
+  the scheme, host, port and security options must be equal. There is no pool,
+  redirect, cookie or proxy handling.
+- `drop_invalid_fields` skips invalid HTTP/2 response fields as browsers do. It
+  does not apply to HTTP/1.1. By default they fail the response.
+
+Unread body bytes stay within `buffered_bytes_max`, which is 16 MiB by default,
+over HTTP/1.1 too, and one response holds at most `initial_window_size` (1 MiB)
+of it. A slow reader does not hold up the others until 12 such responses are unread at the same time.
+Then the server is stopped for all of them until one is read or given up, or
+until their own time limits end them. Do not make reading one response wait for
+another on the same connection when that many can be open. Heads, upload buffers
+(64 KiB per streamed body) and decoders come on top.
+
+Rules for tasks and lifetimes:
+
+- One task may read a response while another sends its body. Any task may call
+  `start`, and `Exchange.abort` until `deinit` begins. `abortRequest` with the
+  exchange's `ticket` (`HttpTicket`) is safe at any time while the connection is open.
+- `deinit` gives up what is left of a request, even while its body is being sent.
+  A body given as `bytes` must stay valid until then.
+- `close` ends open requests with `ConnectionClosed`, and calls that wait in
+  `start` with `RequestNotProcessed`. The exchanges remain valid and still need
+  `deinit`; the connection itself must not be used any more.
+- A call that waits in `start` has no exchange to abort yet. Cancel its task.
+- A canceled call returns `Canceled` and gives up its request. A canceled `open`,
+  or one whose tasks cannot be started, leaves no socket or task behind.
 
 ### Compressed responses
 
@@ -175,7 +310,8 @@ of them on top of each other. It is off by default.
   such as `max_output_bytes`. Decoding also fails above 1000 times the received
   size once the output exceeds 1 MiB (`ContentExpansionTooLarge`), and for windows above 8 MiB with `zstd` (RFC 9659)
   or 16 MiB with `br` (`ContentWindowTooLarge`). `content_coding.Options` changes
-  these limits.
+  these limits. `gzip` and `deflate` need 32 KiB, so a `max_window_bytes` below
+  that refuses both.
 - Checksums and sizes are verified. Damaged bodies fail with `ContentTruncated`,
   `ContentCorrupt` or `ContentChecksumMismatch`, and data after the end with
   `ContentTrailingData` unless `trailing_data = .ignore`. A `response_sink` may have
@@ -297,6 +433,173 @@ The server runs one TCP pump. `--workers` sets the worker count for the routing 
 For HTTP/1, `sluice-client` prints the final status line and decoded body. The final response must fit in an 8 KiB buffer including headers. Earlier responses and `sluice-load` samples stream to a discard sink with a 64 MiB body limit. Both tools reject incomplete responses. Load timings include draining the body, and a failed exchange counts as an error even if a 200 status arrived first.
 
 After the TLS handshake, each HTTP/1 exchange has a 30-second deadline and a five-second limit on waiting for progress. The number of TLS records is unrestricted. If a complete response ends the session, `sluice-client -n` reconnects to the selected endpoint for the next request. It never replays an incomplete exchange.
+
+### Choosing the TLS engine
+
+`-Dtls-backend` selects what runs the TLS protocol in the `tls`, `h2` and
+`full` profiles:
+
+| Value | Handshake and records | Keys, certificates and ciphers |
+| --- | --- | --- |
+| `zig` (default) | [`packages/tls/zig_tls`](packages/tls/zig_tls), in Zig | AWS-LC's `libcrypto`, with Zig's standard library for hashes and the P-256 and P-384 key exchange |
+| `aws-lc` (fallback) | AWS-LC's `libssl` | AWS-LC's `libcrypto` |
+
+Both serve the same OpenSSL-compatible C interface, so no code changes with the
+choice. To roll back to `libssl`, build with `-Dtls-backend=aws-lc`; a consumer
+passes `.@"tls-backend" = .@"aws-lc"` next to `.profile`. Nothing on disk
+depends on the engine. A ticket from one engine means a full handshake with the
+other, and so does every ticket after a restart.
+
+> **Upgrading:** the default used to be `aws-lc`. Handshakes cost more with
+> `zig`: on the Xeon below, about 9% fewer full and 11% fewer resumed TLS 1.3
+> handshakes per second, with bulk throughput about equal. The largest gap is
+> resuming TLS 1.2 with AES-256-GCM: 27 to 31% fewer per second on an EPYC 9V74.
+
+The Zig engine differs from `libssl` on purpose in these points:
+
+- It has TLS 1.3 and TLS 1.2 with ECDHE and AES-GCM or ChaCha20-Poly1305 only:
+  no CBC suites, static RSA, finite field Diffie-Hellman or renegotiation, and
+  no early data or session cache on the server, which resumes by ticket.
+- It resumes a TLS 1.2 session only with the extended master secret, and any
+  session only for the server name of the first connection. If the server now
+  requires a client certificate that the first connection did not show, it does
+  a full handshake.
+- It sends no ticket above 12 KiB, which a long client certificate chain can
+  reach. Such a client does a full handshake each time.
+- It ends a connection after more than 1000 KeyUpdate messages without data
+  between them. `libssl` has no limit.
+- It refuses a message that is too long or not due when its header arrives,
+  where `libssl` waits for the body, and some alerts and error reasons differ.
+- As a client it never sends a ClientHello above 16 KiB. It leaves out a
+  session that would not fit together with a 512-byte HelloRetryRequest cookie,
+  which costs a full handshake. A hello that is still too long, including a
+  second one that has no room for the server's cookie, ends the connection with
+  `ClientHelloTooLong`: the alert is `internal_error`, and C callers read the
+  reason as overflow.
+
+On one core of a Xeon X5670 with an ECDSA P-256 certificate and
+AES-128-GCM, client and server together, medians of seven runs
+(`zig-tls-bench`, ReleaseSafe):
+
+| | `aws-lc` | `zig` |
+| --- | --- | --- |
+| TLS 1.3 full handshakes | 1081/s | 983/s |
+| TLS 1.3 resumed handshakes | 1486/s | 1316/s |
+| TLS 1.2 full handshakes | 1759/s | 1630/s |
+| TLS 1.2 resumed handshakes | 9660/s | 9910/s |
+| 16 KiB writes | 423 MiB/s | 419 MiB/s |
+
+[`oracle.json`](packages/tls/zig_tls/harness/oracle.json) lists every difference
+that the comparison of the two finds, and the `bogo-*.txt` files next to it those
+from AWS-LC's own protocol tests, each with a reason.
+
+### Cryptography in Zig
+
+`-Dcrypto-backend=zig` takes the ciphers, key exchange, signatures and random
+numbers of the Zig TLS and QUIC engines from
+[`packages/crypto_zig`](packages/crypto_zig) and Zig's standard library instead
+of AWS-LC's `libcrypto`. It is **experimental, nobody has audited it**, and it
+serves less than half as many TLS 1.3 handshakes per second (see the table).
+Use the default, `aws-lc`, for anything that matters. It needs the Zig TLS
+engine, and `-Dquic-backend=zig` in a build with QUIC; other combinations do not
+build.
+
+- It has no RSA or P-521 private key operations. A server or client with such a
+  key gets an error when it loads the key. RSA signatures of the other side are
+  verified; P-521 ones are not, and are not offered.
+- `libcrypto` is still linked. It reads and writes private keys, issues
+  certificates, and checks the certificates of clients and upstream servers in
+  the handshake. Which server certificates are accepted is decided in Zig, more
+  strictly; see [the list](#certificates-in-zig-experimental).
+- The HTTP/3 layer's random callback still uses `RAND_bytes`. The QUIC engine
+  calls it to choose the packet number it skips; no key comes from it.
+- AES-GCM and QUIC header protection pick their code at run time: VAES with
+  AVX2, AES-NI, or the ARMv8 instructions. A CPU without them gets bitsliced
+  code without secret-dependent branches or lookups, which is 14 times slower
+  than AES-NI. All else is portable Zig, slower than AWS-LC's assembly.
+- Received text is written to the output buffer before its tag is checked, and
+  zeroed if the check fails, as in AWS-LC.
+
+The same benchmark as above on the Zig TLS engine, medians of nine runs:
+
+| | `aws-lc` | `zig` |
+| --- | --- | --- |
+| TLS 1.3 full handshakes | 984/s | 405/s |
+| TLS 1.3 resumed handshakes | 1291/s | 622/s |
+| TLS 1.2 full handshakes | 1680/s | 561/s |
+| TLS 1.2 resumed handshakes | 9689/s | 9004/s |
+| 16 KiB writes, AES-128-GCM | 418 MiB/s | 418 MiB/s |
+| 16 KiB writes, ChaCha20-Poly1305 | 280 MiB/s | 101 MiB/s |
+
+`zig build test-crypto-vectors -Dcrypto-vectors` checks the code with
+[Project Wycheproof](https://github.com/C2SP/wycheproof)'s vectors, and
+`test-crypto-compare` compares it with AWS-LC on random input. `crypto-tools`
+builds `crypto-bench` and `crypto-timing`, which looks for secrets in running
+times.
+
+### Certificates in Zig (experimental)
+
+[`packages/pki_zig`](packages/pki_zig) reads, makes and validates X.509
+certificates without C. **It is experimental and has not been audited.** By
+default Sluice does not use it. A program can import it as the `pki_zig` module
+of this package.
+
+- Keys: ECDSA P-256 and P-384 and Ed25519 for signing, and RSA of 2048 to 8192
+  bits for verification only. Private keys are PKCS#8 or SEC 1; encrypted ones
+  are refused with `error.Encrypted`.
+- `path.verify` finds a chain within fixed limits on certificates, depth, steps
+  and signature checks. It applies dates, path lengths, usages, and DNS and IP
+  name constraints. A constraint of another kind refuses every chain with a name
+  of that kind, and so does an unknown critical extension.
+- The common name never identifies anyone; only the subjectAltName does.
+- A revocation list that covers a certificate must be valid, or the chain is
+  refused. Without a list a certificate counts as not revoked unless
+  `.revocation = .required`. Nothing is fetched: no OCSP and no CRL download.
+- SHA-1, P-521, RSA-PSS keys, ML-DSA and policy processing are not supported.
+
+`-Dcrypto-backend=zig` uses it for the server certificates and client CAs of
+`--mtls-provisioned-dir`, for certificates newly issued by ACME, and for those
+that a program installs for a host name. Files given with `--cert-dir` or
+`--mtls-dir`, and cached ACME certificates at a restart, are loaded by
+`libcrypto` as before. A server chain that `aws-lc` accepts is
+refused if
+
+- the server certificate has no extended key usage (`CertExtendedKeyUsageMissing`),
+  or a critical one or `anyExtendedKeyUsage` (`CertExtendedKeyUsageForm`);
+- it is a CA certificate, such as a self-signed one with `CA:TRUE`
+  (`CertLeafIsCertificateAuthority`), or any but the root has serial number 0
+  (`CertSerialNumberZero`);
+- its subjectAltName is critical although there is a subject, or has a DNS entry
+  that is no host name, like `*.test` (`CertAlternativeNameForm`). With only a
+  common name it loads, but covers no host (`CertHostMismatch`);
+- a root in the file has an extended key usage (`CertExtendedKeyUsageForm`).
+  Leave the root out of the file;
+- an authority key identifier is empty, or has only one of issuer and serial
+  number (`CertKeyIdentifierForm`). With both, as easy-rsa writes them, they
+  have to be those of the certificate that issued this one. A server certificate
+  with the name and key of its own CA states another serial number than its own,
+  so it needs that CA in the file;
+- a name constraint starts with a dot (`CertNameConstraintForm`), or is of
+  another kind than DNS and IP and meets a name of that kind
+  (`CertNameConstraintUnsupported`);
+- certificate policies are critical, or there are policy constraints
+  (`CertCriticalExtension`);
+- it is signed with SHA-1 or with ECDSA and SHA-512 (`CertSignatureUnsupported`),
+  or has an RSA key below 2048 or above 8192 bits, an RSA-PSS key or a P-521 key
+  (`CertKeyUnsupported`);
+- a certificate is of version 1, is not strict DER or is longer than 64 KiB
+  (`CertLoadFailed`, `CertChainMalformed`);
+- an issuer is spelled differently from the subject it names, also in case or
+  string type (`CertChainBroken`);
+- there are more than 16 intermediates (`CertChainTooLong`), or so many names and
+  name constraints that 250,000 comparisons are not enough (`CertNamesTooMany`).
+
+CAs without a subject key identifier, and basic or name constraints that are not
+critical, are accepted and applied in full.
+
+It is tested with [x509-limbo](https://x509-limbo.com), including BetterTLS.
+[`limbo_expectations.txt`](packages/pki_zig/limbo_expectations.txt) lists each
+case it decides differently, with the reason.
 
 ### Accepting TLS 1.2 clients
 
