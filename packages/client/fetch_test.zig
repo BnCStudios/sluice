@@ -496,6 +496,10 @@ const Origin = struct {
                     try testing.io.sleep(.fromMilliseconds(50), .awake);
                     writer.interface.writeAll(bytes) catch return;
                     self.sent_late.set(testing.io);
+                    // Only a fresh connection gets another real response.
+                    // Otherwise the two responses could arrive in one read.
+                    try testing.io.sleep(.fromSeconds(60), .awake);
+                    return;
                 },
                 inline else => |bytes| writer.interface.writeAll(bytes) catch return,
             }
@@ -647,7 +651,9 @@ test "late bytes on a kept connection force a fresh request" {
 
 test "discard never takes or leaves a shared connection even for a clean response" {
     var origin: Origin = undefined;
-    try origin.start(&@as([4]Origin.Step, @splat(Origin.ok)));
+    try origin.start(&.{ Origin.ok, Origin.ok, Origin.ok, Origin.ok, .{
+        .reply = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nokHTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nwrong",
+    } });
     defer origin.stop();
     var connections: root.IdleConnections = .{ .gpa = testing.allocator };
     defer connections.deinit(testing.io);
@@ -660,6 +666,8 @@ test "discard never takes or leaves a shared connection even for a clean respons
     _ = try origin.get("127.0.0.1", discard);
     _ = try origin.get("127.0.0.1", strict);
     try origin.expectCounts(4, 3);
+    try testing.expectEqualStrings("ok", try origin.get("127.0.0.1", discard));
+    try origin.expectCounts(5, 4);
     try testing.expectEqual(1, connections.len);
 }
 
@@ -685,7 +693,6 @@ test "a connection is not kept after a response that leaves its state in doubt" 
         "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
         "HTTP/1.0 200 OK\r\nContent-Length: 2\r\n\r\nok",
         "HTTP/1.0 200 OK\r\nConnection: keep-alive\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n",
-        "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nokHTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nwrong",
         "HTTP/1.1 200 OK\r\nContent-Length: 9\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n",
     }) |reply| {
         errdefer std.debug.print("reply: {s}\n", .{reply});
@@ -695,7 +702,7 @@ test "a connection is not kept after a response that leaves its state in doubt" 
         var connections: root.IdleConnections = .{ .gpa = testing.allocator };
         defer connections.deinit(testing.io);
         var options = sharing(&connections);
-        options.surplus = if (std.mem.endsWith(u8, reply, "wrong")) .discard else .reject;
+        options.surplus = .reject;
         options.head_repair = .{ .repair = struct {
             fn dropLength(_: ?*anyopaque, refused: root.ResponseParseError, head: []u8) ?usize {
                 if (refused != error.AmbiguousFraming) return null;
