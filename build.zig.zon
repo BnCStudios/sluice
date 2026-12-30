@@ -22,7 +22,7 @@
             .lazy = true,
         },
         .sinebar = .{
-            .url = "https://github.com/William-BnCRocks/sinebar/archive/refs/tags/v0.2.0.tar.gz",
+            .url = "https://github.com/BnCStudios/sinebar/archive/refs/tags/v0.2.0.tar.gz",
             .hash = "sinebar-0.2.0-X9PGUchHHQDFapNBSFnS5Rco1_pngcxJVVt1A2P4g3Ae",
             .lazy = true,
         },

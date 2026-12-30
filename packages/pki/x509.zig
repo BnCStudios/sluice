@@ -221,7 +221,7 @@ pub fn verifyCertPin(cert_raw: *anyopaque, expected_sha256: [32]u8) !bool {
 }
 
 /// Extracts a 64-bit certificate serial identifier from an `X509` pointer.
-/// Supports both `<= 64-bit` positive integers directly and standard 9–20 byte
+/// Supports both `<= 64-bit` positive integers directly and standard 9-20 byte
 /// positive RFC 5280 serial numbers (folded deterministically via SHA-256 into a
 /// non-zero `u64`). Fails closed with `error.InvalidSerial` if the serial is
 /// missing, zero, negative, or exceeds 20 octets.
