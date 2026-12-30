@@ -42,7 +42,7 @@ Upgrading from older versions: if you relied on the previous default of `full`, 
 - `-Dcrypto-backend=zig|aws-lc`: **experimental and unaudited** pure-Zig cipher backend for the Zig TLS and QUIC engines (`packages/crypto_zig`); requires `-Dtls-backend=zig` (and `-Dquic-backend=zig` for QUIC). AWS-LC remains the default.
 - `-Dquic-backend=zig|ngtcp2`: experimental Zig QUIC v1 engine (`packages/quic_zig`); `ngtcp2` stays the default.
   - Sends datagrams up to 1200 bytes (no PMTUD) and omits connection migration, 0-RTT, `NEW_TOKEN`, QUIC v2, and ECN marking.
-- `packages/pki_zig`: experimental Zig X.509 library tested with `x509-limbo`, fuzzing, and AWS-LC. Sluice does not yet use it internally.
+- `packages/pki_zig`: experimental, unaudited Zig X.509 library tested with `x509-limbo`, fuzzing, and AWS-LC. Unused by default, but under `-Dcrypto-backend=zig` it validates provisioned mTLS identities, newly issued ACME certificates, and hostname-installed certificates (which changes certificate acceptance rules compared to AWS-LC).
 
 ## Builds & Checks
 
@@ -75,7 +75,7 @@ For airgapped CI containers: `-Dprofile=core` needs no network fetches at all. F
 | `packages/core-io` | Cross-platform `Poller`, `TcpPump`, `SluicePump`, `TimerWheel`, deterministic `SimNet`, `PROXY` v2, GSO/QUIC-LB |
 | `packages/tls` | Atomic `HostTlsPolicy` / `CertBundle`, `RevocationList`, external `Signer` hook, `secureZero` wiping, Zig TLS |
 | `packages/pki` | AWS-LC X.509 v3 CA/leaf helpers, PEM codec, SPKI/cert SHA-256 pin verification, `LoopbackMtlsHarness` |
-| `packages/pki_zig` | Experimental Zig X.509 library tested with `x509-limbo`, fuzzing, and AWS-LC (not yet wired internally) |
+| `packages/pki_zig` | Experimental, unaudited Zig X.509 library tested with `x509-limbo`, fuzzing, and AWS-LC (used under `-Dcrypto-backend=zig`) |
 | `packages/crypto_zig` | Experimental, unaudited pure-Zig cryptographic primitives for `-Dcrypto-backend=zig` |
 | `packages/cluster` | Multi-node cluster state and coordination helpers |
 | `packages/ingress` | Ingress routing, policy, and connection admission helpers |
