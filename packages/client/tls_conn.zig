@@ -229,7 +229,7 @@ pub const TlsClientConnection = if (build_options.enable_tls) struct {
             return error.SslSetHostFailed;
         }
         if (opts.enforce_ssrf and
-            isSsrfBlockedWithPolicy(.{ .v4 = addr.ip_v4 }, opts.ssrf_policy))
+            isSsrfBlockedWithPolicy(.fromAddress(addr), opts.ssrf_policy))
         {
             return error.SsrfBlocked;
         }
