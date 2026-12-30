@@ -1,10 +1,10 @@
 # sluice
 
-Composable, single-binary Zig 0.17+ networking and application server stack (`v0.5.0`).
+Composable, single-binary Zig 0.17+ networking and application server stack (`v0.5.1`).
 
 `sluice` gives you a single-threaded, zero-allocation-hot-path event pump architecture (`StreamPump(comptime ByteFilter)`, `TcpPump`, and UDP `SluicePump`) with opt-in C protocol cores. Downstream projects can pick only the transport tier they need, from pure Zig with zero C dependencies and zero libc (`-Dprofile=core`, the default on every target) up to full in-process TLS 1.3 + HTTP/2 + QUIC/HTTP/3 (`-Dprofile=full`), while keeping deterministic `SimNet` replay and live `Poller` (`poll` / `WSAPoll`) on the same state machine.
 
-## Opt-In Transport Profiles (`v0.5.0`)
+## Opt-In Transport Profiles (`v0.5.1`)
 
 **C is opt-in.** A build that asks for nothing is `core`: pure Zig, no libc, and no C dependency fetched.
 
@@ -150,7 +150,7 @@ const reply = try sluice.fetch(io, gpa, "https://example.com/items?limit=2", .{
 - `address_check` adds a rule of the caller: a function that sees each address
   before it is dialed. Its error refuses the whole call, also when other
   addresses of the name are fine, whereas `ssrf_policy` skips a blocked address
-  and dials the others.
+  and dials the others. The callback sees IPv4-mapped IPv6 addresses as IPv4.
 - A response can have 128 header fields. A malformed one fails, because the
   parser is strict. Three options, off by default, serve callers that have to
   live with misconfigured servers. A connection on which one of them took effect
@@ -161,7 +161,8 @@ const reply = try sluice.fetch(io, gpa, "https://example.com/items?limit=2", .{
     a proxy that passes it on.
   - `.surplus = .discard` drops bytes after the end of a response instead of
     failing with `UnexpectedResponseBytes`. A `Content-Length` that is too small
-    then cuts the body short without an error.
+    then cuts the body short without an error. This option always uses a
+    separate connection, even when no extra bytes arrive.
   - `.early_success = .finish_upload` concerns uploads; see below.
 - `connect_timeout_ms` (10 s) covers name resolution, connect and TLS handshake.
   `read_timeout_ms` (30 s) bounds each wait for the peer and `total_timeout_ms`
@@ -169,11 +170,13 @@ const reply = try sluice.fetch(io, gpa, "https://example.com/items?limit=2", .{
   `WriteTimeout`, and `TotalTimeout`. Builds that resolve names with
   `getaddrinfo` (glibc and macOS) report a timeout only after a lookup in
   progress returns.
-- A server can refuse an upload early, for example with `413`. The call then
-  returns that response with `early_upload_response` set and leaves the rest of
-  the body unsent. A success before the whole body was sent fails with
-  `IncompleteUpload`; with `.early_success = .finish_upload` the upload goes on
-  and the response is read after it.
+- An early refusal such as `413` or a protocol switch (`101`) stops the upload.
+  An early 2xx fails with `IncompleteUpload` by default. With
+  `.early_success = .finish_upload`, the client keeps sending and reads the
+  response body afterward. If the connection closes or resets during a write,
+  the client can still return a complete response. Local errors, timeouts and
+  cancellation fail the call. A true `early_upload_response` means the upload
+  stopped before all writes completed, even if the status is 2xx.
 - `.content_decoding = .{}` decodes compressed responses; see
   [Compressed responses](#compressed-responses). Without it a body arrives as
   sent.

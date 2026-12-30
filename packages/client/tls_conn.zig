@@ -627,7 +627,7 @@ pub const TlsClientConnection = if (build_options.enable_tls) struct {
                 try core_io.poller.checkCanceled(self.io, budget.cancel);
                 const step_dl = combineDeadlines(fixed_dl, budget.idle_deadline_ns);
                 checkDeadline(self.io, step_dl) catch |err| return budget.classifyTimeoutError(is_write_op, err);
-                switch (self.stream.sendNonBlocking(self.tx_stash[self.tx_stash_off..self.tx_stash_len])) {
+                switch (try core_io.poller.sendNonBlockingChecked(self.stream.handle(), self.tx_stash[self.tx_stash_off..self.tx_stash_len])) {
                     .bytes => |sent| {
                         self.tx_stash_off += sent;
                         budget.noteProgress();

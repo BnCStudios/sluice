@@ -212,3 +212,11 @@ pub const Connection = struct {
         self.secure = true;
     }
 };
+
+/// Only definite connection loss, never a generic reader or writer failure.
+pub fn connectionEnded(err: anyerror) bool {
+    return switch (err) {
+        error.BrokenPipe, error.SocketUnconnected, error.ConnectionResetByPeer, error.ConnectionAborted, error.ConnectionClosed, error.EndOfStream, error.TlsConnectionTruncated => true,
+        else => false,
+    };
+}

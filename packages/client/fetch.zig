@@ -19,6 +19,7 @@ const TlsClient = @import("verified_tls_client");
 const root = @import("root.zig");
 const policy = @import("policy.zig");
 const Connection = @import("connection.zig").Connection;
+const connectionEnded = @import("connection.zig").connectionEnded;
 const MinTlsVersion = @import("connection.zig").MinTlsVersion;
 const IdleConnections = @import("idle_connections.zig").IdleConnections;
 
@@ -245,7 +246,7 @@ pub const FetchOptions = struct {
     /// caller's trust, TLS version and address rules hold for a kept connection
     /// as for a new one. When a kept connection turns out to be closed before
     /// any response byte, the request is sent again on a new one. Calls with
-    /// `spki_pins` always use their own connection.
+    /// `spki_pins` or `.surplus = .discard` always use their own connection.
     connections: ?*IdleConnections = null,
     /// Bounds name resolution, TCP connect and TLS handshake together. Zero
     /// disables a timeout, here and below.
@@ -436,7 +437,9 @@ const Exchange = struct {
             };
             if (usable) {
                 if (self.requestKeeping(store)) |response| return response else |err| {
-                    if (self.answered or err == error.Canceled or err == error.TotalTimeout) return err;
+                    // EOF before a head is reported as Incomplete. Never retry
+                    // a local failure, or a request that got even one byte.
+                    if (self.answered or (err != error.Incomplete and !connectionEnded(err))) return err;
                 }
                 self.limits.reconnect(self.io);
             } else {
@@ -456,7 +459,7 @@ const Exchange = struct {
     /// request with a body: see `IdleConnections`.
     fn sharedConnections(self: *const Exchange) ?*IdleConnections {
         const options = self.options;
-        if (options.spki_pins != null or options.upload != null or options.body.len != 0) return null;
+        if (options.spki_pins != null or options.upload != null or options.body.len != 0 or options.surplus == .discard) return null;
         return switch (options.method) {
             .GET, .HEAD, .OPTIONS => options.connections,
             else => null,
@@ -692,7 +695,7 @@ pub const Addresses = struct {
     /// Keeps the first `addresses_max` permitted addresses. Fails only with an
     /// error of `check`.
     pub fn add(self: *Addresses, address: net.IpAddress) anyerror!void {
-        if (self.check) |rule| try rule.check(rule.ctx, address);
+        if (self.check) |rule| try rule.check(rule.ctx, core_io.poller.unwrapIpv4MappedIpAddress(address));
         if (self.allowed) |ssrf_policy| {
             const ip: policy.IpAddr = switch (address) {
                 .ip4 => |a| .{ .v4 = a.bytes },

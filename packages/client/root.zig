@@ -162,10 +162,11 @@ pub const Surplus = enum {
 pub const EarlySuccess = enum {
     /// Fail with `IncompleteUpload`.
     fail,
-    /// Send the rest, then read the response, and close the connection. The
-    /// response stays unread until then: a server that reads no more before
-    /// somebody takes its response stalls the upload into a timeout.
-    /// `early_upload_response` is set when the connection broke before the end.
+    /// Continue sending after an early 2xx, then read the response body and
+    /// close the connection. If the connection breaks during a write, a
+    /// complete response can still be returned with `early_upload_response`
+    /// set. Local failures, cancellation and timeouts still fail the call.
+    /// A server that waits for its response to be read can stall the upload.
     finish_upload,
 };
 
@@ -222,7 +223,8 @@ pub const ClientResponse = struct {
     body: []const u8,
     /// Present when a response_sink received the body. In that case body is empty.
     streamed_bytes: ?u64 = null,
-    /// True when a streaming upload received an early final response before sending its full body.
+    /// The response ended the upload before all writes completed. Even a 2xx
+    /// with this flag set does not mean that the server got the whole body.
     early_upload_response: bool = false,
     /// Set when content codings were removed from the body.
     decoded: ?DecodedBody = null,
@@ -669,6 +671,7 @@ const HeadReader = struct {
 
 fn framingAllowsReuse(opts: *const RequestOptions, parsed: *const ParsedResponse) bool {
     if (!opts.keep_alive or parsed.status == 101) return false;
+    if (parsed.http_minor == 0 and parsed.chunked) return false;
     const bodyless = opts.method == .HEAD or parsed.status < 200 or parsed.status == 204 or parsed.status == 304;
     if (!bodyless and parsed.content_length == null and !parsed.chunked) return false;
     return http_wire.connectionPersists(parsed.http_minor, parsed.headers[0..parsed.header_count]);
@@ -689,7 +692,8 @@ const UploadResponse = struct {
     fn readAvailable(self: *UploadResponse) !?ResponseHead {
         if (self.transport.readAvailableFn == null or self.accepted != null) return null;
         const head = (try self.receiver.readHead(self.transport, self.opts.*, true)) orelse return null;
-        if (head.status >= 300) return head;
+        // 101 ends HTTP. Never send another upload block after the switch.
+        if (head.status < 200 or head.status >= 300) return head;
         if (self.opts.early_success == .fail) return error.IncompleteUpload;
         self.accepted = head;
         self.accepted.?.connection = .spent;
@@ -703,13 +707,6 @@ const UploadResponse = struct {
         if (self.early != null) return error.EarlyResponse;
     }
 };
-
-fn isTimeout(err: anyerror) bool {
-    return switch (err) {
-        error.WriteTimeout, error.ReadTimeout, error.IdleTimeout, error.TotalTimeout, error.Timeout => true,
-        else => false,
-    };
-}
 
 fn sendRequest(transport: Transport, opts: RequestOptions, wire_scratch: []u8, receiver: *HeadReader) !?ResponseHead {
     defer std.crypto.secureZero(u8, wire_scratch);
@@ -753,7 +750,7 @@ fn sendRequest(transport: Transport, opts: RequestOptions, wire_scratch: []u8, r
                 }
                 // A server may close once it has answered, but one that takes no
                 // more of the upload has not accepted it.
-                const accepted = if (isTimeout(write_err)) null else response.accepted;
+                const accepted = if (connection_mod.connectionEnded(write_err)) response.accepted else null;
                 const answer = response.early orelse accepted orelse return write_err;
                 return answer.endingUpload();
             };
@@ -992,7 +989,7 @@ const TcpTransportCtx = struct {
                     try core_io.poller.checkCanceled(self.io, self.cancel);
                     const step = combineDeadlines(fixed_write_dl, cur_b.idle_deadline_ns);
                     checkDeadline(self.io, step) catch |err| return cur_b.classifyTimeoutError(true, err);
-                    switch (self.stream.sendNonBlocking(remaining)) {
+                    switch (try core_io.poller.sendNonBlockingChecked(self.stream.handle(), remaining)) {
                         .bytes => |n| break :blk n,
                         .would_block => {
                             self.stream.waitReady(self.io, if (probe) |p| p.wantsInput() else false, true, step, self.cancel) catch |err| return cur_b.classifyTimeoutError(true, err);
