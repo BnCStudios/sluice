@@ -139,6 +139,8 @@ pub const Remote = struct {
 
     pub const Error = error{ ProtocolViolation, ConnectionIdLimitError };
 
+    /// An error leaves the table as it was. The connection still sends its
+    /// close to the ID in use then.
     pub fn onNewConnectionId(r: *Remote, new: frame.NewConnectionId) Error!void {
         if (r.destination().len == 0) return error.ProtocolViolation;
         var known = false;
@@ -150,43 +152,48 @@ pub const Remote = struct {
             if (!token.resetTokenEql(reset_token, new.reset_token)) return error.ProtocolViolation;
             known = true;
         }
-        // Retire first, so that a peer can replace every ID at once.
-        if (new.retire_prior_to > r.retire_prior_to) {
-            r.retire_prior_to = new.retire_prior_to;
-            var i: usize = 0;
-            while (i < r.len) {
-                if (r.active[i].sequence >= new.retire_prior_to) {
-                    i += 1;
-                    continue;
-                }
-                try r.retire(r.active[i].sequence);
-                r.len -= 1;
-                r.active[i] = r.active[r.len];
-                if (r.current == i) {
-                    r.current = active_max; // Chosen again below.
-                } else if (r.current == r.len) {
-                    r.current = i;
-                }
+        const retire_prior_to = @max(r.retire_prior_to, new.retire_prior_to);
+        const unknown = !known and !r.isRetired(new.sequence);
+        // One that arrives after its retirement is retired at once.
+        const late = unknown and new.sequence < retire_prior_to;
+        const added = unknown and !late;
+        var retiring: usize = 0;
+        for (r.active[0..r.len]) |*entry| retiring += @intFromBool(entry.sequence < retire_prior_to);
+        if (r.retired_len + retiring + @intFromBool(late) > retired_max) return error.ConnectionIdLimitError;
+        // Those that go make room, so a peer can replace every ID at once.
+        if (r.len - retiring + @intFromBool(added) > r.limit) return error.ConnectionIdLimitError;
+
+        // Nothing fails from here on.
+        r.retire_prior_to = retire_prior_to;
+        var current: ?usize = null;
+        var kept: usize = 0;
+        for (r.active[0..r.len], 0..) |entry, i| {
+            if (entry.sequence < retire_prior_to) {
+                r.retire(entry.sequence);
+                continue;
             }
+            if (i == r.current) current = kept;
+            r.active[kept] = entry;
+            kept += 1;
         }
-        if (!known and !r.isRetired(new.sequence)) {
-            if (new.sequence < r.retire_prior_to) {
-                try r.retire(new.sequence);
-            } else {
-                if (r.len == r.limit) return error.ConnectionIdLimitError;
-                r.active[r.len] = .{ .sequence = new.sequence, .cid = new.cid, .reset_token = new.reset_token };
-                r.len += 1;
-            }
+        r.len = kept;
+        if (late) r.retire(new.sequence);
+        if (added) {
+            r.active[r.len] = .{ .sequence = new.sequence, .cid = new.cid, .reset_token = new.reset_token };
+            r.len += 1;
         }
         // Retire Prior To only grows with an ID that is not below it, and that
         // one is active now.
+        r.current = current orelse r.oldest();
+    }
+
+    fn oldest(r: *const Remote) usize {
         assert(r.len > 0);
-        if (r.current == active_max) {
-            r.current = 0;
-            for (r.active[0..r.len], 0..) |entry, i| {
-                if (entry.sequence < r.active[r.current].sequence) r.current = i;
-            }
+        var at: usize = 0;
+        for (r.active[0..r.len], 0..) |*entry, i| {
+            if (entry.sequence < r.active[at].sequence) at = i;
         }
+        return at;
     }
 
     fn isRetired(r: *const Remote, sequence: u64) bool {
@@ -194,8 +201,8 @@ pub const Remote = struct {
         return false;
     }
 
-    fn retire(r: *Remote, sequence: u64) Error!void {
-        if (r.retired_len == retired_max) return error.ConnectionIdLimitError;
+    fn retire(r: *Remote, sequence: u64) void {
+        assert(r.retired_len < retired_max);
         r.retired[r.retired_len] = .{ .sequence = sequence, .delivery = .waiting };
         r.retired_len += 1;
     }
@@ -206,10 +213,13 @@ pub const Remote = struct {
         return null;
     }
 
-    pub fn onRetiredLost(r: *Remote, sequence: u64) void {
-        for (r.retired[0..r.retired_len]) |*entry| if (entry.sequence == sequence) {
+    /// Returns whether a frame is due that was not before.
+    pub fn onRetiredLost(r: *Remote, sequence: u64) bool {
+        for (r.retired[0..r.retired_len]) |*entry| if (entry.sequence == sequence and entry.delivery != .waiting) {
             entry.delivery = .waiting;
+            return true;
         };
+        return false;
     }
 
     pub fn onRetiredAcked(r: *Remote, sequence: u64) void {
@@ -226,6 +236,21 @@ pub const Remote = struct {
         if (datagram.len < token.reset_packet_min) return false;
         const reset_token = r.active[r.current].reset_token orelse return false;
         return token.resetTokenEql(reset_token, datagram[datagram.len - reset_token.len ..][0..reset_token.len].*);
+    }
+
+    /// For tests. Holds after every call, also after one that failed.
+    pub fn checkInvariants(r: *const Remote) void {
+        assert(r.len >= 1 and r.len <= r.limit and r.limit <= active_max);
+        assert(r.current < r.len);
+        assert(r.retired_len <= retired_max);
+        for (r.active[0..r.len], 0..) |*a, i| {
+            assert(a.sequence >= r.retire_prior_to and !r.isRetired(a.sequence));
+            for (r.active[0..i]) |*b| assert(a.sequence != b.sequence and !a.cid.eql(b.cid));
+        }
+        for (r.retired[0..r.retired_len], 0..) |a, i| {
+            assert(a.sequence < r.retire_prior_to);
+            for (r.retired[0..i]) |b| assert(a.sequence != b.sequence);
+        }
     }
 };
 
@@ -283,7 +308,7 @@ test "IDs of the peer are used, repeated and replaced" {
     try r.onNewConnectionId(numbered(4, 4));
     try testing.expectEqual(2, r.retired_len);
     while (r.nextRetired()) |entry| entry.delivery = .sent;
-    r.onRetiredLost(3);
+    try testing.expect(r.onRetiredLost(3));
     try testing.expectEqual(3, r.nextRetired().?.sequence);
     try r.onNewConnectionId(numbered(3, 0));
     try testing.expectEqual(2, r.retired_len);
@@ -310,26 +335,93 @@ test "a peer that never lets retirement finish is cut off" {
     var r: Remote = .init(numbered(0, 0).cid, active_max);
     for (1..retired_max + 1) |i| try r.onNewConnectionId(numbered(i, i));
     try testing.expectEqual(retired_max, r.retired_len);
-    try testing.expectError(error.ConnectionIdLimitError, r.onNewConnectionId(numbered(retired_max + 1, retired_max + 1)));
+    try expectRefused(&r, numbered(retired_max + 1, retired_max + 1));
+    try testing.expect(r.destination().eql(numbered(retired_max, 0).cid));
+}
+
+/// The error is about a limit, and the table stays as it was.
+fn expectRefused(r: *Remote, new: frame.NewConnectionId) !void {
+    const before = r.*;
+    try testing.expectError(error.ConnectionIdLimitError, r.onNewConnectionId(new));
+    try expectSame(&before, r);
+}
+
+fn expectSame(before: *const Remote, r: *const Remote) !void {
+    r.checkInvariants();
+    try testing.expectEqualDeep(before.active[0..before.len], r.active[0..r.len]);
+    try testing.expectEqualDeep(before.retired[0..before.retired_len], r.retired[0..r.retired_len]);
+    try testing.expectEqual(before.current, r.current);
+    try testing.expectEqual(before.retire_prior_to, r.retire_prior_to);
+}
+
+/// The sequence number and Retire Prior To of 17 frames. The last one retires
+/// two IDs, the one in use first, when there is room for one more.
+const overflow = overflow: {
+    var frames: [retired_max + 1][2]u64 = undefined;
+    frames[0] = .{ 1, 1 };
+    var i: usize = 1;
+    while (i < frames.len) : (i += 2) {
+        frames[i] = .{ i + 1, i };
+        frames[i + 1] = .{ i + 2, i + 2 };
+    }
+    break :overflow frames;
+};
+
+test "a frame that retires more than there is room for changes nothing" {
+    for ([_]usize{ 2, 4, active_max }) |limit| {
+        var r: Remote = .init(numbered(0, 0).cid, limit);
+        for (overflow[0..retired_max]) |f| {
+            try r.onNewConnectionId(numbered(f[0], f[1]));
+            r.checkInvariants();
+        }
+        try testing.expectEqual(retired_max - 1, r.retired_len);
+        try testing.expectEqual(2, r.len);
+        const last = overflow[retired_max];
+        try expectRefused(&r, numbered(last[0], last[1]));
+        // The close still finds its way.
+        try testing.expect(r.destination().eql(numbered(retired_max - 1, 0).cid));
+    }
+}
+
+test "an ID that arrives after its retirement counts as well" {
+    var r: Remote = .init(numbered(0, 0).cid, active_max);
+    for (1..retired_max) |i| try r.onNewConnectionId(numbered(2 * i, 2 * i));
+    try testing.expectEqual(retired_max - 1, r.retired_len);
+    try r.onNewConnectionId(numbered(1, 0));
+    try testing.expectEqual(retired_max, r.retired_len);
+    // There is no room for another, but known ones may be repeated.
+    try expectRefused(&r, numbered(3, 0));
+    try r.onNewConnectionId(numbered(1, 0));
+    try r.onNewConnectionId(numbered(2 * (retired_max - 1), 0));
+    r.checkInvariants();
 }
 
 test "random issue and retirement keep the table consistent" {
     var prng: std.Random.DefaultPrng = .init(0xc1d);
     const random = prng.random();
+    // With room for retirements, and with almost none.
+    var refused: [2]usize = .{ 0, 0 };
     for (0..500) |_| {
         var r: Remote = .init(numbered(0, 0).cid, random.intRangeAtMost(usize, 2, active_max));
-        for (0..40) |_| {
-            const sequence = random.uintLessThan(u64, 24);
-            r.onNewConnectionId(numbered(sequence, random.uintAtMost(u64, sequence))) catch break;
-            try testing.expect(r.len >= 1 and r.len <= r.limit and r.current < r.len);
-            for (r.active[0..r.len], 0..) |a, i| {
-                try testing.expect(a.sequence >= r.retire_prior_to);
-                try testing.expect(!r.isRetired(a.sequence));
-                for (r.active[0..i]) |b| try testing.expect(a.sequence != b.sequence);
+        // Some peers never let a retirement finish.
+        const acked = random.uintAtMost(u8, 4);
+        for (0..80) |_| {
+            // Numbers rise with what came before, so that both limits are met.
+            const sequence = r.retire_prior_to -| 4 + random.uintLessThan(u64, 10);
+            const before = r;
+            if (r.onNewConnectionId(numbered(sequence, random.uintAtMost(u64, sequence)))) |_| {
+                r.checkInvariants();
+            } else |err| {
+                try expectSame(&before, &r);
+                // The first ID has no token to compare.
+                if (err == error.ProtocolViolation and sequence == 0) continue;
+                try testing.expectEqual(error.ConnectionIdLimitError, err);
+                refused[@intFromBool(r.retired_len + 2 > retired_max)] += 1;
             }
-            if (random.boolean() and r.retired_len > 0) r.onRetiredAcked(r.retired[0].sequence);
+            if (random.uintLessThan(u8, 4) < acked and r.retired_len > 0) r.onRetiredAcked(r.retired[0].sequence);
         }
     }
+    for (refused) |count| try testing.expect(count > 100);
 }
 
 test "a stateless reset is recognized by the ID in use only" {

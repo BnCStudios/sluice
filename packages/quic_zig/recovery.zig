@@ -2,17 +2,7 @@
 //!
 //! `Recovery(Meta)` remembers every packet that was sent and decides which ones
 //! arrived, which are lost, when to probe, and how much may be sent now. It
-//! does no I/O and reads no clock. `Meta` is what the connection needs to send
-//! the content of a packet again. Every entry comes back through the sink
-//! exactly once:
-//!
-//!     sink.acked(space, pn, meta)      the peer has it
-//!     sink.lost(space, pn, meta)       send its content again if still needed
-//!     sink.discarded(space, pn, meta)  the space is gone, forget it
-//!
-//! except packets that were not in flight (only ACK frames). Those may be
-//! forgotten without a call when nobody acknowledges them, so their `Meta`
-//! must not own anything. A sink must not call back into `Recovery`.
+//! does no I/O and reads no clock.
 
 const std = @import("std");
 const types = @import("types.zig");
@@ -110,6 +100,16 @@ pub const Allowance = struct {
     at: Instant,
 };
 
+/// `Meta` is what the connection needs to send the content of a packet again.
+/// Every entry comes back through the sink exactly once:
+///
+///     sink.acked(space, pn, meta)      the peer has it
+///     sink.lost(space, pn, meta)       send its content again if still needed
+///     sink.discarded(space, pn, meta)  the space is gone, forget it
+///
+/// except packets that were not in flight (only ACK frames). Those may be
+/// forgotten without a call when nobody acknowledges them, so their `Meta`
+/// must not own anything. A sink must not call back into `Recovery`.
 pub fn Recovery(comptime Meta: type) type {
     return struct {
         const Self = @This();
@@ -316,9 +316,15 @@ pub fn Recovery(comptime Meta: type) type {
             if (packet.ack_eliciting) {
                 s.ack_eliciting_packets += 1;
                 s.last_ack_eliciting_at = self.clock;
-                self.exempt_datagrams -|= 1;
             }
             self.timer_set_at = self.clock;
+        }
+
+        /// A datagram with an ack-eliciting packet has left. It uses up one
+        /// exemption, however many packets were in it, so call this once after
+        /// `onPacketSent` for each of them.
+        pub fn onElicitingDatagramSent(self: *Self) void {
+            self.exempt_datagrams -|= 1;
         }
 
         /// Processes an ACK frame. `ranges` start with the largest and must not
@@ -573,7 +579,14 @@ pub fn Recovery(comptime Meta: type) type {
                 return .{ .at = since +| duration, .space = if (self.handshake_keys) .handshake else .initial };
             }
             const s = &self.spaces[@backingInt(Space.application)];
-            if (s.ack_eliciting_packets == 0 or !self.handshake_confirmed) return null;
+            if (s.ack_eliciting_packets == 0) return null;
+            // The peer may be unable to read these packets for want of a
+            // handshake message that was lost and that a full window now holds
+            // back. Nothing else would ever end that, so probe the handshake.
+            if (!self.handshake_confirmed) return if (self.handshake_keys) .{
+                .at = s.last_ack_eliciting_at +| duration,
+                .space = .handshake,
+            } else null;
             return .{
                 .at = s.last_ack_eliciting_at +| duration +| self.backoff(self.options.max_ack_delay),
                 .space = .application,
@@ -585,6 +598,25 @@ pub fn Recovery(comptime Meta: type) type {
         pub fn deadline(self: *const Self) ?Instant {
             const timeout = self.earliestLossTime() orelse self.probeTimeout() orelse return null;
             return timeout.at;
+        }
+
+        pub const Unacked = struct {
+            queue: *const Queue,
+            index: usize = 0,
+
+            pub fn next(it: *Unacked) ?Packet {
+                while (it.index < it.queue.len) {
+                    const entry = it.queue.at(it.index);
+                    it.index += 1;
+                    if (!entry.acked) return entry.packet;
+                }
+                return null;
+            }
+        };
+
+        /// The packets that wait for an acknowledgment, oldest first.
+        pub fn unacked(self: *const Self, space: Space) Unacked {
+            return .{ .queue = &self.spaces[@backingInt(space)].queue };
         }
 
         /// Harmless before the deadline.

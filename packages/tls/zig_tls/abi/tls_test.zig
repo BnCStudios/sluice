@@ -3,6 +3,7 @@
 const std = @import("std");
 const c = @import("openssl_c");
 const zig_tls = @import("zig_tls");
+const backend = @import("backend.zig");
 const Context = @import("context.zig").Context;
 const Ssl = @import("ssl.zig").Ssl;
 
@@ -381,6 +382,25 @@ test "each refusal names the reason that libssl gives" {
     }
 }
 
+test "a ClientHello that would be too long is this side's error" {
+    const certificate = try Certificate.create(.{});
+    defer certificate.deinit();
+    defer dropSession();
+    for (versions) |version| {
+        var pair: Pair = try .init(certificate);
+        defer pair.deinit();
+        try pair.setVersion(version);
+        try pair.start(wide);
+        const protocols: [170 * 100]u8 = @splat(99);
+        try expectEqual(0, c.SSL_set_alpn_protos(pair.client, &protocols, protocols.len));
+        try expectEqual(-1, c.SSL_do_handshake(pair.client));
+        try expectEqual(c.SSL_ERROR_SSL, c.SSL_get_error(pair.client, -1));
+        try expectEqual(c.ERR_R_OVERFLOW, c.ERR_GET_REASON(c.ERR_peek_error()));
+        c.ERR_clear_error();
+        try expectEqual(c.SSL_R_TLSV1_ALERT_INTERNAL_ERROR, Pair.step(pair.server));
+    }
+}
+
 test "a client whose certificate does not suit the server stops" {
     const certificate = try Certificate.create(.{});
     defer certificate.deinit();
@@ -402,6 +422,8 @@ test "a client whose certificate does not suit the server stops" {
 test "only in TLS 1.2 do the client's groups decide on the server's certificate" {
     const certificate = try Certificate.create(.{});
     defer certificate.deinit();
+    // Our own key must be one that the backend signs with.
+    if (backend.zig) return error.SkipZigTest;
     const other = try Certificate.create(.{ .rsa = true });
     defer other.deinit();
     defer dropSession();
@@ -471,6 +493,8 @@ test "a retry uses the certificate and rules of the context switched to" {
 }
 
 test "key usage is judged where libssl judges it" {
+    // Only RSA certificates come without the right to sign.
+    if (backend.zig) return error.SkipZigTest;
     const certificate = try Certificate.create(.{});
     defer certificate.deinit();
     const sealed = try Certificate.create(.{ .rsa = true, .usage = "critical,keyEncipherment", .issuer = &certificate });
@@ -814,6 +838,7 @@ test "a resumed client judges the names it wants at the end" {
 }
 
 test "a retry after a switch to a certificate that does not suit the client fails" {
+    if (backend.zig) return error.SkipZigTest;
     const certificate = try Certificate.create(.{});
     defer certificate.deinit();
     const rsa = try Certificate.create(.{ .rsa = true });
@@ -837,5 +862,48 @@ test "a retry after a switch to a certificate that does not suit the client fail
         try expectEqual(if (held == null) c.SSL_R_NO_CERTIFICATE_SET else c.SSL_R_NO_COMMON_SIGNATURE_ALGORITHMS, out.server);
         try expectEqual(c.SSL_R_SSLV3_ALERT_HANDSHAKE_FAILURE, out.client);
         try expectEqual(null, c.SSL_get_peer_certificate(pair.client));
+    }
+}
+
+test "the Zig cryptography refuses RSA and P-521 keys of our own, with a reason" {
+    if (!backend.zig) return error.SkipZigTest;
+    const ctx = Context.create() orelse return error.Failed;
+    defer ctx.release();
+    const rsa = try Certificate.create(.{ .rsa = true });
+    defer rsa.deinit();
+    const ec = c.EC_KEY_new_by_curve_name(c.NID_secp521r1) orelse return error.Failed;
+    defer c.EC_KEY_free(ec);
+    const p521 = c.EVP_PKEY_new() orelse return error.Failed;
+    defer c.EVP_PKEY_free(p521);
+    try expect(c.EC_KEY_generate_key(ec) == 1 and c.EVP_PKEY_set1_EC_KEY(p521, ec) == 1);
+    c.ERR_clear_error();
+    for ([_]*c.EVP_PKEY{ rsa.key, p521 }) |key| {
+        try expectEqual(0, c.SSL_CTX_use_PrivateKey(ctx.handle(), key));
+        var text: [*c]const u8 = null;
+        var flags: c_int = 0;
+        const code = c.ERR_get_error_line_data(null, null, &text, &flags);
+        try expectEqual(c.SSL_R_UNKNOWN_CERTIFICATE_TYPE, c.ERR_GET_REASON(code));
+        try expect(std.mem.find(u8, std.mem.span(text), "-Dcrypto-backend=zig") != null);
+        try expectEqual(0, c.ERR_peek_error());
+        // Nothing is left that a handshake could sign with.
+        try expectEqual(null, c.SSL_CTX_get0_privatekey(ctx.handle()));
+    }
+}
+
+test "the Zig cryptography refuses an EC key without a curve" {
+    if (!backend.zig) return error.SkipZigTest;
+    const ctx = Context.create() orelse return error.Failed;
+    defer ctx.release();
+    for ([_]bool{ false, true }) |wrapped| {
+        const key = c.EVP_PKEY_new() orelse return error.Failed;
+        defer c.EVP_PKEY_free(key);
+        if (wrapped) {
+            const ec = c.EC_KEY_new() orelse return error.Failed;
+            defer c.EC_KEY_free(ec);
+            try expectEqual(1, c.EVP_PKEY_set1_EC_KEY(key, ec));
+        } else try expectEqual(1, c.EVP_PKEY_set_type(key, c.EVP_PKEY_EC));
+        try expectEqual(0, c.SSL_CTX_use_PrivateKey(ctx.handle(), key));
+        try expectEqual(c.SSL_R_UNKNOWN_CERTIFICATE_TYPE, c.ERR_GET_REASON(c.ERR_get_error()));
+        try expectEqual(0, c.ERR_peek_error());
     }
 }

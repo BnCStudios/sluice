@@ -1015,7 +1015,7 @@ pub fn requestHttp1(
     resp_buf: []u8,
 ) !ClientResponse {
     if (opts.abort_reach) |reach| reach.* = .before_request_write;
-    if (opts.enforce_ssrf and isSsrfBlockedWithPolicy(.{ .v4 = addr.ip_v4 }, opts.ssrf_policy)) {
+    if (opts.enforce_ssrf and isSsrfBlockedWithPolicy(.fromAddress(addr), opts.ssrf_policy)) {
         return error.SsrfBlocked;
     }
     var budget = TransferBudget.init(io, opts);

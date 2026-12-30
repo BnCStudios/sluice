@@ -6,19 +6,7 @@
 //! the Ed25519 verifier the audited source already contains. ECDH multiplies
 //! by its secret scalar in constant time.
 //!
-//! The edits also add application protocol negotiation, HelloRetryRequest,
-//! ECDHE-ECDSA suites for TLS 1.2, a minimum version and public key pins. The
-//! message formats and rules for these are in `client_handshake.zig`; the
-//! edits connect them to the audited handshake.
-//!
-//! After a TLS 1.3 handshake, a server's request for new sending keys is
-//! answered by the writer, ahead of its next record. The stock source changes
-//! the keys without telling the server. The client also announces new keys on
-//! its own after 2^24 records. TLS 1.2 has no such message, so a connection
-//! that sends more must be replaced by its owner.
-//!
-//! A TLS 1.3 server may split its messages after the handshake across records,
-//! which the stock source refuses.
+//! `edits` lists every change to the audited source.
 
 const std = @import("std");
 
@@ -34,6 +22,19 @@ const audited = [_]struct { sha256: []const u8, zig_versions: []const u8 }{
 
 const Edit = struct { find: []const u8, replace: []const u8 };
 
+/// Besides the checks named at the top of this file, the edits add application
+/// protocol negotiation, HelloRetryRequest, ECDHE-ECDSA suites for TLS 1.2, a
+/// minimum version and public key pins. The message formats and rules for these
+/// are in `client_handshake.zig`; the edits connect them to the audited handshake.
+///
+/// After a TLS 1.3 handshake, a server's request for new sending keys is
+/// answered by the writer, ahead of its next record. The stock source changes
+/// the keys without telling the server. The client also announces new keys on
+/// its own after 2^24 records. TLS 1.2 has no such message, so a connection
+/// that sends more must be replaced by its owner.
+///
+/// A TLS 1.3 server may split its messages after the handshake across records,
+/// which the stock source refuses.
 const edits = [_]Edit{
     .{
         .find = "const std = @import(\"../../std.zig\");",

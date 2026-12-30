@@ -6,16 +6,7 @@
 //! Every error of `readPacket` and `writePacket` ends the connection. The next
 //! `writePacket` then returns the CONNECTION_CLOSE packet for it.
 //!
-//! What it leaves out:
-//!  - Migration. The path of the handshake is the only one. Packets from
-//!    another path are dropped, which RFC 9000 Section 9 allows because the
-//!    transport parameters say disable_active_migration. PATH_CHALLENGE is
-//!    answered, and a server's preferred address is not used.
-//!  - 0-RTT. Its packets are dropped, and its secrets are ignored.
-//!  - Discovery of a larger path MTU. `Config.max_datagram_size` is fixed.
-//!  - Packets that overtake the handshake messages with their keys are dropped
-//!    and not kept, so the peer sends them again.
-//!  - NEW_TOKEN frames are neither sent nor remembered.
+//! `Connection` lists what is left out.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -57,6 +48,9 @@ const ms = std.time.ns_per_ms;
 const records_per_packet = 32;
 /// CRYPTO data that may wait to be sent or acknowledged at each level.
 pub const crypto_send_max = 256 * 1024;
+/// RFC 9002 Section 6.2.3 wants a limit.
+const early_resends_max = 5;
+const early_resend_gap = 100 * ms;
 /// ACK ranges of one frame that count. The rest is as if it were not there.
 const ack_ranges_max = 256;
 /// PATH_CHALLENGE frames that wait for their answer. More are not answered.
@@ -319,6 +313,16 @@ const SpaceState = struct {
 
 const StreamKinds = std.EnumArray(Directionality, u64);
 
+/// What it leaves out:
+///  - Migration. The path of the handshake is the only one. Packets from
+///    another path are dropped, which RFC 9000 Section 9 allows because the
+///    transport parameters say disable_active_migration. PATH_CHALLENGE is
+///    answered, and a server's preferred address is not used.
+///  - 0-RTT. Its packets are dropped, and its secrets are ignored.
+///  - Discovery of a larger path MTU. `Config.max_datagram_size` is fixed.
+///  - Packets that overtake the handshake messages with their keys are dropped
+///    and not kept, so the peer sends them again.
+///  - NEW_TOKEN frames are neither sent nor remembered.
 pub const Connection = struct {
     gpa: Allocator,
     role: Role,
@@ -334,6 +338,9 @@ pub const Connection = struct {
     recovery: Recovery,
     amplification: Amplification,
     amplification_limited: bool = false,
+    /// How often a server may still answer a probe of the client before its own
+    /// probe timeout.
+    early_resends: u8 = early_resends_max,
     records: Records = .{},
     /// A call is running that callbacks must not make.
     busy: bool = false,
@@ -768,7 +775,7 @@ pub const Connection = struct {
             while (i != no_record) {
                 const record = sink.c.records.take(i);
                 i = record.next;
-                sink.c.onRecordLost(s, record.content);
+                _ = sink.c.onRecordLost(s, record.content);
             }
         }
 
@@ -804,46 +811,62 @@ pub const Connection = struct {
             },
             .retire_connection_id => |sequence| c.remote.onRetiredAcked(sequence),
             .handshake_done => c.handshake_done = .acknowledged,
-            .max_data, .max_stream_data, .max_streams, .data_blocked, .stream_data_blocked, .streams_blocked => {},
+            .max_data => |max| c.in_credit.onAcked(max),
+            .max_stream_data => |r| if (c.streams.get(r.id)) |st| st.credit.onAcked(r.max),
+            .max_streams => |r| c.max_remote.getPtr(r.kind).onAcked(r.max),
+            .data_blocked, .stream_data_blocked, .streams_blocked => {},
         }
     }
 
-    fn onRecordLost(c: *Connection, s: Space, content: Record.Content) void {
+    /// Returns whether something waits to be sent that did not before.
+    fn onRecordLost(c: *Connection, s: Space, content: Record.Content) bool {
         switch (content) {
-            .crypto => |r| c.space(s).crypto_out.onLost(r.offset, r.len),
+            .crypto => |r| return c.space(s).crypto_out.onLost(r.offset, r.len),
             .stream => |r| if (c.streams.get(r.id)) |st| {
-                st.onLost(r.offset, r.len, r.fin);
+                const queued = st.onLost(r.offset, r.len, r.fin);
                 c.noteWork(st);
+                return queued;
             },
             .reset_stream => |id| if (c.streams.get(id)) |st| {
-                if (st.reset.delivery == .sent) st.reset.delivery = .waiting;
+                const queued = st.reset.delivery == .sent;
+                if (queued) st.reset.delivery = .waiting;
                 c.noteWork(st);
+                return queued;
             },
             .stop_sending => |id| if (c.streams.get(id)) |st| {
                 // The peer has answered if the end of the stream is known.
-                if (st.stop.delivery == .sent and st.receiving == .stopped) st.stop.delivery = .waiting;
+                const queued = st.stop.delivery == .sent and st.receiving == .stopped;
+                if (queued) st.stop.delivery = .waiting;
                 c.noteWork(st);
+                return queued;
             },
-            .max_data => |max| c.in_credit.onLost(max),
+            .max_data => |max| return c.in_credit.onLost(max),
             .max_stream_data => |r| if (c.streams.get(r.id)) |st| {
-                st.credit.onLost(r.max);
+                const queued = st.credit.onLost(r.max);
                 c.noteWork(st);
+                return queued and st.receiving == .open and st.extent.final == null;
             },
-            .max_streams => |r| c.max_remote.getPtr(r.kind).onLost(r.max),
-            .data_blocked => |max| c.out_blocked.onLost(max, c.out_max),
+            .max_streams => |r| return c.max_remote.getPtr(r.kind).onLost(r.max),
+            .data_blocked => |max| return c.out_blocked.onLost(max, c.out_max),
             .stream_data_blocked => |r| if (c.streams.get(r.id)) |st| {
-                if (st.sending == .open) st.blocked.onLost(r.max, st.out_max);
+                const queued = st.sending == .open and st.blocked.onLost(r.max, st.out_max);
                 c.noteWork(st);
+                return queued;
             },
-            .streams_blocked => |r| c.streams_blocked.getPtr(r.kind).onLost(r.max, c.max_local.get(r.kind)),
+            .streams_blocked => |r| return c.streams_blocked.getPtr(r.kind).onLost(r.max, c.max_local.get(r.kind)),
             .new_connection_id => |sequence| if (c.local.find(sequence)) |entry| {
-                if (entry.delivery == .sent) entry.delivery = .waiting;
+                const queued = entry.delivery == .sent;
+                if (queued) entry.delivery = .waiting;
+                return queued;
             },
-            .retire_connection_id => |sequence| c.remote.onRetiredLost(sequence),
-            .handshake_done => if (c.handshake_done == .sent) {
-                c.handshake_done = .waiting;
+            .retire_connection_id => |sequence| return c.remote.onRetiredLost(sequence),
+            .handshake_done => {
+                const queued = c.handshake_done == .sent;
+                if (queued) c.handshake_done = .waiting;
+                return queued;
             },
         }
+        return false;
     }
 
     /// Remembers the first error of a callback that ran where it cannot be
@@ -867,23 +890,31 @@ pub const Connection = struct {
                 c.space(s).probes = 2;
                 // The other spaces use the opportunity (RFC 9002 Section 6.2.4).
                 for (&c.spaces) |*other| other.crypto_out.probe(crypto_send_max);
-                if (s == .application) c.probeStreams();
+                c.requeueUnacked();
             },
         }
     }
 
-    /// Queues the oldest data of one stream again.
-    fn probeStreams(c: *Connection) void {
-        var it = c.streams.valueIterator();
-        while (it.next()) |entry| {
-            const st = entry.*;
-            if (st.sending != .open and st.sending != .finished) continue;
-            if (!st.out.isInFlight() and st.fin != .sent) continue;
-            const base = st.out.base;
-            st.out.probe(2 * packet.initial_datagram_min);
-            if (st.out.sent - base <= 2 * packet.initial_datagram_min and st.fin == .sent) st.fin = .waiting;
-            c.noteWork(st);
-            return;
+    /// Queues again what the oldest unacknowledged 1-RTT packets carried, two
+    /// datagrams of them, for a probe (RFC 9002 Section 6.2.4). The packets stay
+    /// in flight, so an acknowledgment of either copy settles the data. The
+    /// other spaces carry only CRYPTO, which a probe queues by itself. A call
+    /// looks at each packet that loss recovery holds once at most.
+    fn requeueUnacked(c: *Connection) void {
+        var left: usize = 2 * @as(usize, c.max_datagram_size);
+        var packets = c.recovery.unacked(.application);
+        while (packets.next()) |sent| {
+            var i = sent.meta.records;
+            var queued = false;
+            while (i != no_record) {
+                const record = c.records.items.items[i];
+                i = record.next;
+                if (c.onRecordLost(.application, record.content)) queued = true;
+            }
+            // A packet of obsolete or acknowledged data takes none of the probe.
+            if (!queued) continue;
+            left -|= sent.size;
+            if (left == 0) return;
         }
     }
 
@@ -1159,6 +1190,7 @@ pub const Connection = struct {
         }
         c.touch();
 
+        const crypto_before = c.space(s).crypto_in.offset;
         const sender = c.role.other();
         var it: frame.Iterator = try .init(opened.payload, p.type, sender);
         var eliciting = false;
@@ -1176,6 +1208,7 @@ pub const Connection = struct {
             };
             if (c.phase != .open) return true;
         }
+        if (initial and c.role == .server and eliciting and c.space(s).crypto_in.offset == crypto_before) c.resendEarly();
         const delay = if (s == .application) c.params.max_ack_delay * ms else 0;
         if (keep) received.onPacket(opened.pn, c.now, eliciting, ecn, delay);
         if (c.confirmed) {
@@ -1270,6 +1303,20 @@ pub const Connection = struct {
             try c.feedTls(level, more);
             in.consume(c.gpa, more.len);
         }
+    }
+
+    /// The client probes although the server has all that it sent: it misses the
+    /// answer. Without a round trip estimate the probe timeout is a second and
+    /// doubles, so the answer goes out again now (RFC 9002 Section 6.2.3).
+    fn resendEarly(c: *Connection) void {
+        const out = &c.space(.initial).crypto_out;
+        // Nothing is missing, or it is about to be sent anyway.
+        if (c.early_resends == 0 or !out.isInFlight() or out.next() != null) return;
+        // The probe may have crossed the last answer.
+        const sent_at = c.recovery.spaces[@backingInt(Space.initial)].last_ack_eliciting_at;
+        if (c.now -| sent_at < early_resend_gap) return;
+        c.early_resends -= 1;
+        for ([_]Space{ .initial, .handshake }) |s| c.space(s).crypto_out.probe(crypto_send_max);
     }
 
     fn feedTls(c: *Connection, level: Level, bytes: []const u8) FatalError!void {
@@ -1563,6 +1610,7 @@ pub const Connection = struct {
         var last: ?Packet = null;
         var pos: usize = 0;
         var pad = false;
+        var eliciting = false;
         for ([_]Space{ .initial, .handshake, .application }) |s| {
             if (!c.canWrite(s) or limit < pos + packet_min) continue;
             const state_of = c.space(s);
@@ -1582,6 +1630,7 @@ pub const Connection = struct {
             if (s == .initial and p.ack_eliciting) expand = true;
             if (last) |*previous| try c.finish(previous, out, 0);
             pad = pad or expand;
+            eliciting = eliciting or p.ack_eliciting;
             pos = p.end();
             last = p;
         }
@@ -1592,6 +1641,7 @@ pub const Connection = struct {
         try c.finish(p, out, if (pad) @min(limit, packet.initial_datagram_min) else 0);
         const len = p.end();
         c.amplification.onDatagramSent(len);
+        if (eliciting) c.recovery.onElicitingDatagramSent();
         // The keys were needed up to this packet (RFC 9001 Section 4.9.1).
         if (c.role == .client and c.space(.handshake).next_pn > 0) c.discard(.initial);
         try c.updateAmplification();
@@ -1644,7 +1694,9 @@ pub const Connection = struct {
                 if (!p.ack_eliciting) {
                     // The second datagram repeats the first.
                     s.crypto_out.probe(crypto_send_max);
+                    if (p.space == .application) c.requeueUnacked();
                     c.fillCrypto(p);
+                    if (p.space == .application) c.fillApplication(p, request, expand);
                 }
                 if (!p.ack_eliciting) _ = p.add(c, .ping, null);
                 if (p.ack_eliciting) s.probes -= 1;

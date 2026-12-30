@@ -1473,51 +1473,143 @@ test "a session goes along as long as the whole hello fits, and is left out afte
     }
 }
 
-test "a cookie that leaves no room pushes out the session" {
+/// Lets a server that never asks for a cookie finish a retry with one: its
+/// client's second hello is noted, then loses the cookie. That server checks
+/// the rest of it against the first hello.
+const CookieStripper = struct {
+    client: *Connection,
+    hellos: Hellos = .{},
+    strip: Script = .{ .kind = .client_hello, .skip = 1, .edit = remove(.cookie) },
+
+    fn tamper(s: *CookieStripper) @import("handshake.zig").Tamper {
+        return .{ .ptr = s, .rewriteFn = rewrite };
+    }
+
+    fn rewrite(ptr: *anyopaque, original: []const u8, out: *@import("codec.zig").Writer) Error!void {
+        const s: *CookieStripper = @ptrCast(@alignCast(ptr));
+        var noted = @import("codec.zig").Writer.init(gpa);
+        defer noted.deinit();
+        try Hellos.record(&s.hellos, original, &noted);
+        const start = out.written().len;
+        try s.strip.tamper(false).rewriteFn(&s.strip, original, out);
+        if (original[0] != @backingInt(types.HandshakeType.client_hello) or s.strip.hits != 2) return;
+        const hs = s.client.hs.?;
+        if (hs.offer) |session| @import("client.zig").signBinder(hs, session, out.written()[start..]);
+    }
+};
+
+test "a retry repeats the offered session, or fails here if the hello gets too long" {
     const id = try Identity.create(.ed25519, "server");
     defer id.destroy();
     const most = types.limits.handshake_message_max;
-    for (both_versions) |version| for ([_]usize{ 512, 513, 4000 }) |cookie_length| {
+    // What the first hello keeps free: a cookie, and P-256 instead of X25519.
+    const reserve = 6 + 512 + 33;
+    const Shape = struct { full: bool, cookie: usize, fits: bool };
+    for (both_versions) |version| for ([_]Shape{
+        .{ .full = true, .cookie = 512, .fits = true },
+        .{ .full = true, .cookie = 513, .fits = false },
+        .{ .full = true, .cookie = 4000, .fits = false },
+        .{ .full = false, .cookie = 4000, .fits = true },
+    }) |shape| {
+        errdefer std.debug.print("{t} {any}\n", .{ version, shape });
         const p = try Pair.create(id);
         defer p.destroy();
         p.setVersion(version);
         var owned = try (try p.obtainSession()).clone(gpa);
         defer owned.free(gpa);
+        Padded.inner = p.server_config.hooks.openTicketFn;
+        p.server_config.hooks.openTicketFn = Padded.open;
         var session = owned;
         var buffer: [most]u8 = undefined;
         p.client_config.session = &session;
         p.client_config.max_version = .tls1_3;
+        p.client_config.groups = &.{ .x25519, .secp256r1 };
+        p.client_config.key_share_groups = &.{.x25519};
+        p.server_config.max_version = .tls1_3;
+        p.server_config.groups = &.{.secp256r1};
+
+        var stripper: CookieStripper = .{ .client = &p.client };
+        const client_tamper = stripper.tamper();
+        // The first run measures.
+        var size: usize = 1000;
+        Padded.resize(&session, &buffer, owned.ticket, size);
+        try p.start();
+        p.client.tamper = &client_tamper;
+        _ = try p.client.handshake();
+        if (shape.full) size += most - reserve - stripper.hellos.sizes[0];
+        Padded.resize(&session, &buffer, owned.ticket, size);
+
+        var cookie: [2 + 4000]u8 = @splat('c');
+        std.mem.writeInt(u16, cookie[0..2], @intCast(shape.cookie), .big);
+        var ask: Script = .{ .kind = .server_hello, .edit = set(.cookie, cookie[0 .. 2 + shape.cookie]) };
+        const server_tamper = ask.tamper(false);
+        stripper = .{ .client = &p.client };
+        try p.start();
+        p.client.tamper = &client_tamper;
+        p.server.tamper = &server_tamper;
+        const out = p.run();
+        const hellos = &stripper.hellos;
+        try expect(hellos.offered[0]);
+        if (shape.fits) {
+            try expectEqual(@as(?Error, null), out.client);
+            try expectEqual(@as(?Error, null), out.server);
+            try expect(p.client.info().handshake_complete and p.server.info().handshake_complete);
+            try expect(p.server.info().used_hello_retry_request);
+            try expectEqual(version == .tls1_3, p.client.info().resumed);
+            try expectEqual(version == .tls1_3, p.server.info().resumed);
+            try expectEqual(@as(usize, 2), hellos.count);
+            try expect(hellos.offered[1]);
+            if (shape.full) try expectEqual(@as(usize, most), hellos.sizes[1]);
+        } else {
+            try expectEqual(@as(?Error, error.ClientHelloTooLong), out.client);
+            try expectEqual(@as(?Error, error.PeerAlert), out.server);
+            try expectEqual(Alert.internal_error, p.server.info().alert_received.?);
+            try expectEqual(@as(usize, 1), hellos.count);
+        }
+    };
+}
+
+/// A list of protocol names that is exactly `size` bytes long.
+fn protocolNames(buffer: []u8, size: usize) []const u8 {
+    @memset(buffer[0..size], 'n');
+    var at: usize = 0;
+    while (at < size) {
+        // A name takes two bytes at least, so never leave a single one.
+        const entry = if (size - at == 101) 101 else @min(size - at, 100);
+        buffer[at] = @intCast(entry - 1);
+        at += entry;
+    }
+    return buffer[0..size];
+}
+
+test "a hello without a session has the same limit" {
+    const id = try Identity.create(.ed25519, "server");
+    defer id.destroy();
+    const most = types.limits.handshake_message_max;
+    for (both_versions) |version| for ([_]usize{ 0, 1 }) |extra| {
+        const p = try Pair.create(id);
+        defer p.destroy();
+        p.setVersion(version);
+        var buffer: [most]u8 = undefined;
+        p.client_config.alpn = protocolNames(&buffer, 1000);
         var hellos: Hellos = .{};
         const tamper = hellos.tamper();
-        // The first run measures, the second has a ticket that just fits.
-        var size: usize = 1000;
-        for (0..2) |_| {
-            Padded.resize(&session, &buffer, owned.ticket, size);
-            hellos = .{};
-            try p.start();
-            p.client.tamper = &tamper;
-            _ = try p.client.handshake();
-            size += most - 518 - hellos.sizes[0];
+        try p.start();
+        p.client.tamper = &tamper;
+        _ = try p.client.handshake();
+        p.client_config.alpn = protocolNames(&buffer, 1000 + most - hellos.sizes[0] + extra);
+        hellos = .{};
+        try p.start();
+        p.client.tamper = &tamper;
+        const out = p.run();
+        if (extra == 0) {
+            try expectEqual(@as(?Error, null), out.client);
+            try expect(p.server.info().handshake_complete);
+            try expectEqual(@as(usize, most), hellos.sizes[0]);
+        } else {
+            try expectEqual(@as(?Error, error.ClientHelloTooLong), out.client);
+            try expectEqual(@as(usize, 0), hellos.count);
         }
-        try expect(hellos.offered[0]);
-        p.client.outputConsume(p.client.output().len);
-
-        var retry: std.ArrayList(u8) = .empty;
-        defer retry.deinit(gpa);
-        const extensions = 6 + 6 + cookie_length;
-        try retry.appendSlice(gpa, "\x02\x00\x00\x00\x03\x03" ++ messages.hello_retry_random ++ "\x20");
-        try retry.appendSlice(gpa, &p.client.hs.?.session_id_bytes);
-        try retry.appendSlice(gpa, "\x13\x01\x00");
-        for ([_]usize{ extensions, 0x2b, 2, 0x0304, 0x2c, cookie_length + 2, cookie_length }) |value| {
-            try retry.appendSlice(gpa, &.{ @intCast(value >> 8), @truncate(value) });
-        }
-        try retry.appendNTimes(gpa, 'c', cookie_length);
-        std.mem.writeInt(u24, retry.items[1..4], @intCast(retry.items.len - 4), .big);
-        try p.server.queueRecord(.handshake, retry.items);
-        while (p.move(&p.server, &p.client)) _ = try p.client.handshake();
-        try expectEqual(@as(usize, 2), hellos.count);
-        try expect(hellos.sizes[1] <= most);
-        try expectEqual(cookie_length == 512, hellos.offered[1]);
     };
 }
 

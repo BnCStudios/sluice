@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
+const core_io = @import("core_io");
 const tls = @import("tls");
 
 pub const pool_capacity_max: u32 = 1024;
@@ -11,6 +12,12 @@ pub const happy_eyeballs_delay_ms: u32 = 250;
 pub const IpAddr = union(enum) {
     v4: [4]u8,
     v6: [16]u8,
+
+    /// The address a connect to `addr` dials. `ip_v4` is only a compatibility
+    /// projection when `ip_v6` is set, so it must not decide the SSRF check.
+    pub fn fromAddress(addr: core_io.Address) IpAddr {
+        return if (addr.ip_v6) |bytes| .{ .v6 = bytes } else .{ .v4 = addr.ip_v4 };
+    }
 };
 
 pub const Endpoint = struct {

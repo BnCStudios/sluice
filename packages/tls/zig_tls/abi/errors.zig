@@ -70,6 +70,8 @@ pub fn reasonFor(err: Error, received: ?Alert) c_int {
         => c.SSL_R_CERTIFICATE_VERIFY_FAILED,
         error.IllegalParameter => c.SSL_R_DECODE_ERROR,
         error.MessageTooLong => c.SSL_R_EXCESSIVE_MESSAGE_SIZE,
+        // Not the reason for a message of the peer's that is too long.
+        error.ClientHelloTooLong => c.ERR_R_OVERFLOW,
         error.DecodeError => c.SSL_R_DECODE_ERROR,
         error.DecryptError => c.SSL_R_BAD_SIGNATURE,
         error.ProtocolVersion => c.SSL_R_UNSUPPORTED_PROTOCOL,

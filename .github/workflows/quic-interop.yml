@@ -1,0 +1,116 @@
+# The Zig QUIC engine in the QUIC Interop Runner, on either TLS backend, against
+# itself, ngtcp2 and quic-go in both roles. It needs images from outside, so it
+# is not a check that a merge waits for.
+name: QUIC interop
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "17 4 * * 1"
+  pull_request:
+    paths:
+      - packages/quic_zig/**
+      - packages/tls/**
+      - packages/http-wire/**
+      - vendor/aws-lc/**
+      - build.zig
+      - build.zig.zon
+      - .github/workflows/quic-interop.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: quic-interop-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  image:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        tls: [aws-lc, zig]
+    name: image (${{ matrix.tls }})
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Zig 0.17.1
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+
+      - name: Build the endpoint image
+        run: |
+          zig build quic-interop -Dprofile=full -Dquic-backend=zig -Dtls-backend=${{ matrix.tls }} -Doptimize=ReleaseSafe -Dtarget=x86_64-linux-musl
+          mkdir image
+          cp zig-out/bin/quic-interop packages/quic_zig/interop/run_endpoint.sh image/
+          docker build -t sluice-quic-interop -f packages/quic_zig/interop/Dockerfile image
+          docker save sluice-quic-interop | gzip > image.tar.gz
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: image-${{ matrix.tls }}
+          path: image.tar.gz
+
+  run:
+    needs: image
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        tls: [aws-lc, zig]
+        pair:
+          - { server: sluice, client: sluice }
+          - { server: sluice, client: ngtcp2 }
+          - { server: ngtcp2, client: sluice }
+          - { server: sluice, client: quic-go }
+          - { server: quic-go, client: sluice }
+    name: ${{ matrix.pair.client }} to ${{ matrix.pair.server }} (${{ matrix.tls }})
+    steps:
+      - name: Checkout the runner
+        uses: actions/checkout@v4
+        with:
+          repository: quic-interop/quic-interop-runner
+          ref: 1458e18e271c55dae8acc972ee54714296b60c8f
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: image-${{ matrix.tls }}
+
+      - name: Install the runner
+        run: |
+          sudo modprobe ip6table_filter
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends tshark
+          pip install -r requirements.txt
+          docker load --input image.tar.gz
+          jq '. + {sluice: {image: "sluice-quic-interop", url: "https://example.invalid", role: "both"}}' implementations_quic.json > all.json
+          mv all.json implementations_quic.json
+
+      - name: Run the tests
+        env:
+          CRON: "true"
+        run: |
+          set -o pipefail
+          tests=handshake,transfer,longrtt,chacha20,multiplexing,retry,http3,blackhole,keyupdate,amplificationlimit,handshakeloss,transferloss,handshakecorruption,transfercorruption,ipv6
+          python run.py --server ${{ matrix.pair.server }} --client ${{ matrix.pair.client }} --log-dir logs --json result.json --markdown -t "$tests" | tee output.txt
+          # The runner also succeeds if it skips tests as unsupported.
+          jq -e --arg tests "$tests" '
+            ([.results[][] | select(.result == "succeeded") | .name] | sort) == ($tests | split(",") | sort)' result.json
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ${{ matrix.pair.client }}-to-${{ matrix.pair.server }}-${{ matrix.tls }}
+          path: |
+            result.json
+            output.txt
+            logs

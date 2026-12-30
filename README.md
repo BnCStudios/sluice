@@ -21,6 +21,31 @@ All C dependencies (AWS-LC, `ngtcp2`) are marked `.lazy = true` in `build.zig.zo
 
 QUIC requires TLS and works independently of HTTP/2. Add `-Dquic=true` to the `tls` or `h2` profile. The server opens UDP for HTTP/3 only when `--h3-max` is positive or `--h3-once` is set. An unavailable UDP port fails startup before readiness. The one-shot HTTP/3 client returns `error.H3ResponseTooLarge` above 256 bytes. Use `http_wire.quic_h3.h3GetInto` with caller-owned storage for larger responses. `h3GetStatus` consumes the entire response without storing its body. The client's `timeout_ms` covers the handshake and the complete response.
 
+`-Dquic-backend=zig` replaces `ngtcp2` with the QUIC v1 engine in `packages/quic_zig`, which is written in Zig and calls AWS-LC for packet protection. It is **experimental**, and `ngtcp2` stays the default. HTTP/3 code does not change: the engine exports the part of the `ngtcp2` API that `packages/http-wire` uses, and `ngtcp2` is neither fetched nor linked. It works with either `-Dtls-backend`. Differences from `ngtcp2`:
+
+- It sends no datagram above 1200 bytes, since it does not look for a larger path MTU. Large transfers need about a sixth more packets.
+- It has no connection migration, no 0-RTT, no `NEW_TOKEN` and no QUIC v2, and does not mark the packets it sends for ECN. Sluice uses none of these with `ngtcp2` either: on both backends a client whose address or port changes has to connect again.
+
+Goodput of a 10 MB download with `-Dquic-backend` set to `zig` or `ngtcp2`, over the simulated networks of `packages/quic_zig/interop/goodput.zig`, as the median of 21 seeds in Mbit/s. Measured on a Xeon X5570, which has no AES instructions, with `-Doptimize=ReleaseSafe`. Time in the simulation is virtual, so these figures do not depend on the processor, and ReleaseFast gives the same ones.
+
+| Network | `zig` | `ngtcp2` | `ngtcp2`, 1200-byte datagrams |
+| --- | --- | --- | --- |
+| 10 Mbit/s, 30 ms | 9.58 | 9.62 | 9.57 |
+| 50 Mbit/s, 100 ms | 29.98 | 33.50 | 33.49 |
+| 50 Mbit/s, 100 ms, short queue | 29.14 | 33.54 | 33.44 |
+| 50 Mbit/s, 30 ms, 0.1 % loss | 21.19 | 25.17 | 24.57 |
+| 50 Mbit/s, 30 ms, 1 % loss | 3.91 | 5.18 | 4.26 |
+| 10 Mbit/s, 1500 ms | 3.37 | 3.60 | 3.57 |
+
+```sh
+zig build quic-interop -Dprofile=full -Dquic-backend=zig -Dtls-backend=aws-lc -Doptimize=ReleaseSafe
+zig-out/bin/quic-goodput 21   # `21 small` keeps every datagram to 1200 bytes
+```
+
+Where a queue overflows, `zig` is behind because it tracks at most 64 separate runs of received stream data and 32 of acknowledged or lost data, and sends again what does not fit. With both limits raised to 2048 it reached 33.60 Mbit/s on the 100 ms path. At 1 % loss most of the gap is the datagram size. One run of the whole program, median of 5, took 27.8 s of processor time on `zig` and 26.7 s on `ngtcp2` in ReleaseSafe, and 27.9 s and 25.7 s in ReleaseFast; the `zig` engine itself is built as ReleaseSafe in both.
+
+`zig build quic-sim -Dprofile=core -- --scenario chaos --seed 7` replays loss recovery over a simulated network with loss, reordering, duplicates, damage and outages; `--connections` does it with two complete connections. The same seed gives the same digest in every build mode. `zig build quic-interop -Dprofile=full -Dquic-backend=zig` builds a Linux server and client for HTTP/3 and `hq-interop`, which `packages/quic_zig/interop/interop.py` runs against `ngtcp2` and `aioquic`, and the `QUIC interop` workflow runs in the [QUIC Interop Runner](https://github.com/quic-interop/quic-interop-runner) against `ngtcp2` and `quic-go`.
+
 ```zig
 // Example: consume sluice with TLS, HTTP/2 and HTTP/3 in build.zig
 const sluice_dep = b.dependency("sluice", .{
@@ -403,14 +428,19 @@ After the TLS handshake, each HTTP/1 exchange has a 30-second deadline and a fiv
 
 | Value | Handshake and records | Keys, certificates and ciphers |
 | --- | --- | --- |
-| `aws-lc` (default) | AWS-LC's `libssl` | AWS-LC's `libcrypto` |
-| `zig` (experimental) | [`packages/tls/zig_tls`](packages/tls/zig_tls), in Zig | AWS-LC's `libcrypto`, with Zig's standard library for hashes and the P-256 and P-384 key exchange |
+| `zig` (default) | [`packages/tls/zig_tls`](packages/tls/zig_tls), in Zig | AWS-LC's `libcrypto`, with Zig's standard library for hashes and the P-256 and P-384 key exchange |
+| `aws-lc` (fallback) | AWS-LC's `libssl` | AWS-LC's `libcrypto` |
 
 Both serve the same OpenSSL-compatible C interface, so no code changes with the
-choice. A consumer passes `.@"tls-backend" = .zig` next to `.profile`. The way
-back to `libssl` is a build with `-Dtls-backend=aws-lc`; nothing on disk depends
-on the engine. A ticket from one engine means a full handshake with the other,
-and so does every ticket after a restart.
+choice. To roll back to `libssl`, build with `-Dtls-backend=aws-lc`; a consumer
+passes `.@"tls-backend" = .@"aws-lc"` next to `.profile`. Nothing on disk
+depends on the engine. A ticket from one engine means a full handshake with the
+other, and so does every ticket after a restart.
+
+> **Upgrading:** the default used to be `aws-lc`. Handshakes cost more with
+> `zig`: on the Xeon below, about 9% fewer full and 11% fewer resumed TLS 1.3
+> handshakes per second, with bulk throughput about equal. The largest gap is
+> resuming TLS 1.2 with AES-256-GCM: 27 to 31% fewer per second on an EPYC 9V74.
 
 The Zig engine differs from `libssl` on purpose in these points:
 
@@ -427,6 +457,12 @@ The Zig engine differs from `libssl` on purpose in these points:
   between them. `libssl` has no limit.
 - It refuses a message that is too long or not due when its header arrives,
   where `libssl` waits for the body, and some alerts and error reasons differ.
+- As a client it never sends a ClientHello above 16 KiB. It leaves out a
+  session that would not fit together with a 512-byte HelloRetryRequest cookie,
+  which costs a full handshake. A hello that is still too long, including a
+  second one that has no room for the server's cookie, ends the connection with
+  `ClientHelloTooLong`: the alert is `internal_error`, and C callers read the
+  reason as overflow.
 
 On one core of a Xeon X5670 with an ECDSA P-256 certificate and
 AES-128-GCM, client and server together, medians of seven runs
@@ -443,6 +479,114 @@ AES-128-GCM, client and server together, medians of seven runs
 [`oracle.json`](packages/tls/zig_tls/harness/oracle.json) lists every difference
 that the comparison of the two finds, and the `bogo-*.txt` files next to it those
 from AWS-LC's own protocol tests, each with a reason.
+
+### Cryptography in Zig
+
+`-Dcrypto-backend=zig` takes the ciphers, key exchange, signatures and random
+numbers of the Zig TLS and QUIC engines from
+[`packages/crypto_zig`](packages/crypto_zig) and Zig's standard library instead
+of AWS-LC's `libcrypto`. It is **experimental, nobody has audited it**, and it
+serves less than half as many TLS 1.3 handshakes per second (see the table).
+Use the default, `aws-lc`, for anything that matters. It needs the Zig TLS
+engine, and `-Dquic-backend=zig` in a build with QUIC; other combinations do not
+build.
+
+- It has no RSA or P-521 private key operations. A server or client with such a
+  key gets an error when it loads the key. RSA signatures of the other side are
+  verified; P-521 ones are not, and are not offered.
+- `libcrypto` is still linked. It reads and writes private keys, issues
+  certificates, and checks the certificates of clients and upstream servers in
+  the handshake. Which server certificates are accepted is decided in Zig, more
+  strictly; see [the list](#certificates-in-zig-experimental).
+- The HTTP/3 layer's random callback still uses `RAND_bytes`. The QUIC engine
+  calls it to choose the packet number it skips; no key comes from it.
+- AES-GCM and QUIC header protection pick their code at run time: VAES with
+  AVX2, AES-NI, or the ARMv8 instructions. A CPU without them gets bitsliced
+  code without secret-dependent branches or lookups, which is 14 times slower
+  than AES-NI. All else is portable Zig, slower than AWS-LC's assembly.
+- Received text is written to the output buffer before its tag is checked, and
+  zeroed if the check fails, as in AWS-LC.
+
+The same benchmark as above on the Zig TLS engine, medians of nine runs:
+
+| | `aws-lc` | `zig` |
+| --- | --- | --- |
+| TLS 1.3 full handshakes | 984/s | 405/s |
+| TLS 1.3 resumed handshakes | 1291/s | 622/s |
+| TLS 1.2 full handshakes | 1680/s | 561/s |
+| TLS 1.2 resumed handshakes | 9689/s | 9004/s |
+| 16 KiB writes, AES-128-GCM | 418 MiB/s | 418 MiB/s |
+| 16 KiB writes, ChaCha20-Poly1305 | 280 MiB/s | 101 MiB/s |
+
+`zig build test-crypto-vectors -Dcrypto-vectors` checks the code with
+[Project Wycheproof](https://github.com/C2SP/wycheproof)'s vectors, and
+`test-crypto-compare` compares it with AWS-LC on random input. `crypto-tools`
+builds `crypto-bench` and `crypto-timing`, which looks for secrets in running
+times.
+
+### Certificates in Zig (experimental)
+
+[`packages/pki_zig`](packages/pki_zig) reads, makes and validates X.509
+certificates without C. **It is experimental and has not been audited.** By
+default Sluice does not use it. A program can import it as the `pki_zig` module
+of this package.
+
+- Keys: ECDSA P-256 and P-384 and Ed25519 for signing, and RSA of 2048 to 8192
+  bits for verification only. Private keys are PKCS#8 or SEC 1; encrypted ones
+  are refused with `error.Encrypted`.
+- `path.verify` finds a chain within fixed limits on certificates, depth, steps
+  and signature checks. It applies dates, path lengths, usages, and DNS and IP
+  name constraints. A constraint of another kind refuses every chain with a name
+  of that kind, and so does an unknown critical extension.
+- The common name never identifies anyone; only the subjectAltName does.
+- A revocation list that covers a certificate must be valid, or the chain is
+  refused. Without a list a certificate counts as not revoked unless
+  `.revocation = .required`. Nothing is fetched: no OCSP and no CRL download.
+- SHA-1, P-521, RSA-PSS keys, ML-DSA and policy processing are not supported.
+
+`-Dcrypto-backend=zig` uses it for the server certificates and client CAs of
+`--mtls-provisioned-dir`, for certificates newly issued by ACME, and for those
+that a program installs for a host name. Files given with `--cert-dir` or
+`--mtls-dir`, and cached ACME certificates at a restart, are loaded by
+`libcrypto` as before. A server chain that `aws-lc` accepts is
+refused if
+
+- the server certificate has no extended key usage (`CertExtendedKeyUsageMissing`),
+  or a critical one or `anyExtendedKeyUsage` (`CertExtendedKeyUsageForm`);
+- it is a CA certificate, such as a self-signed one with `CA:TRUE`
+  (`CertLeafIsCertificateAuthority`), or any but the root has serial number 0
+  (`CertSerialNumberZero`);
+- its subjectAltName is critical although there is a subject, or has a DNS entry
+  that is no host name, like `*.test` (`CertAlternativeNameForm`). With only a
+  common name it loads, but covers no host (`CertHostMismatch`);
+- a root in the file has an extended key usage (`CertExtendedKeyUsageForm`).
+  Leave the root out of the file;
+- an authority key identifier is empty, or has only one of issuer and serial
+  number (`CertKeyIdentifierForm`). With both, as easy-rsa writes them, they
+  have to be those of the certificate that issued this one. A server certificate
+  with the name and key of its own CA states another serial number than its own,
+  so it needs that CA in the file;
+- a name constraint starts with a dot (`CertNameConstraintForm`), or is of
+  another kind than DNS and IP and meets a name of that kind
+  (`CertNameConstraintUnsupported`);
+- certificate policies are critical, or there are policy constraints
+  (`CertCriticalExtension`);
+- it is signed with SHA-1 or with ECDSA and SHA-512 (`CertSignatureUnsupported`),
+  or has an RSA key below 2048 or above 8192 bits, an RSA-PSS key or a P-521 key
+  (`CertKeyUnsupported`);
+- a certificate is of version 1, is not strict DER or is longer than 64 KiB
+  (`CertLoadFailed`, `CertChainMalformed`);
+- an issuer is spelled differently from the subject it names, also in case or
+  string type (`CertChainBroken`);
+- there are more than 16 intermediates (`CertChainTooLong`), or so many names and
+  name constraints that 250,000 comparisons are not enough (`CertNamesTooMany`).
+
+CAs without a subject key identifier, and basic or name constraints that are not
+critical, are accepted and applied in full.
+
+It is tested with [x509-limbo](https://x509-limbo.com), including BetterTLS.
+[`limbo_expectations.txt`](packages/pki_zig/limbo_expectations.txt) lists each
+case it decides differently, with the reason.
 
 ### Accepting TLS 1.2 clients
 

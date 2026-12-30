@@ -736,6 +736,9 @@ const QuicEnd = struct {
     keys: std.ArrayList(Key) = .empty,
     alert: ?types.AlertDescription = null,
     alert_level: types.EncryptionLevel = .initial,
+    /// Sizes of the messages sent at the Initial level.
+    initial: [2]usize = @splat(0),
+    initial_count: usize = 0,
 
     fn deinit(q: *QuicEnd) void {
         for (q.out.items) |chunk| gpa.free(chunk.bytes);
@@ -763,6 +766,9 @@ const QuicEnd = struct {
         const bytes = try gpa.dupe(u8, data);
         errdefer gpa.free(bytes);
         try q.out.append(gpa, .{ .level = level, .bytes = bytes });
+        if (level != .initial) return;
+        if (q.initial_count < q.initial.len) q.initial[q.initial_count] = data.len;
+        q.initial_count += 1;
     }
 
     fn sendAlert(ptr: *anyopaque, level: types.EncryptionLevel, alert: types.AlertDescription) void {
@@ -809,6 +815,15 @@ const QuicPair = struct {
         q.p.destroy();
         q.client.deinit();
         q.server.deinit();
+    }
+
+    /// New connections, with nothing noted yet.
+    fn restart(q: *QuicPair) !void {
+        q.client.deinit();
+        q.server.deinit();
+        q.client = .{};
+        q.server = .{};
+        try q.p.start();
     }
 
     fn run(q: *QuicPair, step: usize) !void {
@@ -899,7 +914,8 @@ test "both QUIC sides insist on parameters and a protocol, and buffer only so mu
             else => {},
         }
         if (fault == .flood) {
-            // A header of a ClientHello as long as it may be, and its body.
+            // The header of the longest ClientHello over TCP, and its body.
+            // Here the header counts too, so its end is refused.
             var chunk: [types.limits.handshake_message_max]u8 = @splat(1);
             chunk[0..4].* = .{ 1, 0, 0x40, 0 };
             try q.p.server.provideCrypto(.initial, chunk[0..10_000]);
@@ -914,6 +930,58 @@ test "both QUIC sides insist on parameters and a protocol, and buffer only so mu
         const refuses = if (fault == .client_parameters or fault == .no_protocol) &q.server else &q.client;
         try expectEqual(types.alertFor(want), refuses.alert);
     }
+}
+
+test "a QUIC ClientHello is at most as long as what the server buffers, header included" {
+    const id = try Identity.create(.ed25519, "server");
+    defer id.destroy();
+    const most = types.limits.handshake_message_max;
+    for ([_]bool{ false, true }) |retry| for ([_]bool{ false, true }) |ticket| for ([_]usize{ 0, 1 }) |extra| {
+        errdefer std.debug.print("retry {}, ticket {}, {d} over\n", .{ retry, ticket, extra });
+        var q: QuicPair = undefined;
+        try q.setUp(id);
+        defer q.deinit();
+        var session: ?Session = null;
+        defer if (session) |*s| s.free(gpa);
+        if (ticket) {
+            try q.p.start();
+            try q.run(100_000);
+            session = try q.p.client_side.sessions.items[0].clone(gpa);
+            q.p.client_config.session = &session.?;
+        }
+        // The share of the second hello is 33 bytes longer.
+        q.p.client_config.groups = &.{ .x25519, .secp256r1 };
+        q.p.client_config.key_share_groups = &.{.x25519};
+        if (retry) q.p.server_config.groups = &.{.secp256r1};
+        // The longest first hello from which the rest follows.
+        const longest: usize = if (ticket) most - 33 - 518 else if (retry) most - 33 else most;
+
+        const parameters: [most]u8 = @splat('p');
+        const sent = &q.p.client_config.quic.?.transport_parameters;
+        sent.* = parameters[0..1000];
+        try q.restart();
+        _ = try q.p.client.handshake();
+        sent.* = parameters[0 .. 1000 + longest - q.client.initial[0] + extra];
+        try q.restart();
+        const result = q.run(1200);
+        if (extra == 1 and !ticket) {
+            try expectError(error.ClientHelloTooLong, result);
+            try expectEqual(types.AlertDescription.internal_error, q.client.alert.?);
+            try expectEqual(types.EncryptionLevel.initial, q.client.alert_level);
+            try expectEqual(@as(usize, @intFromBool(retry)), q.client.initial_count);
+            continue;
+        }
+        try result;
+        try expect(q.p.client.info().handshake_complete and q.p.server.info().handshake_complete);
+        try expectEqual(retry, q.p.server.info().used_hello_retry_request);
+        try expectEqual(@as(usize, if (retry) 2 else 1), q.client.initial_count);
+        try std.testing.expectEqualStrings(sent.*, q.p.server.peerTransportParameters().?);
+        // One byte more leaves the ticket out.
+        try expectEqual(ticket and extra == 0, q.p.client.info().resumed);
+        try expectEqual(ticket and extra == 0, q.p.server.info().resumed);
+        if (extra == 0) try expectEqual(longest, q.client.initial[0]);
+        if (!ticket) try expectEqual(@as(usize, most), q.client.initial[q.client.initial_count - 1]);
+    };
 }
 
 /// Counts secrets that are still readable in memory when it is freed.

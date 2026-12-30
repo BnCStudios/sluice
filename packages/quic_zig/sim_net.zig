@@ -4,13 +4,8 @@
 //! `core_io.SimNet` serves many nodes and ordinary packet faults. Congestion
 //! control needs what it leaves out: links with a rate and a queue, ECN marks,
 //! damaged bytes, and outages with a schedule. The conventions are the same:
-//! Xoshiro256++, a fixed order of draws, delivery by time and then by order of
-//! sending, and counters that must add up.
-//!
-//! Draws for each datagram that enters a link, in this order: loss, damage
-//! (and the position and bits if it happens), reordering, jitter, duplication.
-//! A fault with a rate of zero draws nothing. Datagrams that an outage, the MTU
-//! or a forced fate removes draw nothing.
+//! Xoshiro256++, a fixed order of draws (see `Network.send`), delivery by time
+//! and then by order of sending, and counters that must add up.
 
 const std = @import("std");
 const Instant = @import("types.zig").Instant;
@@ -64,9 +59,11 @@ pub const Options = struct {
     links: [2]Link,
     outages: []const Outage = &.{},
     fates: []const Fate = &.{},
-    /// Whether an intact datagram proves to the server that the client receives
-    /// at its address.
-    proves_address: *const fn (datagram: []const u8) bool,
+    /// Whether a datagram, perhaps with one damaged octet, proves to the server
+    /// that the client receives at its address.
+    proves_address: *const fn (datagram: []const u8, damaged_at: ?usize) bool,
+    /// Off if the octets do not depend on the seed. Times and lengths still do.
+    trace_content: bool = true,
 };
 
 pub const Stats = struct {
@@ -97,7 +94,7 @@ pub const Network = struct {
         to: Side,
         ect0: bool,
         ce: bool,
-        damaged: bool,
+        damaged_at: ?usize,
 
         fn compare(_: void, a: Transit, b: Transit) std.math.Order {
             return std.math.order(a.at, b.at).differ() orelse std.math.order(a.order, b.order);
@@ -137,6 +134,11 @@ pub const Network = struct {
     }
 
     /// The error means that the server broke the limit of RFC 9000, section 8.
+    ///
+    /// Draws for each datagram that enters a link, in this order: loss, damage
+    /// (and the position and bits if it happens), reordering, jitter, duplication.
+    /// A fault with a rate of zero draws nothing. Datagrams that an outage, the
+    /// MTU or a forced fate removes draw nothing.
     pub fn send(self: *Network, now: Instant, from: Side, datagram: []const u8, ect0: bool) error{ OutOfMemory, AmplificationLimit }!void {
         assert(datagram.len <= datagram_max);
         if (from == .server) {
@@ -194,10 +196,11 @@ pub const Network = struct {
         const bytes = self.slots.items[slot].bytes[0..datagram.len];
         @memcpy(bytes, datagram);
         const random = self.prng.random();
-        const damaged = self.happens(link.damage) and datagram.len > 0;
-        if (damaged) {
+        var damaged_at: ?usize = null;
+        if (self.happens(link.damage) and datagram.len > 0) {
             stats.damaged += 1;
-            bytes[random.uintLessThan(usize, bytes.len)] ^= random.intRangeAtMost(u8, 1, 255);
+            damaged_at = random.uintLessThan(usize, bytes.len);
+            bytes[damaged_at.?] ^= random.intRangeAtMost(u8, 1, 255);
         }
         var at = sent_at + link.delay;
         if (self.happens(link.reorder) or forced == .delay) at += link.reorder_delay;
@@ -211,7 +214,7 @@ pub const Network = struct {
             .to = from.other(),
             .ect0 = ect0,
             .ce = marked,
-            .damaged = damaged,
+            .damaged_at = damaged_at,
         };
         try self.transit.push(self.gpa, transit);
         self.order += 1;
@@ -246,7 +249,7 @@ pub const Network = struct {
         self.record(next.at, next.to, datagram);
         if (next.to == .server) {
             self.server_received += datagram.len;
-            if (!next.damaged and self.options.proves_address(datagram)) self.address_proven = true;
+            if (self.options.proves_address(datagram, next.damaged_at)) self.address_proven = true;
         }
         return .{ .to = next.to, .datagram = datagram, .ect0 = next.ect0 and !next.ce, .ce = next.ce };
     }
@@ -269,7 +272,7 @@ pub const Network = struct {
         std.mem.writeInt(u16, head[8..10], @intCast(datagram.len), .little);
         head[10] = @backingInt(side);
         self.trace.update(&head);
-        self.trace.update(datagram);
+        if (self.options.trace_content) self.trace.update(datagram);
     }
 
     fn happens(self: *Network, per_thousand: u16) bool {
@@ -333,12 +336,12 @@ pub fn drive(net: *Network, client: anytype, server: anytype, limit: Instant) !I
 
 const testing = std.testing;
 
-fn provesNothing(_: []const u8) bool {
+fn provesNothing(_: []const u8, _: ?usize) bool {
     return false;
 }
 
-fn startsWithH(datagram: []const u8) bool {
-    return datagram[0] == 'H';
+fn startsWithH(datagram: []const u8, damaged_at: ?usize) bool {
+    return damaged_at == null and datagram[0] == 'H';
 }
 
 test "delivery by time, then by order, with a queue behind a slow link" {

@@ -4,11 +4,8 @@
 //!    `secure_getenv` references (and verifies static linking on musl).
 //! 2. Spawns independent child processes: one with `SSL_CERT_FILE` pointing at
 //!    an untrusted test CA (`ca_a`) and another with `SSL_CERT_DIR` containing
-//!    `<subject-hash>.0` for `ca_a` (both with `OPENSSL_ia32cap=0`), proving:
-//!    - An explicit-bundle-only TLS client (`ca_b`) rejects a server signed by `ca_a`.
-//!    - A default-verify-paths TLS client rejects a server signed by `ca_a`.
-//!    - An explicit-bundle-only mTLS server (`ca_b`) rejects a client signed by `ca_a`.
-//!    - Positive controls with explicit `ca_a` succeed for both client and mTLS server.
+//!    `<subject-hash>.0` for `ca_a` (both with `OPENSSL_ia32cap=0`), which run
+//!    `runChildVerification`.
 //!
 //! Usage: aws-lc-no-getenv-test <binary-path> [<archive-path> ...]
 const std = @import("std");
@@ -230,6 +227,11 @@ fn expectTlsRejection(result: anyerror!u16, on_success: anyerror, allow_post_han
     }
 }
 
+/// Proves, with the environment pointing at `ca_a`:
+/// - An explicit-bundle-only TLS client (`ca_b`) rejects a server signed by `ca_a`.
+/// - A default-verify-paths TLS client rejects a server signed by `ca_a`.
+/// - An explicit-bundle-only mTLS server (`ca_b`) rejects a client signed by `ca_a`.
+/// - Positive controls with explicit `ca_a` succeed for both client and mTLS server.
 fn runChildVerification(io: std.Io, scratch_path: []const u8) !void {
     var ca_a_buf: [512]u8 = undefined;
     var ca_b_buf: [512]u8 = undefined;
