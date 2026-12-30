@@ -1,10 +1,10 @@
 # sluice
 
-Composable, single-binary Zig 0.17+ networking and application server stack (`v0.4.0`).
+Composable, single-binary Zig 0.17+ networking and application server stack (`v0.5.0`).
 
 `sluice` gives you a single-threaded, zero-allocation-hot-path event pump architecture (`StreamPump(comptime ByteFilter)`, `TcpPump`, and UDP `SluicePump`) with opt-in C protocol cores. Downstream projects can pick only the transport tier they need, from pure Zig with zero C dependencies and zero libc (`-Dprofile=core`, the default on every target) up to full in-process TLS 1.3 + HTTP/2 + QUIC/HTTP/3 (`-Dprofile=full`), while keeping deterministic `SimNet` replay and live `Poller` (`poll` / `WSAPoll`) on the same state machine.
 
-## Opt-In Transport Profiles (`v0.4.0`)
+## Opt-In Transport Profiles (`v0.5.0`)
 
 **C is opt-in.** A build that asks for nothing is `core`: pure Zig, no libc, and no C dependency fetched.
 
