@@ -197,13 +197,13 @@ pub const TlsTransportCtx = if (build_options.enable_tls) struct {
                 try core_io.poller.checkCanceled(self.io, self.cancel);
                 const step_dl = combineDeadlines(fixed_dl, b.idle_deadline_ns);
                 checkDeadline(self.io, step_dl) catch |err| return b.classifyTimeoutError(is_write_op, err);
-                switch (self.stream.sendNonBlocking(self.tx_stash[self.tx_stash_off..self.tx_stash_len])) {
+                switch (try core_io.poller.sendNonBlockingChecked(self.stream.handle(), self.tx_stash[self.tx_stash_off..self.tx_stash_len])) {
                     .bytes => |sent| {
                         self.tx_stash_off += sent;
                         self.noteProgress();
                     },
                     .would_block => {
-                        self.stream.waitReady(self.io, probe != null, true, step_dl, self.cancel) catch |err| switch (err) {
+                        self.stream.waitReady(self.io, if (probe) |p| p.wantsInput() else false, true, step_dl, self.cancel) catch |err| switch (err) {
                             error.ReadTimeout => return b.classifyTimeoutError(is_write_op, error.ReadTimeout),
                             error.Canceled => return err,
                             error.SocketPollFailed => return error.TlsIoFailed,

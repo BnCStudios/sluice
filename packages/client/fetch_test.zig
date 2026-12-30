@@ -448,9 +448,13 @@ const Origin = struct {
     script: []const Step,
     accepted: std.atomic.Value(u32) = .init(0),
     answered: std.atomic.Value(u32) = .init(0),
+    kept: Io.Event = .unset,
+    sent_late: Io.Event = .unset,
 
     const Step = union(enum) {
         reply: []const u8,
+        /// Send this after the caller has pooled an ordinary OK response.
+        late: []const u8,
         /// Replies, then closes the connection.
         last: []const u8,
     };
@@ -486,6 +490,17 @@ const Origin = struct {
             _ = readHead(&reader.interface) catch return;
             const step = self.script[self.answered.fetchAdd(1, .acq_rel)];
             switch (step) {
+                .late => |bytes| {
+                    writer.interface.writeAll(ok.reply) catch return;
+                    try self.kept.wait(testing.io);
+                    try testing.io.sleep(.fromMilliseconds(50), .awake);
+                    writer.interface.writeAll(bytes) catch return;
+                    self.sent_late.set(testing.io);
+                    // Only a fresh connection gets another real response.
+                    // Otherwise the two responses could arrive in one read.
+                    try testing.io.sleep(.fromSeconds(60), .awake);
+                    return;
+                },
                 inline else => |bytes| writer.interface.writeAll(bytes) catch return,
             }
             if (step == .last) return;
@@ -498,6 +513,7 @@ const Origin = struct {
         const url = try std.fmt.bufPrint(&url_buf, "http://{s}:{d}/", .{ host, self.server.socket.address.getPort() });
         const reply = try root.fetch(testing.io, testing.allocator, url, options, &response);
         try testing.expectEqual(self.server.socket.address, reply.peer.?);
+        if (std.mem.eql(u8, reply.body, "wrong")) return "wrong";
         return if (std.mem.eql(u8, reply.body, "ok")) "ok" else "other";
     }
 
@@ -617,11 +633,66 @@ test "a kept connection that the server closed is replaced, once and only before
     try silent.expectCounts(1, 1);
 }
 
+test "late bytes on a kept connection force a fresh request" {
+    var origin: Origin = undefined;
+    try origin.start(&.{ .{ .late = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nwrong" }, Origin.ok });
+    defer origin.stop();
+    var connections: root.IdleConnections = .{ .gpa = testing.allocator };
+    defer connections.deinit(testing.io);
+    const options = sharing(&connections);
+    try testing.expectEqualStrings("ok", try origin.get("127.0.0.1", options));
+    try testing.expectEqual(1, connections.len);
+    origin.kept.set(testing.io);
+    try origin.sent_late.waitTimeout(testing.io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } });
+    try testing.io.sleep(.fromMilliseconds(50), .awake);
+    try testing.expectEqualStrings("ok", try origin.get("127.0.0.1", options));
+    try origin.expectCounts(2, 2);
+}
+
+test "discard never takes or leaves a shared connection even for a clean response" {
+    var origin: Origin = undefined;
+    try origin.start(&.{ Origin.ok, Origin.ok, Origin.ok, Origin.ok, .{
+        .reply = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nokHTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nwrong",
+    } });
+    defer origin.stop();
+    var connections: root.IdleConnections = .{ .gpa = testing.allocator };
+    defer connections.deinit(testing.io);
+    const strict = sharing(&connections);
+    var discard = strict;
+    discard.surplus = .discard;
+    _ = try origin.get("127.0.0.1", discard);
+    try testing.expectEqual(0, connections.len);
+    _ = try origin.get("127.0.0.1", strict);
+    _ = try origin.get("127.0.0.1", discard);
+    _ = try origin.get("127.0.0.1", strict);
+    try origin.expectCounts(4, 3);
+    try testing.expectEqualStrings("ok", try origin.get("127.0.0.1", discard));
+    try origin.expectCounts(5, 4);
+    try testing.expectEqual(1, connections.len);
+}
+
+test "invalid headers on a kept connection do not cause a fresh dial" {
+    var origin: Origin = undefined;
+    try origin.start(&.{Origin.ok});
+    defer origin.stop();
+    var connections: root.IdleConnections = .{ .gpa = testing.allocator };
+    defer connections.deinit(testing.io);
+    var options = sharing(&connections);
+    _ = try origin.get("127.0.0.1", options);
+    try testing.expectEqual(1, connections.len);
+    var rule: Rule = .{};
+    options.address_check = .{ .ctx = &rule, .check = Rule.check };
+    options.headers = &.{.{ .name = "bad name", .value = "value" }};
+    try testing.expectError(error.InvalidHeader, origin.get("127.0.0.1", options));
+    try testing.expectEqual(1, rule.seen);
+    try origin.expectCounts(1, 1);
+}
+
 test "a connection is not kept after a response that leaves its state in doubt" {
     for ([_][]const u8{
         "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
         "HTTP/1.0 200 OK\r\nContent-Length: 2\r\n\r\nok",
-        "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nokHTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nwrong",
+        "HTTP/1.0 200 OK\r\nConnection: keep-alive\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n",
         "HTTP/1.1 200 OK\r\nContent-Length: 9\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n",
     }) |reply| {
         errdefer std.debug.print("reply: {s}\n", .{reply});
@@ -631,7 +702,7 @@ test "a connection is not kept after a response that leaves its state in doubt" 
         var connections: root.IdleConnections = .{ .gpa = testing.allocator };
         defer connections.deinit(testing.io);
         var options = sharing(&connections);
-        options.surplus = .discard;
+        options.surplus = .reject;
         options.head_repair = .{ .repair = struct {
             fn dropLength(_: ?*anyopaque, refused: root.ResponseParseError, head: []u8) ?usize {
                 if (refused != error.AmbiguousFraming) return null;
@@ -714,6 +785,9 @@ test "an address check refuses a literal and a name with one bad address before 
     // The first address is fine, the second is not.
     try testing.expectError(error.RefusedByRule, root.fetch(io, testing.allocator, "http://two.test:9/", options, &response));
     try testing.expectEqual(3, rule.seen);
+    rule.port = 9;
+    try testing.expectError(error.RefusedByRule, root.fetch(io, testing.allocator, "http://[::ffff:127.0.0.2]:9/", options, &response));
+    try testing.expectEqual(4, rule.seen);
     rule.refused = null;
     try testing.expectError(error.ConnectionRefused, root.fetch(io, testing.allocator, "http://two.test:9/", options, &response));
     // It cannot permit what the policy refuses.

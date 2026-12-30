@@ -3,7 +3,7 @@
 
 const std = @import("std");
 
-pub const version = "0.5.0";
+pub const version = "0.5.1";
 
 pub const core_io = @import("core_io");
 pub const tls = @import("tls");
@@ -93,6 +93,9 @@ pub const Upload = client.Upload;
 pub const ResponseSink = client.ResponseSink;
 pub const RequestOptions = client.RequestOptions;
 pub const HeadRepair = client.HeadRepair;
+pub const Surplus = client.Surplus;
+pub const EarlySuccess = client.EarlySuccess;
+pub const ConnectionState = client.ConnectionState;
 pub const ResponseParseError = client.ResponseParseError;
 pub const TrustMode = client.TrustMode;
 pub const TlsRequestOptions = client.TlsRequestOptions;

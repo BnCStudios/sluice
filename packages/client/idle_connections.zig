@@ -10,6 +10,8 @@
 //! caller's data would steer another caller's request.
 
 const std = @import("std");
+const builtin = @import("builtin");
+const windows_socket = @import("windows_socket.zig");
 const core_io = @import("core_io");
 const fetch = @import("fetch.zig");
 const Connection = @import("connection.zig").Connection;
@@ -89,11 +91,23 @@ pub const IdleConnections = struct {
                 .stream = idle.conn.stream,
                 .peer_addr = .fromPeer(idle.conn.peer),
             };
-            if (fresh and !stream.hasPendingInput()) return &idle.conn;
+            if (fresh and isQuiet(io, stream)) return &idle.conn;
             idle.conn.close();
             self.free(&idle.conn);
         }
         return null;
+    }
+
+    fn isQuiet(io: Io, stream: core_io.os_driver.TcpStream) bool {
+        if (comptime builtin.os.tag != .windows) return !stream.hasPendingInput();
+        // std.Io uses AFD handles that WSAPoll cannot inspect. Any byte
+        // consumed here belongs to a connection we are about to close.
+        var byte: [1]u8 = undefined;
+        const got = windows_socket.readAvailable(io, stream.handle(), &byte, null) catch |err| {
+            if (err == error.Canceled) io.recancel();
+            return false;
+        };
+        return got == null;
     }
 
     /// Keeps the open connection of an exchange that left nothing behind.

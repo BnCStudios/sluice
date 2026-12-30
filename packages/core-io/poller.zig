@@ -1522,13 +1522,21 @@ pub const WriteOutcome = union(enum) {
 };
 
 pub fn sendNonBlocking(sock: SocketHandle, data: []const u8) WriteOutcome {
+    return sendNonBlockingChecked(sock, data) catch .err;
+}
+
+/// Let upload writers distinguish a closed connection from a local failure.
+pub fn sendNonBlockingChecked(sock: SocketHandle, data: []const u8) !WriteOutcome {
     if (!isValid(sock) or data.len == 0) return .err;
     if (comptime is_windows) {
         const len_i32: i32 = @intCast(@min(data.len, std.math.maxInt(i32)));
         const n = ws2.send(sock, data.ptr, len_i32, 0);
         if (n > 0) return .{ .bytes = @intCast(n) };
-        if (ws2.WSAGetLastError() == win_wsaewouldblock) return .would_block;
-        return .err;
+        return switch (ws2.WSAGetLastError()) {
+            win_wsaewouldblock => .would_block,
+            win_wsaeconnreset => error.ConnectionResetByPeer,
+            else => .err,
+        };
     } else {
         const send_flags: u32 = std.posix.MSG.DONTWAIT | (if (@hasDecl(std.posix.MSG, "NOSIGNAL")) std.posix.MSG.NOSIGNAL else 0);
         const rc = std.posix.system.sendto(sock, data.ptr, data.len, send_flags, null, 0);
@@ -1536,6 +1544,9 @@ pub fn sendNonBlocking(sock: SocketHandle, data: []const u8) WriteOutcome {
         if (n > 0) return .{ .bytes = @intCast(n) };
         const e = std.posix.errno(rc);
         if (e == .AGAIN or e == .INTR) return .would_block;
+        if (e == .PIPE or e == .NOTCONN) return error.SocketUnconnected;
+        if (e == .CONNRESET) return error.ConnectionResetByPeer;
+        if (e == .CONNABORTED) return error.ConnectionAborted;
         return .err;
     }
 }

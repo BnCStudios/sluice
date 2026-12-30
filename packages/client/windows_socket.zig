@@ -209,6 +209,15 @@ fn waitForSend(
     }
 }
 
+fn transferError(status: windows.NTSTATUS) anyerror {
+    return switch (status) {
+        .CONNECTION_RESET, .REMOTE_DISCONNECT, .LOCAL_DISCONNECT => error.ConnectionResetByPeer,
+        .CONNECTION_DISCONNECTED => error.SocketUnconnected,
+        .CONNECTION_ABORTED => error.ConnectionAborted,
+        else => error.SocketIoFailed,
+    };
+}
+
 fn transfer(
     io: std.Io,
     socket: windows.HANDLE,
@@ -246,9 +255,9 @@ fn transfer(
                 try waitForSend(io, socket, event, base_deadline_ns, dynamic_deadline, watch, cancel);
             } else _ = try waitForEvent(io, &.{event}, start_dl, cancel);
         },
-        else => return error.SocketIoFailed,
+        else => |status| return transferError(status),
     }
-    if (iosb.u.Status != .SUCCESS) return error.SocketIoFailed;
+    if (iosb.u.Status != .SUCCESS) return transferError(iosb.u.Status);
     if (resolveDeadline(base_deadline_ns, dynamic_deadline)) |dl| {
         if (std.Io.Clock.awake.now(io).nanoseconds >= dl) return error.ReadTimeout;
     }
