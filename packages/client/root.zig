@@ -742,17 +742,27 @@ fn sendRequest(transport: Transport, opts: RequestOptions, wire_scratch: []u8, r
             else
                 transport.writeAllFn(transport.ctx, block);
             sent catch |write_err| {
-                if (write_err == error.Canceled and response.early == null) return write_err;
-                if (response.early == null and response.accepted == null) {
-                    if (write_err == error.IncompleteUpload) return write_err;
-                    response.early = response.readAvailable() catch |read_err|
-                        return if (read_err == error.Canceled) read_err else write_err;
+                // A probe can deliberately interrupt the write, including for
+                // a protocol switch. A switch found after a failed write cannot
+                // turn that failure into a successful upgrade.
+                if (write_err == error.EarlyResponse) {
+                    const early = response.early orelse return write_err;
+                    return early.endingUpload();
                 }
-                // A server may close once it has answered, but one that takes no
-                // more of the upload has not accepted it.
-                const accepted = if (connection_mod.connectionEnded(write_err)) response.accepted else null;
-                const answer = response.early orelse accepted orelse return write_err;
-                return answer.endingUpload();
+                const ended = connection_mod.connectionEnded(write_err);
+                if (!ended and write_err != error.WriteFailed) return write_err;
+                if (response.accepted == null) {
+                    const waiting = response.readAvailable() catch |read_err|
+                        return if (read_err == error.Canceled) read_err else write_err;
+                    if (waiting) |early| {
+                        if (early.status == 101) return write_err;
+                        return early.endingUpload();
+                    }
+                }
+                // A generic write failure can recover a refusal, never a 2xx.
+                if (!ended) return write_err;
+                const accepted = response.accepted orelse return write_err;
+                return accepted.endingUpload();
             };
             remaining -= n;
         }

@@ -305,6 +305,59 @@ test "streamed upload skips interim heads but stops at 101 even with finish_uplo
     }
 }
 
+test "a protocol switch stops an active write but cannot replace a write error" {
+    const Peer = struct {
+        failure: ?anyerror,
+        writes: usize = 0,
+        reply: []const u8 = "HTTP/1.1 101 Switching Protocols\r\n\r\n",
+
+        fn send(_: *anyopaque, _: []const u8) !void {}
+        fn write(ctx: *anyopaque, _: []const u8, probe: client.ResponseProbe) !void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.writes += 1;
+            if (self.failure) |err| return err;
+            try probe.check();
+            return error.UnexpectedContinuation;
+        }
+        fn receive(_: *anyopaque, _: []u8) !usize {
+            return error.UnexpectedBlockingRead;
+        }
+        fn available(ctx: *anyopaque, buf: []u8) !?usize {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (self.writes == 0 or self.reply.len == 0) return null;
+            const n = @min(self.reply.len, buf.len);
+            @memcpy(buf[0..n], self.reply[0..n]);
+            self.reply = self.reply[n..];
+            return n;
+        }
+    };
+    const body: [256]u8 = @splat('a');
+    for ([_]?anyerror{ null, error.WriteTimeout, error.OutOfMemory, error.WriteFailed }) |failure| {
+        var peer: Peer = .{ .failure = failure };
+        var reader: std.Io.Reader = .fixed(&body);
+        var wire: [96]u8 = undefined;
+        var buf: [96]u8 = undefined;
+        const result = client.executeOnTransport(.{
+            .ctx = &peer,
+            .writeAllFn = Peer.send,
+            .writeUploadFn = Peer.write,
+            .readFn = Peer.receive,
+            .readAvailableFn = Peer.available,
+        }, .{
+            .method = .PUT,
+            .upload = .{ .reader = &reader, .length = body.len },
+            .early_success = .finish_upload,
+        }, &wire, &buf);
+        if (failure) |err| {
+            try expectError(err, result);
+        } else {
+            try expectEqual(101, (try result).status);
+            try expect((try result).early_upload_response);
+        }
+        try expectEqual(1, peer.writes);
+    }
+}
+
 test "failed upload body write returns the waiting rejection or original write error" {
     const Peer = struct {
         exchange: Exchange,
