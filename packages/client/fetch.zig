@@ -246,7 +246,8 @@ pub const FetchOptions = struct {
     /// caller's trust, TLS version and address rules hold for a kept connection
     /// as for a new one. When a kept connection turns out to be closed before
     /// any response byte, the request is sent again on a new one. Calls with
-    /// `spki_pins` or `.surplus = .discard` always use their own connection.
+    /// `spki_pins` always use their own connection. With `.surplus = .discard`,
+    /// discarding even one byte or repairing any head closes the connection.
     connections: ?*IdleConnections = null,
     /// Bounds name resolution, TCP connect and TLS handshake together. Zero
     /// disables a timeout, here and below.
@@ -459,7 +460,7 @@ const Exchange = struct {
     /// request with a body: see `IdleConnections`.
     fn sharedConnections(self: *const Exchange) ?*IdleConnections {
         const options = self.options;
-        if (options.spki_pins != null or options.upload != null or options.body.len != 0 or options.surplus == .discard) return null;
+        if (options.spki_pins != null or options.upload != null or options.body.len != 0) return null;
         return switch (options.method) {
             .GET, .HEAD, .OPTIONS => options.connections,
             else => null,
@@ -508,13 +509,17 @@ const Exchange = struct {
     }
 
     fn settle(self: *Exchange, store: *IdleConnections) anyerror!Outcome {
-        const response = self.request() catch |err| {
+        var response = self.request() catch |err| {
             self.conn.close();
             store.free(self.conn);
             return err;
         };
-        if (response.connection == .reusable and self.conn.isIdle())
+        // A bounded body read can stop with bytes still in the socket.
+        // Check again on checkout for bytes that arrive while idle.
+        if (response.connection == .reusable and self.conn.isIdle() and
+            (self.options.surplus != .discard or IdleConnections.isQuiet(self.io, self.tcp_stream)))
             return .{ .clean = .{ .response = response, .conn = self.conn } };
+        response.connection = .spent;
         self.end();
         self.conn.close();
         store.free(self.conn);

@@ -1,6 +1,6 @@
 # sluice
 
-Composable, single-binary Zig 0.17.1+ networking and application server stack (`v0.5.1`).
+Composable, single-binary Zig 0.17.1+ networking and application server stack (`v0.5.2`).
 
 `sluice` gives you a single-threaded, zero-allocation-hot-path event pump architecture with opt-in C protocol cores. Pick only the transport tier you need, from pure Zig with zero C dependencies and zero libc (`-Dprofile=core`, the default on every target) up to full in-process TLS 1.3 + HTTP/2 + QUIC/HTTP/3 (`-Dprofile=full`). Live `Poller` (`poll` / `WSAPoll`) and deterministic `SimNet` replay run on the same state machine.
 
@@ -9,7 +9,7 @@ Composable, single-binary Zig 0.17.1+ networking and application server stack (`
 Add `sluice` to `build.zig.zon`:
 
 ```sh
-zig fetch --save "https://github.com/BnCStudios/sluice/archive/refs/tags/v0.5.1.tar.gz"
+zig fetch --save "https://github.com/BnCStudios/sluice/archive/refs/tags/v0.5.2.tar.gz"
 ```
 
 Import it in `build.zig` with the profile you need (`.core` is the default if omitted):
@@ -23,7 +23,7 @@ const sluice_dep = b.dependency("sluice", .{
 exe.root_module.addImport("sluice", sluice_dep.module("sluice"));
 ```
 
-## Transport Profiles (`v0.5.1`)
+## Transport Profiles (`v0.5.2`)
 
 **C is opt-in.** All C dependencies (AWS-LC, `ngtcp2`) are `.lazy = true` in `build.zig.zon` and are only fetched and compiled when requested.
 

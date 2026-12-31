@@ -153,7 +153,7 @@ pub const HeadRepair = struct {
 pub const Surplus = enum {
     /// Fail with `UnexpectedResponseBytes`.
     reject,
-    /// Drop them and close the connection after the response. A `Content-Length`
+    /// If any arrive, drop them and close the connection. A `Content-Length`
     /// that is too small then cuts the body short without an error.
     discard,
 };
@@ -594,8 +594,8 @@ const HeadReader = struct {
     read_calls: u32 = 0,
     /// The verdict on a head that cannot be used. It stays the same.
     refused: ?ResponseParseError = null,
-    /// `HeadRepair` has changed this or an earlier, interim head.
-    repaired: bool = false,
+    /// A repair or a nonpersistent interim head rules out reuse for the exchange.
+    spent: bool = false,
 
     fn readHead(self: *HeadReader, transport: Transport, opts: RequestOptions, available_only: bool) !?ResponseHead {
         if (self.refused) |err| return err;
@@ -612,6 +612,7 @@ const HeadReader = struct {
                 // Skip 1xx interim responses (100 Continue, 102 Processing, 103 Early Hints),
                 // except 101 Switching Protocols, bounded by count and cumulative header bytes.
                 if (parsed.status >= 100 and parsed.status < 200 and parsed.status != 101) {
+                    if (!framingAllowsReuse(&opts, &parsed)) self.spent = true;
                     self.interim_count += 1;
                     self.interim_bytes_total += parsed.body_offset;
                     if (self.interim_count > 8 or self.interim_bytes_total > http_wire.header_bytes_max) {
@@ -631,7 +632,7 @@ const HeadReader = struct {
                     .method = opts.method,
                     .max_read_calls = opts.max_read_calls,
                     .surplus = opts.surplus,
-                    .connection = if (self.repaired or !framingAllowsReuse(&opts, &parsed)) .spent else .reusable,
+                    .connection = if (self.spent or !framingAllowsReuse(&opts, &parsed)) .spent else .reusable,
                 };
             }
 
@@ -655,7 +656,7 @@ const HeadReader = struct {
         const received = self.head_buf[0..self.total];
         const searched = received[0..@min(received.len, http_wire.header_bytes_max)];
         const end = (std.mem.indexOf(u8, searched, "\r\n\r\n") orelse return refused) + 4;
-        self.repaired = true;
+        self.spent = true;
         const len = by.repair(by.ctx, refused, received[0..end]) orelse return refused;
         if (len > end) return refused;
         // The parser sees the head alone and has to use all of it. Otherwise a
@@ -672,6 +673,9 @@ const HeadReader = struct {
 fn framingAllowsReuse(opts: *const RequestOptions, parsed: *const ParsedResponse) bool {
     if (!opts.keep_alive or parsed.status == 101) return false;
     if (parsed.http_minor == 0 and parsed.chunked) return false;
+    // Unlike HEAD and 304, these responses cannot describe a separate representation.
+    if ((parsed.status < 200 or parsed.status == 204) and
+        (parsed.chunked or (parsed.content_length orelse 0) != 0)) return false;
     const bodyless = opts.method == .HEAD or parsed.status < 200 or parsed.status == 204 or parsed.status == 304;
     if (!bodyless and parsed.content_length == null and !parsed.chunked) return false;
     return http_wire.connectionPersists(parsed.http_minor, parsed.headers[0..parsed.header_count]);

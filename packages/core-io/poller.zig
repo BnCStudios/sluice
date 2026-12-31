@@ -1505,7 +1505,11 @@ fn recvSocket(sock: SocketHandle, buf: []u8, comptime peek: bool) ReadOutcome {
         return .err;
     } else {
         const flags = std.posix.MSG.DONTWAIT | (if (peek) std.posix.MSG.PEEK else 0);
-        const rc = std.posix.system.recvfrom(sock, buf.ptr, buf.len, flags, null, null);
+        // An interrupted peek tells a connection pool nothing about queued input.
+        const rc = while (true) {
+            const result = std.posix.system.recvfrom(sock, buf.ptr, buf.len, flags, null, null);
+            if (!peek or std.posix.errno(result) != .INTR) break result;
+        };
         const n: isize = @bitCast(rc);
         if (n > 0) return .{ .bytes = @intCast(n) };
         if (n == 0) return .eof;
