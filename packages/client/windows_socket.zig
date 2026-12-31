@@ -101,8 +101,11 @@ pub fn readAvailableWithCancel(io: std.Io, socket: windows.HANDLE, data: []u8, d
     var info: windows.AFD.RECEIVE_INFORMATION = undefined;
     const n = try transfer(io, socket, windows.IOCTL.AFD.QUERY_RECEIVE_INFO, &.{}, std.mem.asBytes(&info), deadline_ns, null, null, cancel);
     if (n != @sizeOf(windows.AFD.RECEIVE_INFORMATION)) return error.SocketIoFailed;
-    if (info.BytesAvailable == 0) return null;
-    return try readWithCancel(io, socket, data[0..@min(data.len, info.BytesAvailable)], deadline_ns, cancel);
+    // An empty receive queue can also mean FIN. A peek that completes
+    // with zero bytes distinguishes it from an open, idle peer.
+    const available = if (info.BytesAvailable != 0) info.BytesAvailable else (try peekAvailable(socket)) orelse return null;
+    if (available == 0) return 0;
+    return try readWithCancel(io, socket, data[0..@min(data.len, available)], deadline_ns, cancel);
 }
 
 fn createEvent() !windows.HANDLE {
@@ -152,6 +155,43 @@ fn isSignaled(event: windows.HANDLE) !bool {
     };
 }
 
+/// Keep the byte and both descriptors alive until the operation completes.
+const Peek = struct {
+    byte: [1]u8 = undefined,
+    buffer: [1]windows.AFD.WSABUF(.@"var") = undefined,
+    info: windows.AFD.RECV_INFO = undefined,
+    iosb: windows.IO_STATUS_BLOCK = undefined,
+
+    fn start(self: *Peek, socket: windows.HANDLE, event: windows.HANDLE) windows.NTSTATUS {
+        self.buffer = .{.{ .buf = &self.byte, .len = 1 }};
+        self.info = .{
+            .BufferArray = &self.buffer,
+            .BufferCount = 1,
+            .AfdFlags = .{ .NO_FAST_IO = true, .OVERLAPPED = true },
+            .TdiFlags = .{ .NORMAL = true, .PEEK = true },
+        };
+        return nt.NtDeviceIoControlFile(socket, event, null, null, &self.iosb, windows.IOCTL.AFD.RECEIVE, &self.info, @sizeOf(windows.AFD.RECV_INFO), null, 0);
+    }
+};
+
+fn peekAvailable(socket: windows.HANDLE) !?usize {
+    const event = try createEvent();
+    defer _ = nt.NtClose(event);
+    var peek: Peek = .{};
+    switch (peek.start(socket, event)) {
+        .SUCCESS => {},
+        .PENDING => {
+            // Completion can win the race with cancellation. Only our
+            // canceled peek means there was nothing to read.
+            cancelAndWait(socket, &peek.iosb, event);
+            if (peek.iosb.u.Status == .CANCELLED) return null;
+        },
+        else => |status| return transferError(status),
+    }
+    if (peek.iosb.u.Status != .SUCCESS) return transferError(peek.iosb.u.Status);
+    return peek.iosb.Information;
+}
+
 fn waitForSend(
     io: std.Io,
     socket: windows.HANDLE,
@@ -161,14 +201,7 @@ fn waitForSend(
     probe: ResponseProbe,
     cancel: ?*const core_io.CancelToken,
 ) !void {
-    var byte: [1]u8 = undefined;
-    const buffer = [_]windows.AFD.WSABUF(.@"var"){.{ .buf = &byte, .len = 1 }};
-    const peek: windows.AFD.RECV_INFO = .{
-        .BufferArray = &buffer,
-        .BufferCount = 1,
-        .AfdFlags = .{ .NO_FAST_IO = true, .OVERLAPPED = true },
-        .TdiFlags = .{ .NORMAL = true, .PEEK = true },
-    };
+    var peek: Peek = .{};
     while (!(try isSignaled(send_event))) {
         const cur_dl = resolveDeadline(base_deadline_ns, dynamic_deadline);
         if (!probe.wantsInput()) {
@@ -178,14 +211,13 @@ fn waitForSend(
         }
         const read_event = try createEvent();
         defer _ = nt.NtClose(read_event);
-        var iosb: windows.IO_STATUS_BLOCK = undefined;
-        switch (nt.NtDeviceIoControlFile(socket, read_event, null, null, &iosb, windows.IOCTL.AFD.RECEIVE, &peek, @sizeOf(@TypeOf(peek)), null, 0)) {
+        switch (peek.start(socket, read_event)) {
             .SUCCESS => {},
             .PENDING => {
-                errdefer cancelAndWait(socket, &iosb, read_event);
+                errdefer cancelAndWait(socket, &peek.iosb, read_event);
                 // A completed send leaves the response for the ordinary post-send reader.
                 if (try waitForEvent(io, &.{ send_event, read_event }, cur_dl, cancel) == 0) {
-                    cancelAndWait(socket, &iosb, read_event);
+                    cancelAndWait(socket, &peek.iosb, read_event);
                     return;
                 }
             },
@@ -193,8 +225,8 @@ fn waitForSend(
         }
         // The send may also have completed during a synchronous peek.
         if (try isSignaled(send_event)) return;
-        if (iosb.u.Status != .SUCCESS) return error.SocketIoFailed;
-        if (iosb.Information == 0) return error.Incomplete;
+        if (peek.iosb.u.Status != .SUCCESS) return error.SocketIoFailed;
+        if (peek.iosb.Information == 0) return error.Incomplete;
         probe.check() catch |err| {
             // An interim head can wake the peek before the peer drains the final
             // send. If a success arrives during the probe, report the completed
@@ -262,6 +294,29 @@ fn transfer(
         if (std.Io.Clock.awake.now(io).nanoseconds >= dl) return error.ReadTimeout;
     }
     return iosb.Information;
+}
+
+test "Windows distinguishes an idle connection from a peer FIN with no queued bytes" {
+    if (comptime @import("builtin").os.tag != .windows) return error.SkipZigTest;
+    const io = std.testing.io;
+    const address: std.Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var listener = try address.listen(io, .{});
+    defer listener.deinit(io);
+    const stream = try listener.socket.address.connect(io, .{ .mode = .stream });
+    defer stream.close(io);
+    const peer = try listener.accept(io);
+    defer peer.close(io);
+    var byte: [1]u8 = undefined;
+    const deadline = std.Io.Clock.awake.now(io).nanoseconds + 2 * std.time.ns_per_s;
+    try std.testing.expectEqual(@as(?usize, null), try readAvailable(io, stream.socket.handle, &byte, deadline));
+    try peer.shutdown(io, .send);
+    while (true) {
+        if (try readAvailable(io, stream.socket.handle, &byte, deadline)) |n| {
+            try std.testing.expectEqual(0, n);
+            return;
+        }
+        try io.sleep(.fromMilliseconds(1), .awake);
+    }
 }
 
 test "bounded Windows TCP operations transfer bytes and cancel a pending read and write" {

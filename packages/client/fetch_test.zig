@@ -448,12 +448,12 @@ const Origin = struct {
     script: []const Step,
     accepted: std.atomic.Value(u32) = .init(0),
     answered: std.atomic.Value(u32) = .init(0),
-    kept: Io.Event = .unset,
+    send_late: Io.Event = .unset,
     sent_late: Io.Event = .unset,
 
     const Step = union(enum) {
         reply: []const u8,
-        /// Send this after the caller has pooled an ordinary OK response.
+        /// Send this after an ordinary OK response, when the caller signals.
         late: []const u8,
         /// Replies, then closes the connection.
         last: []const u8,
@@ -492,7 +492,7 @@ const Origin = struct {
             switch (step) {
                 .late => |bytes| {
                     writer.interface.writeAll(ok.reply) catch return;
-                    try self.kept.wait(testing.io);
+                    try self.send_late.wait(testing.io);
                     try testing.io.sleep(.fromMilliseconds(50), .awake);
                     writer.interface.writeAll(bytes) catch return;
                     self.sent_late.set(testing.io);
@@ -507,12 +507,19 @@ const Origin = struct {
         }
     }
 
+    fn sendLateBytes(self: *Origin) !void {
+        self.send_late.set(testing.io);
+        try self.sent_late.waitTimeout(testing.io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } });
+        try testing.io.sleep(.fromMilliseconds(50), .awake);
+    }
+
     fn get(self: *Origin, host: []const u8, options: root.FetchOptions) ![]const u8 {
         var url_buf: [96]u8 = undefined;
         var response: [1024]u8 = undefined;
         const url = try std.fmt.bufPrint(&url_buf, "http://{s}:{d}/", .{ host, self.server.socket.address.getPort() });
         const reply = try root.fetch(testing.io, testing.allocator, url, options, &response);
         try testing.expectEqual(self.server.socket.address, reply.peer.?);
+        if (reply.body.len == 0) return "";
         if (std.mem.eql(u8, reply.body, "wrong")) return "wrong";
         return if (std.mem.eql(u8, reply.body, "ok")) "ok" else "other";
     }
@@ -563,6 +570,8 @@ test "a request with a body neither takes a shared connection nor leaves one" {
         .{ .method = .POST, .kind = .upload, .early_success = .finish_upload },
         .{ .method = .GET, .kind = .bytes },
         .{ .method = .OPTIONS, .kind = .upload },
+        .{ .method = .GET, .kind = .bytes, .early_success = .finish_upload },
+        .{ .method = .OPTIONS, .kind = .upload, .early_success = .finish_upload },
         .{ .method = .POST, .kind = .none },
         .{ .method = .DELETE, .kind = .none },
     }) |case| {
@@ -578,6 +587,7 @@ test "a request with a body neither takes a shared connection nor leaves one" {
         var options = bodyless;
         options.method = case.method;
         options.early_success = case.early_success;
+        if (case.early_success == .finish_upload) options.surplus = .discard;
         switch (case.kind) {
             .none => {},
             .bytes => options.body = smuggled,
@@ -633,42 +643,163 @@ test "a kept connection that the server closed is replaced, once and only before
     try silent.expectCounts(1, 1);
 }
 
-test "late bytes on a kept connection force a fresh request" {
+test "late bytes on a kept connection force a fresh request with reject or discard" {
+    for ([_]root.Surplus{ .reject, .discard }) |surplus| try expectLateBytesClosed(surplus);
+}
+
+fn expectLateBytesClosed(surplus: root.Surplus) !void {
     var origin: Origin = undefined;
     try origin.start(&.{ .{ .late = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nwrong" }, Origin.ok });
     defer origin.stop();
     var connections: root.IdleConnections = .{ .gpa = testing.allocator };
     defer connections.deinit(testing.io);
-    const options = sharing(&connections);
+    var options = sharing(&connections);
+    options.surplus = surplus;
     try testing.expectEqualStrings("ok", try origin.get("127.0.0.1", options));
     try testing.expectEqual(1, connections.len);
-    origin.kept.set(testing.io);
-    try origin.sent_late.waitTimeout(testing.io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } });
-    try testing.io.sleep(.fromMilliseconds(50), .awake);
+    try origin.sendLateBytes();
     try testing.expectEqualStrings("ok", try origin.get("127.0.0.1", options));
     try origin.expectCounts(2, 2);
 }
 
-test "discard never takes or leaves a shared connection even for a clean response" {
+test "late bytes during address_check force a fresh connection" {
+    const Check = struct {
+        origin: *Origin,
+        calls: usize = 0,
+
+        fn check(ctx: ?*anyopaque, _: net.IpAddress) !void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.calls += 1;
+            // Only the checked-out peer gets late bytes. The fresh dial
+            // must also pass this check.
+            if (self.calls == 1) try self.origin.sendLateBytes();
+        }
+    };
     var origin: Origin = undefined;
-    try origin.start(&.{ Origin.ok, Origin.ok, Origin.ok, Origin.ok, .{
-        .reply = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nokHTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nwrong",
-    } });
+    try origin.start(&.{ .{ .late = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nwrong" }, Origin.ok });
     defer origin.stop();
     var connections: root.IdleConnections = .{ .gpa = testing.allocator };
     defer connections.deinit(testing.io);
-    const strict = sharing(&connections);
-    var discard = strict;
-    discard.surplus = .discard;
-    _ = try origin.get("127.0.0.1", discard);
-    try testing.expectEqual(0, connections.len);
-    _ = try origin.get("127.0.0.1", strict);
-    _ = try origin.get("127.0.0.1", discard);
-    _ = try origin.get("127.0.0.1", strict);
-    try origin.expectCounts(4, 3);
-    try testing.expectEqualStrings("ok", try origin.get("127.0.0.1", discard));
-    try origin.expectCounts(5, 4);
+    var options = sharing(&connections);
+    options.surplus = .discard;
+    try testing.expectEqualStrings("ok", try origin.get("127.0.0.1", options));
     try testing.expectEqual(1, connections.len);
+    var rule: Check = .{ .origin = &origin };
+    options.address_check = .{ .ctx = &rule, .check = Check.check };
+    try testing.expectEqualStrings("ok", try origin.get("127.0.0.1", options));
+    try testing.expectEqual(2, rule.calls);
+    try origin.expectCounts(2, 2);
+}
+
+test "discard checks the socket before pooling a streamed response" {
+    const Sink = struct {
+        origin: *Origin,
+        writer: Io.Writer,
+
+        fn select(ctx: *anyopaque, _: *const root.ResponseHead) !*Io.Writer {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            // The head has already been read. Queue a separate byte before
+            // fetch finishes writing the body and decides whether to pool.
+            try self.origin.sendLateBytes();
+            return &self.writer;
+        }
+    };
+    var origin: Origin = undefined;
+    try origin.start(&.{ .{ .late = "!" }, Origin.ok });
+    defer origin.stop();
+    var connections: root.IdleConnections = .{ .gpa = testing.allocator };
+    defer connections.deinit(testing.io);
+    var options = sharing(&connections);
+    options.surplus = .discard;
+    var body: [2]u8 = undefined;
+    var sink: Sink = .{ .origin = &origin, .writer = .fixed(&body) };
+    options.response_sink = .{ .ctx = &sink, .selectWriter = Sink.select };
+    _ = try origin.get("127.0.0.1", options);
+    try testing.expectEqualStrings("ok", sink.writer.buffered());
+    try testing.expectEqual(0, connections.len);
+    options.response_sink = null;
+    try testing.expectEqualStrings("ok", try origin.get("127.0.0.1", options));
+    try origin.expectCounts(2, 2);
+}
+
+test "discard reuses one connection for clean Content-Length responses" {
+    var origin: Origin = undefined;
+    try origin.start(&@as([14]Origin.Step, @splat(Origin.ok)));
+    defer origin.stop();
+    var connections: root.IdleConnections = .{ .gpa = testing.allocator };
+    defer connections.deinit(testing.io);
+    var options = sharing(&connections);
+    options.surplus = .discard;
+    for (0..14) |_| try testing.expectEqualStrings("ok", try origin.get("127.0.0.1", options));
+    try origin.expectCounts(14, 1);
+    try testing.expectEqual(1, connections.len);
+}
+
+test "discard reuses clean chunked and bodyless responses across policies" {
+    var origin: Origin = undefined;
+    try origin.start(&.{
+        .{ .reply = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\no\r\n1\r\nk\r\n0\r\n\r\n" },
+        .{ .reply = "HTTP/1.1 204 No Content\r\n\r\n" },
+        .{ .reply = "HTTP/1.1 304 Not Modified\r\nContent-Length: 12\r\n\r\n" },
+        .{ .reply = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n" },
+        .{ .reply = "HTTP/1.1 200 OK\r\nContent-Length: 12\r\n\r\n" },
+        Origin.ok,
+        Origin.ok,
+    });
+    defer origin.stop();
+    var connections: root.IdleConnections = .{ .gpa = testing.allocator };
+    defer connections.deinit(testing.io);
+    var options = sharing(&connections);
+    options.surplus = .discard;
+    try testing.expectEqualStrings("ok", try origin.get("127.0.0.1", options));
+    for (0..3) |_| try testing.expectEqualStrings("", try origin.get("127.0.0.1", options));
+    options.method = .HEAD;
+    try testing.expectEqualStrings("", try origin.get("127.0.0.1", options));
+    try testing.expectEqualStrings("ok", try origin.get("127.0.0.1", sharing(&connections)));
+    options.method = .GET;
+    try testing.expectEqualStrings("ok", try origin.get("127.0.0.1", options));
+    try origin.expectCounts(7, 1);
+}
+
+fn expectDiscardSpent(step: Origin.Step, expected: anyerror![]const u8) !void {
+    errdefer std.debug.print("step: {any}\n", .{step});
+    var origin: Origin = undefined;
+    try origin.start(&.{ Origin.ok, step, Origin.ok });
+    defer origin.stop();
+    var connections: root.IdleConnections = .{ .gpa = testing.allocator };
+    defer connections.deinit(testing.io);
+    var options = sharing(&connections);
+    options.surplus = .discard;
+    try testing.expectEqualStrings("ok", try origin.get("127.0.0.1", options));
+    const result = origin.get("127.0.0.1", options);
+    if (expected) |body| {
+        try testing.expectEqualStrings(body, try result);
+    } else |err| try testing.expectError(err, result);
+    try origin.expectCounts(2, 1);
+    try testing.expectEqual(0, connections.len);
+    try testing.expectEqualStrings("ok", try origin.get("127.0.0.1", options));
+    try origin.expectCounts(3, 2);
+}
+
+test "discard spends the connection for even one trailing byte" {
+    try expectDiscardSpent(.{ .reply = Origin.ok.reply ++ "!" }, "ok");
+    try expectDiscardSpent(.{ .reply = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n!" }, "ok");
+    try expectDiscardSpent(.{ .reply = "HTTP/1.1 204 No Content\r\n\r\n!" }, "");
+    try expectDiscardSpent(.{ .reply = Origin.ok.reply ++ "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nwrong" }, "ok");
+}
+
+test "discard closes on ambiguous framing, close, upgrade and incomplete bodies" {
+    try expectDiscardSpent(.{ .reply = "HTTP/1.1 103 Early Hints\r\nContent-Length: 0\r\n\r\n" ++ Origin.ok.reply }, "ok");
+    try expectDiscardSpent(.{ .reply = "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n" }, "");
+    try expectDiscardSpent(.{ .reply = "HTTP/1.1 103 Early Hints\r\nConnection: close\r\n\r\n" ++ Origin.ok.reply }, "ok");
+    try expectDiscardSpent(.{ .reply = "HTTP/1.1 204 No Content\r\nContent-Length: 2\r\n\r\n" }, "");
+    try expectDiscardSpent(.{ .reply = "HTTP/1.1 204 No Content\r\nTransfer-Encoding: chunked\r\n\r\n" }, "");
+    try expectDiscardSpent(.{ .reply = "HTTP/1.1 200 OK\r\nContent-Length: 9\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n" }, error.AmbiguousFraming);
+    try expectDiscardSpent(.{ .reply = "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\nok" }, "ok");
+    try expectDiscardSpent(.{ .reply = "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: example\r\n\r\n" }, "");
+    try expectDiscardSpent(.{ .last = "HTTP/1.1 200 OK\r\n\r\nok" }, "ok");
+    try expectDiscardSpent(.{ .last = "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nok" }, error.Incomplete);
+    try expectDiscardSpent(.{ .last = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n" }, error.Incomplete);
 }
 
 test "invalid headers on a kept connection do not cause a fresh dial" {
@@ -688,12 +819,14 @@ test "invalid headers on a kept connection do not cause a fresh dial" {
     try origin.expectCounts(1, 1);
 }
 
-test "a connection is not kept after a response that leaves its state in doubt" {
-    for ([_][]const u8{
+test "reject and discard spend connections after head repair or nonpersistent responses" {
+    for ([_]root.Surplus{ .discard, .reject }) |surplus| for ([_][]const u8{
         "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
         "HTTP/1.0 200 OK\r\nContent-Length: 2\r\n\r\nok",
         "HTTP/1.0 200 OK\r\nConnection: keep-alive\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n",
         "HTTP/1.1 200 OK\r\nContent-Length: 9\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n",
+        // After repair both heads allow reuse. Only the repair itself spends the connection.
+        "HTTP/1.1 103 Early Hints\r\nContent-Length: bad\r\n\r\n" ++ Origin.ok.reply,
     }) |reply| {
         errdefer std.debug.print("reply: {s}\n", .{reply});
         var origin: Origin = undefined;
@@ -702,19 +835,25 @@ test "a connection is not kept after a response that leaves its state in doubt" 
         var connections: root.IdleConnections = .{ .gpa = testing.allocator };
         defer connections.deinit(testing.io);
         var options = sharing(&connections);
-        options.surplus = .reject;
+        options.surplus = surplus;
         options.head_repair = .{ .repair = struct {
             fn dropLength(_: ?*anyopaque, refused: root.ResponseParseError, head: []u8) ?usize {
-                if (refused != error.AmbiguousFraming) return null;
-                const line = "Content-Length: 9\r\n";
+                const line: []const u8 = switch (refused) {
+                    error.AmbiguousFraming => "Content-Length: 9\r\n",
+                    error.InvalidContentLength => "Content-Length: bad\r\n",
+                    else => return null,
+                };
                 const start = std.mem.indexOf(u8, head, line) orelse return null;
                 @memmove(head[start .. head.len - line.len], head[start + line.len ..]);
                 return head.len - line.len;
             }
         }.dropLength };
-        for (0..2) |_| try testing.expectEqualStrings("ok", try origin.get("127.0.0.1", options));
+        try testing.expectEqualStrings("ok", try origin.get("127.0.0.1", options));
+        try testing.expectEqual(0, connections.len);
+        try testing.expectEqualStrings("ok", try origin.get("127.0.0.1", options));
+        try testing.expectEqual(1, connections.len);
         try origin.expectCounts(2, 2);
-    }
+    };
 }
 
 test "the store closes the connection that was idle for longest when it is full" {
@@ -949,6 +1088,8 @@ test "an https fetch verifies the chain and the URL host" {
     const gpa = testing.allocator;
 
     const Server = struct {
+        const reply = "HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nsecure";
+
         fn run(task_io: Io, server: *net.Server, ssl_ctx: *c.SSL_CTX, refused: *Io.Event) void {
             var group: Io.Group = .init;
             defer group.cancel(task_io);
@@ -976,7 +1117,30 @@ test "an https fetch verifies the chain and the URL host" {
                     _ = c.SSL_write(ssl, refusal, refusal.len);
                     return refused.wait(task_io);
                 }
-                const reply = "HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nsecure";
+                if (std.mem.startsWith(u8, &request, "GET /same-record ")) {
+                    const extra = reply ++ "!";
+                    _ = c.SSL_write(ssl, extra, extra.len);
+                    continue;
+                }
+                if (std.mem.startsWith(u8, &request, "GET /next-record ")) {
+                    // Seal two records and send them together so the second
+                    // is already in the socket reader when the first opens.
+                    var inner: ?*c.BIO = null;
+                    var outer: ?*c.BIO = null;
+                    if (c.BIO_new_bio_pair(&inner, 1024, &outer, 1024) != 1) return;
+                    defer _ = c.BIO_free(outer);
+                    c.SSL_set_bio(ssl, inner, inner);
+                    if (c.SSL_write(ssl, reply, reply.len) != reply.len or c.SSL_write(ssl, "!", 1) != 1) return;
+                    var records: [1024]u8 = undefined;
+                    const n = c.BIO_read(outer, &records, records.len);
+                    if (n <= 0) return;
+                    var writer = stream.writer(task_io, &.{});
+                    writer.interface.writeAll(records[0..@intCast(n)]) catch return;
+                    // Do not let a server FIN make the connection look spent.
+                    var reader = stream.reader(task_io, &records);
+                    _ = reader.interface.takeByte() catch return;
+                    return;
+                }
                 _ = c.SSL_write(ssl, reply, reply.len);
                 if (std.mem.startsWith(u8, &request, "GET /keep ")) continue;
                 _ = c.SSL_shutdown(ssl);
@@ -1060,6 +1224,17 @@ test "an https fetch verifies the chain and the URL host" {
     defer roots.deinit();
     options.trust = .{ .roots = &roots };
     options.connections = &connections;
+    // Leave exactly enough room for the declared response. Excess plaintext
+    // stays in the TLS reader, beyond the reach of HTTP framing checks.
+    options.surplus = .discard;
+    for ([_][]const u8{ "same-record", "next-record" }) |path| {
+        const url = try std.fmt.bufPrint(&url_buf, "https://localhost:{d}/{s}", .{ port, path });
+        const result = try root.fetch(io, gpa, url, options, response[0..Server.reply.len]);
+        try testing.expectEqualStrings("secure", result.body);
+        try testing.expectEqual(.spent, result.connection);
+        try testing.expectEqual(0, connections.len);
+    }
+    options.surplus = .reject;
     const kept = try std.fmt.bufPrint(&url_buf, "https://localhost:{d}/keep", .{port});
     for (0..2) |_| {
         try testing.expectEqualStrings("secure", (try root.fetch(io, gpa, kept, options, &response)).body);

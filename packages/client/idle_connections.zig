@@ -98,8 +98,9 @@ pub const IdleConnections = struct {
         return null;
     }
 
-    fn isQuiet(io: Io, stream: core_io.os_driver.TcpStream) bool {
-        if (comptime builtin.os.tag != .windows) return !stream.hasPendingInput();
+    /// Only a socket with no pending input is safe to reuse. Close on error.
+    pub fn isQuiet(io: Io, stream: core_io.os_driver.TcpStream) bool {
+        if (comptime builtin.os.tag != .windows) return core_io.poller.peekNonBlocking(stream.handle()) == .would_block;
         // std.Io uses AFD handles that WSAPoll cannot inspect. Any byte
         // consumed here belongs to a connection we are about to close.
         var byte: [1]u8 = undefined;
