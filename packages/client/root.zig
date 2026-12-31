@@ -155,6 +155,8 @@ pub const Surplus = enum {
     reject,
     /// If any arrive, drop them and close the connection. A `Content-Length`
     /// that is too small then cuts the body short without an error.
+    /// For known surplus senders, leave `FetchOptions.connections` null
+    /// since the surplus can arrive after the next request starts.
     discard,
 };
 
@@ -675,7 +677,7 @@ fn framingAllowsReuse(opts: *const RequestOptions, parsed: *const ParsedResponse
     if (parsed.http_minor == 0 and parsed.chunked) return false;
     // Unlike HEAD and 304, these responses cannot describe a separate representation.
     if ((parsed.status < 200 or parsed.status == 204) and
-        (parsed.chunked or (parsed.content_length orelse 0) != 0)) return false;
+        (parsed.chunked or parsed.content_length != null)) return false;
     const bodyless = opts.method == .HEAD or parsed.status < 200 or parsed.status == 204 or parsed.status == 304;
     if (!bodyless and parsed.content_length == null and !parsed.chunked) return false;
     return http_wire.connectionPersists(parsed.http_minor, parsed.headers[0..parsed.header_count]);

@@ -248,6 +248,8 @@ pub const FetchOptions = struct {
     /// any response byte, the request is sent again on a new one. Calls with
     /// `spki_pins` always use their own connection. With `.surplus = .discard`,
     /// discarding even one byte or repairing any head closes the connection.
+    /// Leave this null for servers known to send surplus bytes. They can
+    /// arrive after the last socket check and look like the next response.
     connections: ?*IdleConnections = null,
     /// Bounds name resolution, TCP connect and TLS handshake together. Zero
     /// disables a timeout, here and below.
@@ -436,7 +438,11 @@ const Exchange = struct {
                 store.free(kept);
                 return err;
             };
-            if (usable) {
+            // The address callback can block while late bytes arrive.
+            if (usable and IdleConnections.isQuiet(self.io, .{
+                .stream = kept.stream,
+                .peer_addr = .fromPeer(kept.peer),
+            })) {
                 if (self.requestKeeping(store)) |response| return response else |err| {
                     // EOF before a head is reported as Incomplete. Never retry
                     // a local failure, or a request that got even one byte.
