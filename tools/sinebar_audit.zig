@@ -5,8 +5,8 @@
 //!   zig build audit-sinebar -Denable-sinebar=true -Daudit-profile=deep
 //!
 //! Covers:
-//! 1. `cluster.AcmeLeaseCoordinator` bounded BFS state-space exploration with
-//!    dual-clock `VirtualClock` lease expiry boundaries and transition invariants.
+//! 1. Every reachable state of `cluster.AcmeLeaseCoordinator` in the lease model,
+//!    and `VirtualClock` expiry boundaries. A truncated search fails.
 //! 2. `derive_client.derive` step-scoped and exhaustive OOM fault injection.
 //! 3. `route_preview.compile` step-scoped and exhaustive OOM fault injection with
 //!    post-error `IngressSnapshot` state preservation.
@@ -297,27 +297,44 @@ const AcmeLeaseModel = struct {
     }
 };
 
-test "AcmeLeaseCoordinator BFS explores expiry boundaries and transition invariants" {
-    const profile = sinebar.activeAuditProfile();
-    const max_states: usize = switch (profile) {
-        .smoke => 2048,
-        .deep => 8192,
-    };
-    const max_depth: u32 = switch (profile) {
-        .smoke => 10,
-        .deep => 16,
-    };
+const LeaseChecker = sinebar.BfsModelChecker(AcmeLeaseModel, LeaseAction);
+const lease_states: usize = 33_873;
+const lease_depth: u32 = 11;
 
-    var result = try sinebar.BfsModelChecker(AcmeLeaseModel, LeaseAction).check(std.testing.allocator, .{
-        .max_states = max_states,
-        .max_depth = max_depth,
-        .min_depth_reached = 4,
-    });
+/// Only a search with no unexplored successor proves the invariants.
+fn requireExhaustive(result: *const LeaseChecker.Result) error{ SearchTruncated, ModelViolated }!void {
+    return switch (result.status) {
+        .completed => {},
+        .budget_exhausted, .insufficient_coverage => error.SearchTruncated,
+        else => error.ModelViolated,
+    };
+}
+
+test "every reachable AcmeLeaseCoordinator state holds the lease invariants" {
+    var result = try LeaseChecker.check(std.testing.allocator, .{ .max_states = 1 << 16, .max_depth = 32 });
     defer result.deinit(std.testing.allocator);
+    errdefer std.debug.print("{f}\n", .{result});
 
-    try std.testing.expect(result.status == .completed or result.status == .budget_exhausted);
-    try std.testing.expectEqual(@as(?[]const u8, null), result.failed_invariant);
-    try result.expectExploredAtLeast(128, 4);
+    try requireExhaustive(&result);
+    try std.testing.expectEqual(lease_states, result.explored_states);
+    try std.testing.expectEqual(lease_depth, result.max_depth_reached);
+}
+
+test "a lease search cut short by states or depth is not a proof" {
+    for ([_]LeaseChecker.Config{
+        .{ .max_states = 0, .max_depth = lease_depth + 1 },
+        .{ .max_states = 2048, .max_depth = 10 },
+        .{ .max_states = 8192, .max_depth = 16 },
+        .{ .max_states = lease_states - 1, .max_depth = lease_depth + 1 },
+        .{ .max_states = lease_states, .max_depth = lease_depth - 1 },
+    }) |config| {
+        var cut = try LeaseChecker.check(std.testing.allocator, config);
+        defer cut.deinit(std.testing.allocator);
+        try std.testing.expectError(error.SearchTruncated, requireExhaustive(&cut));
+    }
+    var exact = try LeaseChecker.check(std.testing.allocator, .{ .max_states = lease_states, .max_depth = lease_depth + 1 });
+    defer exact.deinit(std.testing.allocator);
+    try requireExhaustive(&exact);
 }
 
 test "AcmeLeaseCoordinator VirtualClock dual-clock expiry, full-table reclamation, and overflow atomicity" {
@@ -360,6 +377,33 @@ test "AcmeLeaseCoordinator VirtualClock dual-clock expiry, full-table reclamatio
     try std.testing.expect(try coord.tryAcquire(0xCC99, 3, reclaimed_s, 60));
 }
 
+/// Fails the first, second, third allocation of `attempt` and so on, until a run
+/// has none left to fail. Returns how many allocations that were.
+fn failEveryAllocation(comptime attempt: anytype) !usize {
+    var step_alloc = sinebar.StepFailingAllocator.init(std.testing.allocator);
+    for (0..sinebar.StepFaultPlan.no_oom) |idx| {
+        step_alloc.armStep(@intCast(idx));
+        const result = attempt(step_alloc.allocator());
+        if (!step_alloc.hasInducedFailure()) {
+            try result;
+            return idx;
+        }
+        if (result) |_| return error.OutOfMemorySwallowed else |err| if (err != error.OutOfMemory) return err;
+    }
+    return error.SweepTruncated;
+}
+
+fn swallowsLateOom(allocator: std.mem.Allocator) !void {
+    for (0..100) |i| {
+        const byte = allocator.create(u8) catch |err| return if (i < 99) err else {};
+        allocator.destroy(byte);
+    }
+}
+
+test "an allocation sweep reaches a fault behind the first 64 allocations" {
+    try std.testing.expectError(error.OutOfMemorySwallowed, failEveryAllocation(swallowsLateOom));
+}
+
 fn checkDeriveClientOom(allocator: std.mem.Allocator) !void {
     const src = @embedFile("std_tls_client");
     var diagnostic: [std.crypto.hash.sha2.Sha256.digest_length * 2]u8 = undefined;
@@ -371,34 +415,8 @@ fn checkDeriveClientOom(allocator: std.mem.Allocator) !void {
 }
 
 test "derive_client.derive survives exhaustive and step-scoped OOM fault injection" {
-    // Exhaustive failure across every allocation site with leak detection.
     try sinebar.checkAllAllocationFailures(std.testing.allocator, checkDeriveClientOom, .{});
-
-    // Step-scoped StepFailingAllocator + StepOdometer verification.
-    const src = @embedFile("std_tls_client");
-    var odometer: sinebar.StepOdometer = .{};
-    var step_alloc = sinebar.StepFailingAllocator.init(std.testing.allocator);
-    step_alloc.attachOdometer(&odometer);
-    defer step_alloc.clearOdometer();
-
-    step_alloc.armStep(null);
-    var baseline_diag: [std.crypto.hash.sha2.Sha256.digest_length * 2]u8 = undefined;
-    const baseline = try derive_client.derive(step_alloc.allocator(), src, &baseline_diag);
-    defer std.testing.allocator.free(baseline);
-
-    const total_allocs = odometer.alloc_ops;
-    try std.testing.expect(total_allocs >= 3);
-
-    const cap: u16 = @intCast(@min(total_allocs, 64));
-    for (0..cap) |idx| {
-        odometer = .{};
-        step_alloc.armStep(@intCast(idx));
-        var diag: [std.crypto.hash.sha2.Sha256.digest_length * 2]u8 = undefined;
-        try std.testing.expectError(
-            error.OutOfMemory,
-            derive_client.derive(step_alloc.allocator(), src, &diag),
-        );
-    }
+    try std.testing.expect(try failEveryAllocation(checkDeriveClientOom) >= 3);
 }
 
 const sample_routes_json =
@@ -433,57 +451,34 @@ fn checkRoutePreviewOom(allocator: std.mem.Allocator) !void {
     try std.testing.expect(table.matchHttp("app.example.com", "/home") != null);
 }
 
+const replacement_routes_json =
+    \\{
+    \\  "routes": [
+    \\    {
+    \\      "host": "next.example.com",
+    \\      "path_prefix": "/",
+    \\      "upstream_host": "127.0.0.1",
+    \\      "upstream_port": 9090
+    \\    }
+    \\  ]
+    \\}
+;
+
+fn replaceServingRoutes(allocator: std.mem.Allocator) !void {
+    var table: IngressSnapshot = .{};
+    var diag: ?route_preview.Diagnostic = null;
+    try route_preview.compile(std.testing.allocator, sample_routes_json, &table, &diag);
+    const before = table;
+
+    route_preview.compile(allocator, replacement_routes_json, &table, &diag) catch |err| {
+        try std.testing.expect(std.meta.eql(before, table));
+        return err;
+    };
+    try std.testing.expectEqual(@as(u16, 9090), table.matchHttp("next.example.com", "/").?.upstream_port);
+    try std.testing.expect(table.matchHttp("api.example.com", "/v1/items") == null);
+}
+
 test "route_preview.compile survives exhaustive OOM and preserves prior IngressSnapshot on failure" {
     try sinebar.checkAllAllocationFailures(std.testing.allocator, checkRoutePreviewOom, .{});
-
-    const replacement_json =
-        \\{
-        \\  "routes": [
-        \\    {
-        \\      "host": "next.example.com",
-        \\      "path_prefix": "/",
-        \\      "upstream_host": "127.0.0.1",
-        \\      "upstream_port": 9090
-        \\    }
-        \\  ]
-        \\}
-    ;
-
-    var odometer: sinebar.StepOdometer = .{};
-    var step_alloc = sinebar.StepFailingAllocator.init(std.testing.allocator);
-    step_alloc.attachOdometer(&odometer);
-    defer step_alloc.clearOdometer();
-
-    // Control run: measure allocation count and confirm unarmed replacement succeeds.
-    var control_table: IngressSnapshot = .{};
-    var control_diag: ?route_preview.Diagnostic = null;
-    try route_preview.compile(std.testing.allocator, sample_routes_json, &control_table, &control_diag);
-    step_alloc.armStep(null);
-    try route_preview.compile(step_alloc.allocator(), replacement_json, &control_table, &control_diag);
-    try std.testing.expectEqual(@as(u16, 9090), control_table.matchHttp("next.example.com", "/").?.upstream_port);
-    try std.testing.expect(control_table.matchHttp("api.example.com", "/v1/items") == null);
-
-    const total_allocs = odometer.alloc_ops;
-    try std.testing.expect(total_allocs >= 2);
-
-    // For every allocation failure point, a freshly seeded serving table must stay intact.
-    const cap: u16 = @intCast(@min(total_allocs, 64));
-    for (0..cap) |idx| {
-        var table: IngressSnapshot = .{};
-        var init_diag: ?route_preview.Diagnostic = null;
-        try route_preview.compile(std.testing.allocator, sample_routes_json, &table, &init_diag);
-        const saved_port: u16 = table.matchHttp("api.example.com", "/v1/items").?.upstream_port;
-        const saved_app_port: u16 = table.matchHttp("app.example.com", "/home").?.upstream_port;
-
-        odometer = .{};
-        step_alloc.armStep(@intCast(idx));
-        var fail_diag: ?route_preview.Diagnostic = null;
-        try std.testing.expectError(
-            error.OutOfMemory,
-            route_preview.compile(step_alloc.allocator(), replacement_json, &table, &fail_diag),
-        );
-        try std.testing.expectEqual(saved_port, table.matchHttp("api.example.com", "/v1/items").?.upstream_port);
-        try std.testing.expectEqual(saved_app_port, table.matchHttp("app.example.com", "/home").?.upstream_port);
-        try std.testing.expect(table.matchHttp("next.example.com", "/") == null);
-    }
+    try std.testing.expect(try failEveryAllocation(replaceServingRoutes) >= 2);
 }
